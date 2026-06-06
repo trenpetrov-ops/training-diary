@@ -1,15 +1,3 @@
-import {
-    doc,
-    addDoc,
-    setDoc,
-    updateDoc,
-    deleteDoc,
-    onSnapshot,
-    collection,
-    getDocs,
-    query,       // 👈 добавь
-    where
-} from "../offline/firestore-ops.js";
 import { openCycleSelectModal } from '../script.js';
 import { openDateModal } from '../script.js';
 import { getTodayDateString } from '../script.js';
@@ -33,8 +21,7 @@ import {
     syncSupplementsBottomNavBadge
 } from '../nav/bottom-nav.js';
 import {
-    queueSupplementPlanSave,
-    saveSupplementPlanDocument
+    queueSupplementPlanSave
 } from '../offline/repositories/supplements-repository.js';
 
 const SUPPLEMENTS_VIEW_MODE_KEY = 'trainingDiary:supplementsViewMode';
@@ -6383,21 +6370,6 @@ function queueSupplementPlanBackgroundSave(cycleRef, planData, options = {}) {
     });
 }
 
-function queueSupplementPlanBackgroundSaveLegacy(cycleRef, planData, options = {}) {
-    if (!cycleRef || !planData) return;
-
-    const snapshot = cloneSupplementPlanHistoryEntry(planData);
-    const delayMs = Number.isFinite(options.delayMs) ? Math.max(0, Number(options.delayMs)) : 650;
-    const errorMessage = options.errorMessage || 'Не удалось сохранить план добавок';
-
-    void supplementPlanWriter.schedule(`${cycleRef.path}::supplementPlan`, () => {
-        return updateDoc(cycleRef, { supplementPlan: snapshot });
-    }, { delayMs }).catch((error) => {
-        console.error('[supplement-save] failed:', error);
-        showToast(errorMessage);
-    });
-}
-
 async function updateSupplementPlanInFirestore(newPlan, options = {}) {
     const cycleRef = getCycleDocRef(); // 👈 теперь цикл, а не supplements
     if (!cycleRef) {
@@ -6424,7 +6396,6 @@ async function updateSupplementPlanInFirestore(newPlan, options = {}) {
             return true;
         }
         rememberCurrentSupplementTableScroll();
-        await saveSupplementPlanDocument(cycleRef, sanitizedPlan);
         state.supplementPlan = sanitizedPlan;
         syncSupplementsBottomNavBadge(sanitizedPlan);
         if (options.historyMode === 'apply-history' && Number.isInteger(options.historyIndex)) {
@@ -6433,6 +6404,10 @@ async function updateSupplementPlanInFirestore(newPlan, options = {}) {
             commitSupplementPlanHistoryEntry(previousPlan, sanitizedPlan);
         }
         syncSupplementTableTopBarMenu();
+        queueSupplementPlanBackgroundSave(cycleRef, sanitizedPlan, {
+            delayMs: Number.isFinite(options.delayMs) ? Math.max(0, Number(options.delayMs)) : 0,
+            errorMessage: options.errorMessage
+        });
         // return true;
         // showToast('План добавок сохранен!');
         console.log("✅ supplementPlan обновлён в документе цикла:", newPlan);

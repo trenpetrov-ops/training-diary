@@ -60,7 +60,9 @@ import {
     onSnapshot,
     collection,
     getDocs,
+    getDocsFromCache,
     getDoc,
+    getDocFromCache,
     query,
     where,
     runTransaction,
@@ -128,6 +130,7 @@ const CLOUDINARY_UPLOAD_PRESET = 'training_diary';
 const LAST_SELECTED_CYCLE_STORAGE_PREFIX = 'trainingDiary:lastSelectedCycle:v1';
 const LOCAL_BUILD_TRIAL_STARTED_AT_KEY = 'trainingDiary:localBuildTrialStartedAt:v1';
 const LOCAL_BUILD_TRIAL_BUILD_STAMP_KEY = 'trainingDiary:localBuildTrialBuildStamp:v1';
+const PENDING_STORAGE_DELETE_QUEUE_KEY = 'trainingDiary:pendingStorageDeletes:v1';
 const LOCAL_BUILD_TRIAL_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
 const FIRESTORE_PERSISTENT_CACHE_BYTES = 100 * 1024 * 1024;
 
@@ -253,6 +256,8 @@ let exclusiveSessionWasOnline = getNetworkStatusSnapshot().online !== false;
 let exclusiveSessionWriteLockState = null;
 let exclusiveSessionReadOnlyOverlay = null;
 let pendingExclusiveSessionLoginAttempt = null;
+let pendingMediaUploadFlushPromise = null;
+let pendingStorageDeleteFlushPromise = null;
 const cyclePreloadInFlight = new Map();
 const cyclePreloadCompletedAt = new Map();
 
@@ -356,32 +361,6 @@ function queueProgramExercisesSave(programId, exercises, options = {}) {
         onError: (_error, errorMessage) => {
             showToast(errorMessage);
         }
-    });
-}
-
-function cloneProgramExercisesSnapshot(exercises = []) {
-    return JSON.parse(JSON.stringify(Array.isArray(exercises) ? exercises : []));
-}
-
-function scheduleProgramExercisesSave(programId, exercises, options = {}) {
-    if (!programId) return Promise.resolve();
-
-    const snapshot = cloneProgramExercisesSnapshot(exercises);
-    const delayMs = Number.isFinite(options.delayMs) ? Math.max(0, Number(options.delayMs)) : 420;
-
-    return programExercisesWriter.schedule(
-        programId,
-        () => updateDoc(doc(getUserProgramsCollection(), programId), { exercises: snapshot }),
-        { delayMs }
-    );
-}
-
-function queueProgramExercisesSaveLegacy(programId, exercises, options = {}) {
-    const errorMessage = options.errorMessage || 'Не удалось сохранить изменения тренировки';
-
-    void scheduleProgramExercisesSave(programId, exercises, options).catch((error) => {
-        console.error('[program-save] failed:', error);
-        showToast(errorMessage);
     });
 }
 
@@ -2857,14 +2836,21 @@ function openAddClientByNameModal() {
             showToast('Введите имя клиента');
             return;
         }
+        saveBtn.disabled = true;
         try {
-            await createClient(getClientsCollection(), { name, createdAt: Date.now() });
+            const createdAt = Date.now();
+            const clientRef = await createClient(getClientsCollection(), { name, createdAt });
+            state.clients = [
+                ...(Array.isArray(state.clients) ? state.clients : []),
+                { id: clientRef.id, name, createdAt }
+            ];
             showToast('Клиент добавлен');
             close();
             render();
         } catch (error) {
             console.error('add client', error);
             showToast('Ошибка сохранения. Проверьте правила Firebase.');
+            saveBtn.disabled = false;
         }
     });
 
@@ -3016,30 +3002,82 @@ export async function refreshUserProfileFromServer() {
     return state.userProfile;
 }
 
+async function loadUserProfileFromCache(uid = userId) {
+    if (!uid) {
+        state.userProfile = null;
+        return null;
+    }
+
+    try {
+        const ref = getUserAccountSettingsRef(uid);
+        const snap = await getDocFromCache(ref);
+        state.userProfile = snap.exists() ? snap.data() : null;
+        return state.userProfile;
+    } catch (error) {
+        console.warn('[profile-cache] cached profile is not available yet:', error);
+        return state.userProfile || null;
+    }
+}
+
 export async function saveCabinetUserProfile(fields) {
     if (!userId) throw new Error('Не авторизован');
     const profileRef = getUserAccountSettingsRef(userId);
-    const snap = await getDoc(profileRef);
-    const existing = snap.exists() ? snap.data() : {};
-
-    if (existing.publicCode) {
-        await updateDoc(profileRef, {
-            firstName: fields.firstName.trim(),
-            lastName: fields.lastName.trim(),
-            patronymic: (fields.patronymic || '').trim(),
-            birthDate: fields.birthDate,
-            updatedAt: serverTimestamp()
-        });
-        await refreshUserProfileFromServer();
-        return { publicCode: existing.publicCode, wasNewCode: false };
-    }
-
-    const code = await createUserProfileAndAssignCode(userId, {
+    const normalizedFields = {
         firstName: fields.firstName.trim(),
         lastName: fields.lastName.trim(),
         patronymic: (fields.patronymic || '').trim(),
         birthDate: fields.birthDate
-    }, existing);
+    };
+    const cachedProfile = state.userProfile && typeof state.userProfile === 'object'
+        ? state.userProfile
+        : null;
+
+    if (cachedProfile?.publicCode) {
+        const previousProfile = cachedProfile;
+        state.userProfile = {
+            ...previousProfile,
+            ...normalizedFields
+        };
+
+        try {
+            void updateDoc(profileRef, {
+                ...normalizedFields,
+                updatedAt: serverTimestamp()
+            }).catch((error) => {
+                console.error('[profile-save] background update failed:', error);
+            });
+        } catch (error) {
+            state.userProfile = previousProfile;
+            throw error;
+        }
+
+        return { publicCode: cachedProfile.publicCode, wasNewCode: false };
+    }
+
+    if (isOfflineModeActive()) {
+        throw new Error(getOnlineOnlyFeatureMessage('Первичное создание профиля и личного номера'));
+    }
+
+    const snap = await getDoc(profileRef);
+    const existing = snap.exists() ? snap.data() : {};
+
+    if (existing.publicCode) {
+        state.userProfile = {
+            ...existing,
+            ...normalizedFields
+        };
+
+        void updateDoc(profileRef, {
+            ...normalizedFields,
+            updatedAt: serverTimestamp()
+        }).catch((error) => {
+            console.error('[profile-save] background update failed:', error);
+        });
+
+        return { publicCode: existing.publicCode, wasNewCode: false };
+    }
+
+    const code = await createUserProfileAndAssignCode(userId, normalizedFields, existing);
     await refreshUserProfileFromServer();
     return { publicCode: code, wasNewCode: true };
 }
@@ -3307,13 +3345,17 @@ function openClientMenuModal(client) {
     deleteBtn.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><title>Trash3-fill SVG Icon</title><path fill="currentColor" d="M11 1.5v1h3.5a.5.5 0 0 1 0 1h-.538l-.853 10.66A2 2 0 0 1 11.115 16h-6.23a2 2 0 0 1-1.994-1.84L2.038 3.5H1.5a.5.5 0 0 1 0-1H5v-1A1.5 1.5 0 0 1 6.5 0h3A1.5 1.5 0 0 1 11 1.5m-5 0v1h4v-1a.5.5 0 0 0-.5-.5h-3a.5.5 0 0 0-.5.5M4.5 5.029l.5 8.5a.5.5 0 1 0 .998-.06l-.5-8.5a.5.5 0 1 0-.998.06m6.53-.528a.5.5 0 0 0-.528.47l-.5 8.5a.5.5 0 0 0 .998.058l.5-8.5a.5.5 0 0 0-.47-.528M8 4.5a.5.5 0 0 0-.5.5v8.5a.5.5 0 0 0 1 0V5a.5.5 0 0 0-.5-.5"></path></svg>';
     deleteBtn.addEventListener('click', async () => {
         document.body.removeChild(modal);
-        openConfirmModal("Удалить этого клиента?", async () => {
-            await deleteClient(getClientsCollection(), client.id);
+        openConfirmModal("Удалить этого клиента?", () => {
+            void deleteClient(getClientsCollection(), client.id).catch((error) => {
+                console.error('[client-delete] queue failed:', error);
+            });
+            state.clients = (Array.isArray(state.clients) ? state.clients : [])
+                .filter((item) => item.id !== client.id);
             if (state.selectedClientId === client.id) {
                 resetClientScopedState();
                 setupDynamicListeners();
-                render();
             }
+            render();
         });
     });
 
@@ -3357,8 +3399,14 @@ function openEditClientModal(client) {
             return;
         }
         try {
-            await updateClient(getClientsCollection(), client.id, { name: newName });
+            void updateClient(getClientsCollection(), client.id, { name: newName }).catch((error) => {
+                console.error('[client-update] queue failed:', error);
+            });
+            client.name = newName;
+            state.clients = (Array.isArray(state.clients) ? state.clients : [])
+                .map((item) => item.id === client.id ? { ...item, name: newName } : item);
             document.body.removeChild(modal);
+            render();
         } catch (error) {
             console.error("Ошибка при обновлении клиента:", error);
             showToast('Ошибка сохранения');
@@ -3582,11 +3630,15 @@ function renderCyclesPage() {
             }
             try {
                 if (state.currentMode === 'personal' && linkedUid) {
+                    if (isOfflineModeActive()) {
+                        showToast(getOnlineOnlyFeatureMessage('Создание цикла у привязанного клиента'));
+                        return false;
+                    }
                     await createCycle(db, getUserCyclesCollection(), newCycle, {
                         linkedTrainerAccessRef: getLinkedTrainerDocRef(linkedUid, userId)
                     });
                 } else {
-                    await createCycle(db, getUserCyclesCollection(), newCycle);
+                    createCycle(db, getUserCyclesCollection(), newCycle);
                 }
             } catch (error) {
                 console.error("Ошибка при добавлении цикла:", error);
@@ -3634,8 +3686,28 @@ function openCycleMenuModal(cycle) {
     deleteBtn.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><title>Trash-24 SVG Icon</title><path fill="currentColor" d="M16 1.75V3h5.25a.75.75 0 0 1 0 1.5H2.75a.75.75 0 0 1 0-1.5H8V1.75C8 .784 8.784 0 9.75 0h4.5C15.216 0 16 .784 16 1.75m-6.5 0V3h5V1.75a.25.25 0 0 0-.25-.25h-4.5a.25.25 0 0 0-.25.25M4.997 6.178a.75.75 0 1 0-1.493.144L4.916 20.92a1.75 1.75 0 0 0 1.742 1.58h10.684a1.75 1.75 0 0 0 1.742-1.581l1.413-14.597a.75.75 0 0 0-1.494-.144l-1.412 14.596a.25.25 0 0 1-.249.226H6.658a.25.25 0 0 1-.249-.226z"></path><path fill="currentColor" d="M9.206 7.501a.75.75 0 0 1 .793.705l.5 8.5A.75.75 0 1 1 9 16.794l-.5-8.5a.75.75 0 0 1 .705-.793Zm6.293.793A.75.75 0 1 0 14 8.206l-.5 8.5a.75.75 0 0 0 1.498.088l.5-8.5Z"></path></svg>';
     deleteBtn.addEventListener('click', () => {
         document.body.removeChild(modal);
-        openConfirmModal("Удалить этот цикл?", async () => {
-            await deleteCycle(getUserCyclesCollection(), cycle.id);
+        openConfirmModal("Удалить этот цикл?", () => {
+            void deleteCycle(getUserCyclesCollection(), cycle.id).catch((error) => {
+                console.error('[cycle-delete] queue failed:', error);
+            });
+            state.cycles = (Array.isArray(state.cycles) ? state.cycles : [])
+                .filter((item) => item.id !== cycle.id);
+
+            if (state.selectedCycleId === cycle.id) {
+                persistLastSelectedCycleId('');
+                resetCycleScopedState();
+                state.selectedJournalCategory = '';
+                state.selectedJournalProgram = '';
+                state.selectedJournalRecord = null;
+                const cycleRequiredPages = ['programsInCycle', 'programDetails', 'meal', 'reports', 'supplements', 'cycleReport', 'mealsReport'];
+                if (cycleRequiredPages.includes(state.currentPage)) {
+                    state.currentPage = 'programs';
+                    state.lastProgramsPage = 'programs';
+                }
+                setupDynamicListeners();
+            }
+
+            render();
         });
     });
 
@@ -3688,8 +3760,18 @@ function openEditCycleModal(cycle) {
             return;
         }
         try {
-            await updateCycle(getUserCyclesCollection(), cycle.id, { name: newName });
+            void updateCycle(getUserCyclesCollection(), cycle.id, { name: newName }).catch((error) => {
+                console.error('[cycle-update] queue failed:', error);
+            });
+            const previousName = cycle.name;
+            cycle.name = newName;
+            state.cycles = (Array.isArray(state.cycles) ? state.cycles : [])
+                .map((item) => item.id === cycle.id ? { ...item, name: newName } : item);
+            if (state.selectedCycleId === cycle.id && state.selectedJournalCategory === previousName) {
+                state.selectedJournalCategory = newName;
+            }
             document.body.removeChild(modal);
+            render();
         } catch (error) {
             console.error("Ошибка при обновлении цикла:", error);
             showToast('Ошибка сохранения');
@@ -3748,7 +3830,8 @@ function openAddCycleModal(onConfirm) {
             showToast('Введите название цикла!');
             return;
         }
-        await onConfirm(name);
+        const result = await onConfirm(name);
+        if (result === false) return;
         document.body.removeChild(modal);
     });
 
@@ -3861,7 +3944,7 @@ function renderProgramsInCyclePage() {
                     trainingNote: ''
                 };
                 try {
-                    await createProgram(getUserProgramsCollection(), newProgram);
+                    createProgram(getUserProgramsCollection(), newProgram);
                 } catch (error) {
                     console.error("Ошибка при добавлении программы:", error);
                     showToast('Ошибка сохранения. Проверьте правила Firebase!');
@@ -3869,7 +3952,7 @@ function renderProgramsInCyclePage() {
             },
             async (programCopy) => {
                 try {
-                    await createProgram(getUserProgramsCollection(), programCopy);
+                    createProgram(getUserProgramsCollection(), programCopy);
                     showToast('Программа скопирована');
                 } catch (error) {
                     console.error("Ошибка при копировании программы:", error);
@@ -3910,10 +3993,12 @@ function openProgramMenuModal(program) {
     deleteBtn.addEventListener('click', () => {
         document.body.removeChild(modal);
         openConfirmModal("Удалить эту программу?", async () => {
-            await deleteProgram(getUserProgramsCollection(), program.id);
+            deleteProgram(getUserProgramsCollection(), program.id);
+            state.programs = (state.programs || []).filter((item) => item.id !== program.id);
             if (state.selectedProgramIdForDetails === program.id) {
                 state.selectedProgramIdForDetails = null;
             }
+            render();
         });
     });
 
@@ -3966,8 +4051,10 @@ function openEditProgramModal(program) {
             return;
         }
         try {
-            await updateProgramDocument(getUserProgramsCollection(), program.id, { name: newName });
+            updateProgramDocument(getUserProgramsCollection(), program.id, { name: newName });
+            program.name = newName;
             document.body.removeChild(modal);
+            render();
         } catch (error) {
             console.error("Ошибка при обновлении программы:", error);
             showToast('Ошибка сохранения');
@@ -4140,7 +4227,9 @@ function openAddProgramModal(onConfirmNew, onConfirmCopy) {
                 return;
             }
 
-            const snap = await getDocs(programsRef);
+            const snap = isOfflineModeActive()
+                ? await getDocsFromCache(programsRef)
+                : await getDocs(programsRef);
             loadedPrograms = snap.docs.map(d => ({ id: d.id, ...d.data() }));
 
             if (loadedPrograms.length === 0) {
@@ -5232,28 +5321,167 @@ export function flushPendingMediaUploadQueue(options = {}) {
     return schedulePendingMediaUploadFlush(options);
 }
 
-export async function deleteUserFirebaseStorageFileByDownloadUrl(downloadUrl) {
-    if (!downloadUrl || typeof downloadUrl !== 'string') return;
-    const u = downloadUrl.trim();
-    if (!u) return;
+function normalizePendingStorageDeleteUrl(url) {
+    return typeof url === 'string' ? url.trim() : '';
+}
+
+function readPendingStorageDeleteQueue() {
+    try {
+        const parsed = JSON.parse(localStorage.getItem(PENDING_STORAGE_DELETE_QUEUE_KEY) || '[]');
+        if (!Array.isArray(parsed)) return [];
+        return Array.from(new Set(parsed.map(normalizePendingStorageDeleteUrl).filter(Boolean)));
+    } catch (error) {
+        console.warn('[pending-storage-delete] read failed:', error);
+        return [];
+    }
+}
+
+function writePendingStorageDeleteQueue(urls) {
+    const nextUrls = Array.from(new Set((urls || []).map(normalizePendingStorageDeleteUrl).filter(Boolean)));
+    try {
+        if (nextUrls.length > 0) {
+            localStorage.setItem(PENDING_STORAGE_DELETE_QUEUE_KEY, JSON.stringify(nextUrls));
+        } else {
+            localStorage.removeItem(PENDING_STORAGE_DELETE_QUEUE_KEY);
+        }
+    } catch (error) {
+        console.warn('[pending-storage-delete] write failed:', error);
+    }
+    return nextUrls;
+}
+
+function isFirebaseStorageDownloadUrl(downloadUrl) {
+    const u = normalizePendingStorageDeleteUrl(downloadUrl);
+    const bucket = firebaseConfig.storageBucket;
+    if (!u || !bucket) return false;
+    return (
+        (u.startsWith('gs://') && u.includes(bucket)) ||
+        (u.includes('firebasestorage.googleapis.com') && u.includes(bucket))
+    );
+}
+
+function queuePendingStorageDeleteUrl(downloadUrl) {
+    const u = normalizePendingStorageDeleteUrl(downloadUrl);
+    if (!isFirebaseStorageDownloadUrl(u)) return false;
+    const currentQueue = readPendingStorageDeleteQueue();
+    if (!currentQueue.includes(u)) {
+        writePendingStorageDeleteQueue([...currentQueue, u]);
+    }
+    return true;
+}
+
+async function deleteUserFirebaseStorageFileNow(downloadUrl, options = {}) {
+    const u = normalizePendingStorageDeleteUrl(downloadUrl);
+    if (!u) return true;
     if (isPendingMediaUrl(u)) {
         await deletePendingMediaUpload(u);
-        return;
+        return true;
     }
-    const bucket = firebaseConfig.storageBucket;
-    if (!bucket) return;
-    const isFirebase =
-        (u.startsWith('gs://') && u.includes(bucket)) ||
-        (u.includes('firebasestorage.googleapis.com') && u.includes(bucket));
-    if (!isFirebase) return;
+    if (!isFirebaseStorageDownloadUrl(u)) return true;
+
     try {
         await deleteObject(ref(storage, u));
+        return true;
     } catch (e) {
         const msg = `${e?.code || ''} ${e?.message || e || ''}`;
-        if (/object-not-found|404/i.test(msg)) return;
+        if (/object-not-found|404/i.test(msg)) return true;
         console.warn('deleteUserFirebaseStorageFileByDownloadUrl:', e);
-        showToast('Не удалось удалить файл из хранилища', 'error');
+        if (!options.silent) {
+            showToast('Не удалось удалить файл из хранилища', 'error');
+        }
+        return false;
     }
+}
+
+async function processPendingStorageDeleteQueue(options = {}) {
+    if (isOfflineModeActive() && options.force !== true) {
+        return { ok: false, skipped: 'offline' };
+    }
+
+    if (isExclusiveSessionWriteBlocked()) {
+        return { ok: false, skipped: 'read-only-session' };
+    }
+
+    const queuedUrls = readPendingStorageDeleteQueue();
+    if (!queuedUrls.length) {
+        return { ok: true, processed: 0, deleted: 0, failed: 0 };
+    }
+
+    const remainingUrls = [];
+    let deleted = 0;
+    let failed = 0;
+
+    for (const url of queuedUrls) {
+        if (isOfflineModeActive()) {
+            remainingUrls.push(url);
+            failed += 1;
+            continue;
+        }
+
+        const ok = await deleteUserFirebaseStorageFileNow(url, { silent: true });
+        if (ok) {
+            deleted += 1;
+        } else {
+            remainingUrls.push(url);
+            failed += 1;
+        }
+    }
+
+    writePendingStorageDeleteQueue(remainingUrls);
+
+    return {
+        ok: failed === 0,
+        processed: queuedUrls.length,
+        deleted,
+        failed
+    };
+}
+
+function schedulePendingStorageDeleteFlush(options = {}) {
+    if (pendingStorageDeleteFlushPromise) {
+        return pendingStorageDeleteFlushPromise;
+    }
+
+    const run = Promise.resolve()
+        .then(() => processPendingStorageDeleteQueue(options))
+        .catch((error) => {
+            console.warn('[pending-storage-delete] flush failed:', error);
+            return { ok: false, skipped: 'error', error };
+        });
+
+    pendingStorageDeleteFlushPromise = run.finally(() => {
+        if (pendingStorageDeleteFlushPromise === run) {
+            pendingStorageDeleteFlushPromise = null;
+        }
+    });
+
+    return pendingStorageDeleteFlushPromise;
+}
+
+export function flushPendingStorageDeleteQueue(options = {}) {
+    return schedulePendingStorageDeleteFlush(options);
+}
+
+export async function deleteUserFirebaseStorageFileByDownloadUrl(downloadUrl, options = {}) {
+    const u = normalizePendingStorageDeleteUrl(downloadUrl);
+    if (!u) return true;
+    if (isPendingMediaUrl(u)) {
+        await deletePendingMediaUpload(u);
+        return true;
+    }
+    if (!isFirebaseStorageDownloadUrl(u)) return true;
+
+    if (isOfflineModeActive()) {
+        queuePendingStorageDeleteUrl(u);
+        return false;
+    }
+
+    const deleted = await deleteUserFirebaseStorageFileNow(u, options);
+    if (!deleted && options.queueOnFailure !== false) {
+        queuePendingStorageDeleteUrl(u);
+        void schedulePendingStorageDeleteFlush();
+    }
+    return deleted;
 }
 
 // -----------------------------------------------------------
@@ -5422,7 +5650,7 @@ async function saveTrainingNote(programId, note, media = []) {
     const programDocPath = programsCollection ? doc(programsCollection, programId).path : '';
 
     try {
-        await updateProgramDocument(programsCollection, programId, {
+        updateProgramDocument(programsCollection, programId, {
             trainingNote: note,
             trainingMedia: media
         });
@@ -5464,7 +5692,7 @@ async function saveExerciseNote(programId, exerciseId, note, media = []) {
     const programDocPath = programsCollection ? doc(programsCollection, programId).path : '';
 
     try {
-        await updateProgramDocument(programsCollection, programId, {
+        updateProgramDocument(programsCollection, programId, {
             exercises: cleanedExercises
         });
         await attachPendingMediaTargetsByUrls(media.map((item) => item?.url), {
@@ -6312,13 +6540,15 @@ async function finishProgramReorder(saveChanges = true) {
     state.programs = nextPrograms;
 
     try {
-        // сохраняем порядок по полю order
-        await Promise.all(
-            orderedIds.map((id, idx) => updateDoc(doc(getUserProgramsCollection(), id), { order: idx }))
-        );
+        // UI уже перестроен локально; порядок в Firestore сохраняем фоном, без ожидания сети.
+        orderedIds.forEach((id, idx) => {
+            void updateProgramDocument(getUserProgramsCollection(), id, { order: idx }).catch((error) => {
+                console.error('Не удалось сохранить порядок программы:', error);
+            });
+        });
         render();
     } catch (error) {
-        console.error('Не удалось сохранить порядок программ:', error);
+        console.error('Не удалось поставить порядок программ в очередь:', error);
         showToast('Не удалось сохранить порядок');
         render();
     } finally {
@@ -7741,7 +7971,17 @@ contentContainer.append(commentWrapper);
       try {
         const journalCollection = getUserJournalCollection();
         const todayStr = new Date().toLocaleDateString('ru-RU');
-        await replacePlannedTrainingWithCompleted(db, journalCollection, todayStr, trainingRecord);
+        const plannedRecordIds = (state.journal || [])
+            .filter((record) => {
+                if (!record?.isPlanned || record.date !== todayStr) return false;
+                if (!currentCycle) return true;
+                return record.cycleId === currentCycle.id || record.cycleName === currentCycle.name;
+            })
+            .map((record) => record.id)
+            .filter(Boolean);
+        replacePlannedTrainingWithCompleted(db, journalCollection, todayStr, trainingRecord, {
+            plannedRecordIds
+        });
         showToast('Тренировка сохранена в дневнике!');
         const legacyOrigin = state.programDetailsOrigin;
         state.programDetailsOrigin = null;
@@ -7750,33 +7990,6 @@ contentContainer.append(commentWrapper);
         state.expandedExerciseId = null;
         render();
         return;
-
-        // 🧹 Проверяем, есть ли на сегодня запланированная тренировка — если есть, удаляем
-        const q = query(
-          journalCollection,
-          where("date", "==", todayStr),
-          where("isPlanned", "==", true)
-        );
-        const qSnap = await getDocs(q);
-
-        for (const docSnap of qSnap.docs) {
-          console.log("🗑 Удаляю запланированную тренировку на сегодня:", docSnap.id);
-          console.debug('legacy journal cleanup skipped', docSnap.id);
-        }
-
-        // 💾 Теперь сохраняем завершённую тренировку
-        const legacyCompletedRecord = ({
-          ...trainingRecord,
-          isPlanned: false, // помечаем как завершённую
-        });
-
-        showToast('Тренировка сохранена в дневнике!');
-        const origin = state.programDetailsOrigin;
-        state.programDetailsOrigin = null;
-        state.currentPage = origin === 'journal' ? 'journal' : 'programsInCycle';
-        state.selectedProgramIdForDetails = null;
-        state.expandedExerciseId = null;
-        render();
 
       } catch (error) {
         console.error("❌ Ошибка при сохранении тренировки:", error);
@@ -8376,9 +8589,10 @@ function deleteSelectedJournalRecordFromDetails() {
         return;
     }
 
-    openConfirmModal('Удалить эту тренировку?', async () => {
+    openConfirmModal('Удалить эту тренировку?', () => {
         try {
-            await deleteJournalRecord(getUserJournalCollection(), record.id);
+            deleteJournalRecord(getUserJournalCollection(), record.id);
+            state.journal = (state.journal || []).filter((item) => item.id !== record.id);
             showToast('Тренировка удалена');
             state.selectedJournalRecord = null;
             render();
@@ -9336,8 +9550,9 @@ function renderJournalCalendarMonthPage(page, monthDate, journalRecords) {
                     isLongPress = true;
                     openConfirmModal(
                         `Удалить запланированную тренировку "${dayRecords[0].programName}"?`,
-                        async () => {
-                            await deleteJournalRecord(getUserJournalCollection(), dayRecords[0].id);
+                        () => {
+                            deleteJournalRecord(getUserJournalCollection(), dayRecords[0].id);
+                            state.journal = (state.journal || []).filter((item) => item.id !== dayRecords[0].id);
                             showToast('Тренировка удалена!');
                             render();
                         }
@@ -9416,13 +9631,9 @@ function openPlanTrainingDropdown(cell, dateStr) {
         return;
     }
 
-    // ✅ Тянем программы из Firestore для этого цикла:
-    getDocs(getUserProgramsCollection()).then(programsSnap => {
-        const stateProgramOrder = new Map(state.programs.map((program, index) => [program.id, index]));
-        const programList = programsSnap.docs.map(doc => ({
-            id: doc.id,
-            ...doc.data()
-        })).sort((a, b) => {
+    // Берем программы из текущего локального состояния/кеша цикла.
+    const stateProgramOrder = new Map((state.programs || []).map((program, index) => [program.id, index]));
+    const programList = (state.programs || []).map((program) => ({ ...program })).sort((a, b) => {
             const aOrder = typeof a.order === 'number' && Number.isFinite(a.order) ? a.order : Number.POSITIVE_INFINITY;
             const bOrder = typeof b.order === 'number' && Number.isFinite(b.order) ? b.order : Number.POSITIVE_INFINITY;
             if (aOrder !== bOrder) return aOrder - bOrder;
@@ -9446,8 +9657,8 @@ function openPlanTrainingDropdown(cell, dateStr) {
             const li = document.createElement('li');
             li.className = 'training-dropdown-item';
             li.textContent = program.name;
-            li.addEventListener('click', async () => {
-                await createJournalRecord(getUserJournalCollection(), {
+            li.addEventListener('click', () => {
+                createJournalRecord(getUserJournalCollection(), {
                     date: dateStr,
                     cycleName: currentCycleName,
                     programName: program.name,
@@ -9487,7 +9698,6 @@ function openPlanTrainingDropdown(cell, dateStr) {
 
 
 
-    });
 }
 
 
@@ -9556,11 +9766,13 @@ function openTrainingDropdown(cell, dayRecords) {
         const deleteLi = document.createElement('li');
         deleteLi.className = 'training-dropdown-item delete';
         deleteLi.textContent = '🗑 Удалить план';
-        deleteLi.addEventListener('click', async () => {
+        deleteLi.addEventListener('click', () => {
             if (confirm('Удалить запланированную тренировку?')) {
-                for (const rec of dayRecords.filter(r => r.isPlanned)) {
-                    await deleteJournalRecord(getUserJournalCollection(), rec.id);  // Удаление записи из дневника
-                }
+                const plannedIds = dayRecords.filter(r => r.isPlanned).map((rec) => rec.id).filter(Boolean);
+                plannedIds.forEach((recordId) => {
+                    deleteJournalRecord(getUserJournalCollection(), recordId);
+                });
+                state.journal = (state.journal || []).filter((item) => !plannedIds.includes(item.id));
                 showToast('План удалён');
                 removeTrainingDropdown();
                 render(); // Обновляем страницу после удаления
@@ -9645,7 +9857,9 @@ const openPlannedTraining = async (record) => {
     let program = state.programs.find(p => p.id === record.programId);
 
     if (!program) {
-        const snap = await getDocs(getUserProgramsCollection());
+        const snap = isOfflineModeActive()
+            ? await getDocsFromCache(getUserProgramsCollection())
+            : await getDocs(getUserProgramsCollection());
         const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
         program = list.find(p => p.id === record.programId);
     }
@@ -10293,9 +10507,10 @@ function renderJournalRecordDetails(container) {
     };
 
     const deleteTraining = () => {
-        openConfirmModal('Удалить эту тренировку?', async () => {
+        openConfirmModal('Удалить эту тренировку?', () => {
             try {
-                await deleteJournalRecord(getUserJournalCollection(), record.id);
+                deleteJournalRecord(getUserJournalCollection(), record.id);
+                state.journal = (state.journal || []).filter((item) => item.id !== record.id);
                 showToast('Тренировка удалена');
                 state.selectedJournalRecord = null;
                 render();
@@ -10348,7 +10563,10 @@ editBtn.addEventListener('click', () => {
     const formatted = `${day}.${month}.${year}`;
 
     try {
-      await updateJournalRecord(getUserJournalCollection(), record.id, { date: formatted });
+      updateJournalRecord(getUserJournalCollection(), record.id, { date: formatted });
+      record.date = formatted;
+      const stateRecord = (state.journal || []).find((item) => item.id === record.id);
+      if (stateRecord) stateRecord.date = formatted;
       showToast('Дата обновлена!');
       render();
     } catch (e) {
@@ -12026,7 +12244,7 @@ function syncRootScrollLockState() {
     if (!root) return;
 
     const hasScrollableOverflow = root.scrollHeight > root.clientHeight + 1;
-    root.classList.toggle('root-no-scroll', !hasScrollableOverflow);
+    root.classList.remove('root-no-scroll');
 
     if (!hasScrollableOverflow) {
         window.scrollTo(0, 0);
@@ -12078,6 +12296,28 @@ function ensureRootScrollLockBinding() {
             characterData: true
         });
     }
+}
+
+function hasActiveScrollLockGesture() {
+    return Boolean(document.querySelector(
+        '.program-reorder-ghost, .exercise-reorder-ghost, .set-reorder-ghost, .meal-reorder-ghost, .supplement-column-drag-chip, .supplement-column-drag-dose-overlay'
+    ));
+}
+
+function clearStaleAppScrollLocks(options = {}) {
+    if (options.force !== true && hasActiveScrollLockGesture()) return;
+
+    const root = document.getElementById('root');
+    root?.classList.remove('root-no-scroll', 'meal-calendar-root-locked');
+
+    const lockClasses = [
+        'program-reorder-lock',
+        'exercise-reorder-lock',
+        'meal-reorder-lock',
+        'supplement-column-drag-lock'
+    ];
+    document.documentElement.classList.remove(...lockClasses);
+    document.body.classList.remove(...lockClasses);
 }
 
 let initialBootstrapSettled = false;
@@ -12152,6 +12392,7 @@ syncStatusUnsubscribe = subscribeSyncStatus(() => {
     const syncSnapshot = getAppSyncStatus();
     if (getAppNetworkStatus().online !== false && !syncSnapshot.hasPendingWrites) {
         void schedulePendingMediaUploadFlush();
+        void schedulePendingStorageDeleteFlush();
     }
 });
 networkStatusUnsubscribe = subscribeNetworkStatus(() => {
@@ -12162,6 +12403,7 @@ networkStatusUnsubscribe = subscribeNetworkStatus(() => {
         maybeClaimExclusiveSessionAfterReconnect();
         maybePreloadSelectedCycleAfterReconnect();
         void schedulePendingMediaUploadFlush({ force: true });
+        void schedulePendingStorageDeleteFlush({ force: true });
     }
     exclusiveSessionWasOnline = isOnline;
 });
@@ -12184,6 +12426,7 @@ export function render() {
     ensureAppViewportHeightBinding();
     ensureNativeKeyboardBottomNavBinding();
     ensureRootScrollLockBinding();
+    clearStaleAppScrollLocks();
     cleanupSupplementTransientUi();
 
     // Сохраняем scrollTop текущего экрана перед перерисовкой.
@@ -12276,6 +12519,15 @@ export function render() {
     __lastViewKeyForScrollMemory = nextKey;
 }
 window.render = render;
+
+window.addEventListener('pageshow', () => clearStaleAppScrollLocks());
+window.addEventListener('focus', () => clearStaleAppScrollLocks());
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+        clearStaleAppScrollLocks();
+        scheduleRootScrollLockState();
+    }
+});
 
 runBootstrapStep('initBottomNav', initBottomNav);
 void Promise.resolve()
@@ -12669,11 +12921,16 @@ onAuthStateChanged(auth, async (user) => {
             return;
         }
 
-        try {
-            await refreshUserProfileFromServer();
-        } catch (e) {
-            console.warn('Профиль не загружен:', e);
-            state.userProfile = null;
+        await loadUserProfileFromCache(user.uid);
+        if (!isOfflineModeActive()) {
+            const profileRefreshUid = user.uid;
+            void refreshUserProfileFromServer().then(() => {
+                if (auth.currentUser?.uid === profileRefreshUid && userId === profileRefreshUid) {
+                    render();
+                }
+            }).catch((e) => {
+                console.warn('Профиль не загружен:', e);
+            });
         }
 
         // Если режим ещё не выбран — показываем выбор режима

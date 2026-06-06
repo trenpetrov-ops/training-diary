@@ -1,9 +1,9 @@
 import {
-    addDoc,
     arrayUnion,
     doc,
     getDoc,
     serverTimestamp,
+    setDoc,
     updateDoc,
     deleteDoc,
     writeBatch
@@ -30,15 +30,27 @@ export async function createCycle(firestoreDb, cyclesCollection, cycleData, opti
         return cycleRef;
     }
 
-    return addDoc(cyclesCollection, { ...cycleData });
+    const cycleRef = doc(cyclesCollection);
+    void setDoc(cycleRef, { ...cycleData }).catch((error) => {
+        console.error('[cycle-create] failed:', error);
+    });
+    return cycleRef;
 }
 
 export function updateCycle(cyclesCollection, cycleId, patch) {
     if (!cyclesCollection || !cycleId) return Promise.reject(new Error('cycle_ref_missing'));
-    return updateDoc(doc(cyclesCollection, cycleId), { ...patch });
+
+    void updateDoc(doc(cyclesCollection, cycleId), { ...patch }).catch((error) => {
+        console.error('[cycle-update] failed:', error);
+    });
+    return Promise.resolve();
 }
 
 export function deleteCycle(cyclesCollection, cycleId) {
     if (!cyclesCollection || !cycleId) return Promise.reject(new Error('cycle_ref_missing'));
-    return deleteDoc(doc(cyclesCollection, cycleId));
+
+    void deleteDoc(doc(cyclesCollection, cycleId)).catch((error) => {
+        console.error('[cycle-delete] failed:', error);
+    });
+    return Promise.resolve();
 }

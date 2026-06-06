@@ -325,7 +325,7 @@ export function renderProfilePage() {
                 render();
             } catch (e) {
                 console.error(e);
-                showToast('Не удалось сохранить. Проверьте правила Firestore и подключение.');
+                showToast(e?.message || 'Не удалось сохранить. Проверьте правила Firestore и подключение.');
             } finally {
                 save.disabled = false;
             }
@@ -386,6 +386,10 @@ export function renderProfilePage() {
 
     const refresh = createElement('button', 'btn btn-outline profile-refresh-btn', 'Обновить данные');
     refresh.onclick = async () => {
+        if (isOfflineModeActive()) {
+            showToast('Обновление профиля с сервера доступно только онлайн. Подключитесь к интернету и повторите.');
+            return;
+        }
         try {
             await refreshUserProfileFromServer();
             showToast('Данные обновлены с сервера');

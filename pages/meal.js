@@ -1,15 +1,11 @@
 ﻿import {
     doc,
-    setDoc,
     getDoc,
     getDocFromCache,
     getDocs,
-    updateDoc,
-    arrayUnion,
+    getDocsFromCache,
     collection,
     onSnapshot,
-    addDoc,
-    deleteDoc,
     deleteField,
     query,
     where,
@@ -45,9 +41,11 @@ import {
     requestAppChromeSync,
     showToast,
     isOfflineModeActive,
-    isOfflineMediaUploadUnsupportedError,
-    getOfflineMediaUploadUnavailableMessage,
-    uploadUserMediaFileWithProgress,
+    applyOfflineMediaSource,
+    bindPendingMediaUrlsToTarget,
+    discardPendingMediaDraftUrls,
+    flushPendingMediaUploadQueue,
+    uploadUserMediaFileOrQueueWithProgress,
     deleteUserFirebaseStorageFileByDownloadUrl
 } from '../script.js';
 import { debounce } from './supplement.js';
@@ -58,9 +56,7 @@ import {
     MEAL_NOTES_FIELD,
     normalizeMealsDataSnapshot,
     queueMealsDataSave as queueMealsDataSaveViaRepository,
-    saveMealGoalConfigPatch,
-    saveMealsDataDocument,
-    updateMealsDataDocument
+    saveMealGoalConfigPatch
 } from '../offline/repositories/meals-repository.js';
 import {
     createMealLibraryFood,
@@ -120,6 +116,31 @@ let mealNoGoalSummaryCurrentMode = localStorage.getItem(MEAL_NO_GOAL_SUMMARY_VIE
 const MEAL_GOAL_SUMMARY_VIEW_KEY = 'mealGoalSummaryView';
 let mealGoalSummaryCurrentMode = localStorage.getItem(MEAL_GOAL_SUMMARY_VIEW_KEY) === 'current';
 const MEAL_NOTE_MAX_LENGTH = 40;
+
+function getMealDocsCacheAware(refOrQuery) {
+    return isOfflineModeActive()
+        ? getDocsFromCache(refOrQuery)
+        : getDocs(refOrQuery);
+}
+
+async function getMealDocCacheFirst(ref) {
+    try {
+        return await getDocFromCache(ref);
+    } catch (cacheError) {
+        if (isOfflineModeActive()) throw cacheError;
+        return getDoc(ref);
+    }
+}
+
+async function getMealDocsCacheFirst(refOrQuery) {
+    try {
+        return await getDocsFromCache(refOrQuery);
+    } catch (cacheError) {
+        if (isOfflineModeActive()) throw cacheError;
+        return getDocs(refOrQuery);
+    }
+}
+
 function syncMealAppChrome() {
     try {
         requestAppChromeSync();
@@ -226,8 +247,12 @@ function queueMealsDataSave(cycleRef, dateStr, mealsData, options = {}) {
     });
 }
 
-async function saveSelectedDateMealsData(cycleRef, dateStr, mealsData, options = {}) {
-    await saveMealsDataDocument(cycleRef, dateStr, mealsData, options);
+function saveSelectedDateMealsData(cycleRef, dateStr, mealsData, options = {}) {
+    queueMealsDataSave(cycleRef, dateStr, mealsData, {
+        ...options,
+        delayMs: Number.isFinite(options.delayMs) ? Math.max(0, Number(options.delayMs)) : 0
+    });
+    return Promise.resolve();
 }
 
 async function saveSelectedMealItems(mealId, items, options = {}) {
@@ -366,28 +391,6 @@ async function deleteMealSectionAndPersist(mealId) {
     await saveSelectedDateMealsData(cycleRef, state.selectedDate, nextMealsData);
 }
 
-function queueMealsDataSaveLegacy(cycleRef, dateStr, mealsData, options = {}) {
-    if (!cycleRef || !dateStr) return;
-
-    const snapshot = normalizeMealsDataSnapshotLegacy(mealsData);
-    const writerKey = `${cycleRef.path}::${dateStr}`;
-    const delayMs = Number.isFinite(options.delayMs) ? Math.max(0, Number(options.delayMs)) : 420;
-    const errorMessage = options.errorMessage || 'Не удалось сохранить изменения в питании';
-
-    void mealsDocWriter.schedule(writerKey, async () => {
-        const mealRef = doc(cycleRef, 'meals', dateStr);
-        if (hasAnyFoodInDoc(snapshot)) {
-            await setDoc(mealRef, snapshot);
-        } else {
-            await deleteDoc(mealRef);
-        }
-    }, { delayMs }).catch((error) => {
-        console.error('[meal-save] failed:', error);
-        showToast(errorMessage);
-    });
-}
-
-
 // функция сброса
 function resetMealsListener() {
     if (unsubscribeMeals) {
@@ -422,6 +425,14 @@ export function destroyMealShellState() {
     mealMainEl = null;
     mealOverlayEl = null;
     mealShellEl = null;
+}
+
+function clearStaleMealScrollLocks() {
+    if (__activeMealSectionReorder) return;
+
+    document.getElementById('root')?.classList.remove('root-no-scroll', 'meal-calendar-root-locked');
+    document.documentElement.classList.remove('meal-reorder-lock');
+    document.body.classList.remove('meal-reorder-lock');
 }
 
 function getMealScrollTarget() {
@@ -506,7 +517,7 @@ function syncMealRootScrollAvailability() {
     if (!root) return;
 
     const hasScrollableOverflow = root.scrollHeight > root.clientHeight + 1;
-    root.classList.toggle('root-no-scroll', !hasScrollableOverflow);
+    root.classList.remove('root-no-scroll');
 
     if (!hasScrollableOverflow) {
         root.scrollTop = 0;
@@ -1798,8 +1809,15 @@ async function getFoodDocumentRef(foodId) {
     const cycleRef = getCycleDocRef();
     if (libCol) {
         const r = doc(libCol, foodId);
-        const s = await getDoc(r);
-        if (s.exists()) return r;
+        try {
+            const cached = await getDocFromCache(r);
+            if (cached.exists()) return r;
+        } catch (_) {}
+        if (isOfflineModeActive()) return r;
+        try {
+            const s = await getDoc(r);
+            if (s.exists()) return r;
+        } catch (_) {}
     }
     if (cycleRef) return doc(cycleRef, 'foods', foodId);
     return null;
@@ -1812,8 +1830,15 @@ async function getRecipeDocumentRef(recipeId) {
     const cycleRef = getCycleDocRef();
     if (libCol) {
         const r = doc(libCol, recipeId);
-        const s = await getDoc(r);
-        if (s.exists()) return r;
+        try {
+            const cached = await getDocFromCache(r);
+            if (cached.exists()) return r;
+        } catch (_) {}
+        if (isOfflineModeActive()) return r;
+        try {
+            const s = await getDoc(r);
+            if (s.exists()) return r;
+        } catch (_) {}
     }
     if (cycleRef) return doc(cycleRef, 'recipes', recipeId);
     return null;
@@ -2017,6 +2042,7 @@ async function unlinkLocalFoodFromGlobalCatalog(foodId) {
 
 async function syncSharedFoodToGlobalCatalogIfNeeded(foodId, patch) {
     try {
+        if (isOfflineModeActive()) return;
         const libCol = getMealLibraryFoodsCollection();
         const gCol = getGlobalFoodCatalogCollection();
         const uid = getCurrentAuthUid();
@@ -2205,8 +2231,11 @@ function isMealPhotoItem(item = {}) {
 
 async function addMealPhotoToCurrentMeal(mealId, photoUrl) {
     if (!mealId || !state.selectedDate || !photoUrl) return;
+    const cycleRef = getCycleDocRef();
+    const dateStr = state.selectedDate;
+    if (!cycleRef || !dateStr) return;
 
-    appendItemToSelectedMeal({
+    const saved = appendItemToSelectedMeal({
         id: crypto.randomUUID(),
         isMealPhoto: true,
         photoUrl: String(photoUrl).trim(),
@@ -2217,6 +2246,15 @@ async function addMealPhotoToCurrentMeal(mealId, photoUrl) {
         delayMs: 260,
         errorMessage: 'Не удалось сохранить фото в приёме'
     });
+
+    if (!saved) return;
+
+    await bindPendingMediaUrlsToTarget([photoUrl], {
+        type: 'meal-photo',
+        docPath: doc(cycleRef, 'meals', dateStr).path,
+        mealId
+    });
+    void flushPendingMediaUploadQueue();
 }
 
 function getMealSectionNoteIconMarkup() {
@@ -2316,10 +2354,6 @@ function openMealPhotoCaptureFlow(mealId) {
     };
 
     const openPicker = () => {
-        if (isOfflineModeActive()) {
-            showToast(getOfflineMediaUploadUnavailableMessage(), 'error');
-            return;
-        }
         fileInput.value = '';
         fileInput.click();
     };
@@ -2363,20 +2397,20 @@ function openMealPhotoCaptureFlow(mealId) {
             saveBtn.disabled = true;
 
             try {
-                const uploadedUrl = await uploadUserMediaFileWithProgress(currentFile, 'meal-photos', (percent) => {
+                const uploadedUrl = await uploadUserMediaFileOrQueueWithProgress(currentFile, 'meal-photos', (percent) => {
                     saveBtn.textContent = percent >= 100 ? 'Сохранение...' : `Загрузка ${percent}%`;
                 });
 
                 await addMealPhotoToCurrentMeal(mealId, uploadedUrl);
                 closeFlow();
-                showToast('Фото добавлено в прием');
+                showToast(
+                    String(uploadedUrl || '').startsWith('local-media://')
+                        ? 'Фото сохранено на устройстве и загрузится при появлении интернета'
+                        : 'Фото добавлено в прием'
+                );
             } catch (error) {
                 console.error(error);
-                showToast(
-                    isOfflineMediaUploadUnsupportedError(error)
-                        ? getOfflineMediaUploadUnavailableMessage()
-                        : 'Не удалось сохранить фото'
-                );
+                showToast('Не удалось сохранить фото');
                 retakeBtn.disabled = false;
                 saveBtn.disabled = false;
                 saveBtn.textContent = 'Сохранить';
@@ -4566,6 +4600,8 @@ function closeMealOverlay() {
     mealOverlayEl.innerHTML = '';
     mealOverlayEl.style.display = 'none';
     mealOverlayStack = [];
+    clearStaleMealScrollLocks();
+    scheduleMealRootScrollAvailabilitySync();
     syncMealOverlayBottomNav();
     syncMealAppChrome();
 }
@@ -5939,6 +5975,7 @@ function calcRecipeIngredientsTotals(ingredients = []) {
 export async function renderMealPage() {
     if (!ensureCycleSelected(render)) return;
 
+    clearStaleMealScrollLocks();
     getFoodsMap();
 
     state.currentPage = 'meal';
@@ -10046,6 +10083,10 @@ async function renderFoodDetails() {
                     }
                 },
                 global: async () => {
+                    if (isOfflineModeActive()) {
+                        showToast(GLOBAL_CATALOG_ONLINE_ONLY_MESSAGE);
+                        return;
+                    }
                     const gCol = getGlobalFoodCatalogCollection();
                     const sharedId = await getCurrentSharedId();
                     if (!gCol || !sharedId || !canEditLibraryFood) {
@@ -10064,6 +10105,10 @@ async function renderFoodDetails() {
                     }
                 },
                 both: async () => {
+                    if (isOfflineModeActive()) {
+                        showToast(GLOBAL_CATALOG_ONLINE_ONLY_MESSAGE);
+                        return;
+                    }
                     const gCol = getGlobalFoodCatalogCollection();
                     if (!gCol || !canEditLibraryFood) {
                         showToast('Не удалось удалить из общей базы');
@@ -10236,6 +10281,10 @@ async function renderFoodDetails() {
             shareBtn.onclick = async (e) => {
                 e.stopPropagation();
                 try {
+                    if (isOfflineModeActive()) {
+                        showToast(GLOBAL_CATALOG_ONLINE_ONLY_MESSAGE);
+                        return;
+                    }
                     shareBtn.disabled = true;
                     const libCol = getMealLibraryFoodsCollection();
                     const gCol = getGlobalFoodCatalogCollection();
@@ -10338,6 +10387,10 @@ async function renderFoodDetails() {
             delGlobalBtn.onclick = () => {
                 openConfirmModal('Удалить эту запись из общей базы для всех пользователей?', async () => {
                     try {
+                        if (isOfflineModeActive()) {
+                            showToast(GLOBAL_CATALOG_ONLINE_ONLY_MESSAGE);
+                            return;
+                        }
                         await deleteGlobalMealFoodRecord(gCol, gid);
                         const localFoodId = await findLocalFoodIdByGlobalCatalogId(gid);
                         if (localFoodId) {
@@ -11453,7 +11506,7 @@ function getDatesBetween(startDate, endDate) {
 }
 
 async function generateMealsPdfRange(cycle, start, end) {
-    const foodsMap = await getFoodsMap();
+    const foodsMap = await getFoodsMapForReport();
     const dates = getDatesBetween(start, end);
 
     let bodyHtml = '';
@@ -11854,21 +11907,71 @@ export function renderMealsReportPage(htmlContent) {
 }
 
 
+async function getFoodsMapForReport() {
+    const libKey = getMealLibraryContextKey();
+
+    if (foodsMapCache && foodsMapLibraryKey === libKey) {
+        return foodsMapCache;
+    }
+
+    const map = {};
+    const cycleRef = getCycleDocRef();
+    const libCol = getMealLibraryFoodsCollection();
+
+    if (libCol) {
+        try {
+            const libSnap = await getMealDocsCacheFirst(libCol);
+            libSnap.forEach(d => {
+                map[d.id] = d.data();
+            });
+        } catch (e) {
+            console.warn('getFoodsMapForReport: library read failed', e?.code);
+        }
+    }
+
+    if (cycleRef) {
+        try {
+            const legacySnap = await getMealDocsCacheFirst(collection(cycleRef, 'foods'));
+            legacySnap.forEach(d => {
+                if (!map[d.id]) map[d.id] = d.data();
+            });
+        } catch (e) {
+            console.warn('getFoodsMapForReport: cycle foods read skipped', e?.code);
+        }
+    }
+
+    if (libCol || cycleRef) {
+        foodsMapCache = map;
+        foodsMapLibraryKey = libKey;
+    }
+
+    return map;
+}
+
 async function getMealsByDate(date) {
+    if (date && state.selectedDate === date && mealsDataLoadedDate === date && state.mealsData) {
+        return normalizeMealsDataSnapshot(state.mealsData || {});
+    }
+
     const cycleRef = getCycleDocRef();
     if (!cycleRef) return {};
 
     const mealRef = doc(cycleRef, 'meals', date);
 
-    const snap = await getDoc(mealRef);
-    return snap.exists() ? snap.data() : {};
+    try {
+        const snap = await getMealDocCacheFirst(mealRef);
+        return snap.exists() ? normalizeMealsDataSnapshot(snap.data()) : {};
+    } catch (error) {
+        console.warn('getMealsByDate: cache/live read failed', error?.code);
+        return {};
+    }
 }
 
 
 // ========= сохраняем HTML и идем на страницу
 export async function generateMealsPdf(cycle, date) {
     const meals = await getMealsByDate(date);
-    const foodsMap = await getFoodsMap();
+    const foodsMap = await getFoodsMapForReport();
 
     const dayBlock = buildOneDayReportBlock(date, meals, foodsMap);
 
@@ -11881,40 +11984,6 @@ export async function generateMealsPdf(cycle, date) {
     state.currentPage = 'mealsReport';
     render();
 }
-// =================================================================
-// ❌ УДАЛЕНИЕ
-// =================================================================
-async function cleanupEmptyMealsDoc(mealRef) {
-    if (!mealRef) return;
-    const snap = await getDoc(mealRef);
-    if (!snap.exists()) return;
-
-    const data = snap.data() || {};
-    const mealKeys = Object.keys(data).filter(k => /^meal\d+$/.test(k));
-    const updates = {};
-
-    let hasAnyNonEmptyMeal = false;
-    for (const k of mealKeys) {
-        const arr = data[k];
-        if (Array.isArray(arr) && arr.length > 0) {
-            hasAnyNonEmptyMeal = true;
-        } else {
-            // Если приём пустой — удаляем поле, чтобы не оставались "следы".
-            updates[k] = deleteField();
-        }
-    }
-
-    // Если были пустые поля приёмов — подчистим их.
-    if (Object.keys(updates).length) {
-        await updateDoc(mealRef, updates);
-    }
-
-    // Если после чистки в документе не остаётся ни одного приёма с едой — удаляем документ дня целиком.
-    if (!hasAnyNonEmptyMeal) {
-        await deleteDoc(mealRef);
-    }
-}
-
 async function removeFoodFromMeal(mealId, index){
 
     const cycleRef = getCycleDocRef();
@@ -11939,9 +12008,15 @@ async function removeFoodFromMeal(mealId, index){
     });
 
     if (removed && isMealPhotoItem(removed)) {
-        void deleteUserFirebaseStorageFileByDownloadUrl(removed.photoUrl).catch((error) => {
-            console.warn('meal photo cleanup failed', error);
-        });
+        if (String(removed.photoUrl || '').startsWith('local-media://')) {
+            void discardPendingMediaDraftUrls([removed.photoUrl]).catch((error) => {
+                console.warn('meal pending photo cleanup failed', error);
+            });
+        } else {
+            void deleteUserFirebaseStorageFileByDownloadUrl(removed.photoUrl).catch((error) => {
+                console.warn('meal photo cleanup failed', error);
+            });
+        }
     }
 }
 
@@ -12453,7 +12528,7 @@ function renderMealSearch() {
     historyPreviewCacheKey = null;
 
     // Backfill search fields once per library so word-token search works for old products/recipes.
-    const mealSearchIndexReadyPromise = ensureMealSearchIndexFieldsOnce();
+    void ensureMealSearchIndexFieldsOnce();
 
     // Поиск по вкладкам: каждую вкладку очищаем при уходе с неё.
     if (!state.mealSearchQueryByTab || typeof state.mealSearchQueryByTab !== 'object') {
@@ -13923,11 +13998,6 @@ function renderMealSearch() {
         const historyPreview = await getHistoryPreview('recentlyUsed', 20);
         if (requestId !== loadRequestId) return;
         renderMixedFoodAndRecipes(listAll, historyPreview?.foods || [], historyPreview?.recipes || [], loadAndRender);
-
-        if (hasProductsTokenSearch || hasRecipesTokenSearch) {
-            await mealSearchIndexReadyPromise;
-            if (requestId !== loadRequestId) return;
-        }
 
         // Продукты / рецепты: постранично по сортировке + поиск по searchTokens любого слова.
         const sortProducts = state.mealSearchSortByTab?.products || 'new';
@@ -16670,7 +16740,7 @@ async function getRecipes(query = '') {
             return;
         }
         try {
-            const snap = await getDocs(libCol);
+            const snap = await getMealDocsCacheAware(libCol);
             recipesCache = snap.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() }));
         } catch (e) {
             console.warn('getRecipes cache: read failed', e?.code);
@@ -17117,7 +17187,7 @@ function createMealPhotoSwipeItem({ item, index, mealId }) {
     const text = createElement('div', 'meal-food-text meal-food-text--photo');
     text.style.cursor = 'pointer';
     const preview = createElement('img', 'meal-photo-thumb');
-    preview.src = item.photoUrl;
+    applyOfflineMediaSource(preview, item.photoUrl, 'photo');
     preview.alt = item.name || 'Фото продукта';
 
     const meta = createElement('div', 'meal-photo-meta');
@@ -17654,7 +17724,7 @@ async function getFoodsMap(force = false) {
 
     if (libCol) {
         try {
-            const libSnap = await getDocs(libCol);
+            const libSnap = await getMealDocsCacheAware(libCol);
             libSnap.forEach(d => {
                 map[d.id] = d.data();
             });
@@ -17665,7 +17735,7 @@ async function getFoodsMap(force = false) {
 
     if (cycleRef) {
         try {
-            const legacySnap = await getDocs(collection(cycleRef, 'foods'));
+            const legacySnap = await getMealDocsCacheAware(collection(cycleRef, 'foods'));
             legacySnap.forEach(d => {
                 if (!map[d.id]) map[d.id] = d.data();
             });
@@ -17753,7 +17823,7 @@ async function ensureMealSearchIndexFieldsOnce() {
 
         if (foodsCol) {
             try {
-                const foodsSnap = await getDocs(foodsCol);
+                const foodsSnap = await getMealDocsCacheAware(foodsCol);
                 const docs = foodsSnap.docs || [];
                 let batch = writeBatch(db);
                 let ops = 0;
@@ -17788,7 +17858,7 @@ async function ensureMealSearchIndexFieldsOnce() {
 
         if (recipesCol) {
             try {
-                const recipesSnap = await getDocs(recipesCol);
+                const recipesSnap = await getMealDocsCacheAware(recipesCol);
                 const docs = recipesSnap.docs || [];
                 let batch = writeBatch(db);
                 let ops = 0;
@@ -17860,7 +17930,7 @@ async function getFoodsPreview(sortId, take = MEAL_SEARCH_PREVIEW_LIMIT) {
     const lim = Math.max(40, take * 3);
     let items = [];
     try {
-        const snap = await getDocs(query(foodsCol, orderBy(field, dir), limit(lim)));
+        const snap = await getMealDocsCacheAware(query(foodsCol, orderBy(field, dir), limit(lim)));
         items = (snap.docs || []).map(d => ({ id: d.id, ...d.data() }));
     } catch (e) {
         console.warn('getFoodsPreview failed', e?.code);
@@ -17888,7 +17958,7 @@ async function getRecipesPreview(sortId, take = MEAL_SEARCH_PREVIEW_LIMIT) {
     const lim = Math.max(40, take * 3);
     let items = [];
     try {
-        const snap = await getDocs(query(recipesCol, orderBy(field, dir), limit(lim)));
+        const snap = await getMealDocsCacheAware(query(recipesCol, orderBy(field, dir), limit(lim)));
         items = (snap.docs || []).map(d => ({ id: d.id, ...d.data() }));
     } catch (e) {
         console.warn('getRecipesPreview failed', e?.code);
@@ -17916,7 +17986,7 @@ async function getHistoryPreview(sortId, take = 20) {
 
     let mealDocsSnap;
     try {
-        mealDocsSnap = await getDocs(collection(cycleRef, 'meals'));
+        mealDocsSnap = await getMealDocsCacheAware(collection(cycleRef, 'meals'));
     } catch (e) {
         console.warn('getHistoryPreview: cannot read cycle meals', e?.code);
         historyPreviewCache = { foods: [], recipes: [] };

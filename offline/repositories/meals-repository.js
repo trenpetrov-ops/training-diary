@@ -65,9 +65,15 @@ export function saveMealsDataDocument(cycleRef, dateStr, mealsData, options = {}
     const snapshot = normalizeMealsDataSnapshot(mealsData, options);
     const mealRef = doc(cycleRef, 'meals', dateStr);
     if (hasAnyMealField(snapshot) || hasAnyMealNotes(snapshot)) {
-        return setDoc(mealRef, snapshot);
+        void setDoc(mealRef, snapshot).catch((error) => {
+            console.error('[meal-save-document] failed:', error);
+        });
+        return Promise.resolve();
     }
-    return deleteDoc(mealRef);
+    void deleteDoc(mealRef).catch((error) => {
+        console.error('[meal-delete-document] failed:', error);
+    });
+    return Promise.resolve();
 }
 
 export function queueMealsDataSave(cycleRef, dateStr, mealsData, options = {}) {
@@ -103,19 +109,28 @@ export function updateMealsDataDocument(cycleRef, dateStr, patch, options = {}) 
         normalizedPatch[key] = deleteField();
     });
 
-    return updateDoc(doc(cycleRef, 'meals', dateStr), normalizedPatch);
+    void updateDoc(doc(cycleRef, 'meals', dateStr), normalizedPatch).catch((error) => {
+        console.error('[meal-update-document] failed:', error);
+    });
+    return Promise.resolve();
 }
 
 export function saveMealGoalConfigPatch(cycleRef, patch) {
     if (!cycleRef) return Promise.resolve();
-    return setDoc(cycleRef, {
+    void setDoc(cycleRef, {
         mealGoalConfig: { ...(patch || {}) }
-    }, { merge: true });
+    }, { merge: true }).catch((error) => {
+        console.error('[meal-goal-save] failed:', error);
+    });
+    return Promise.resolve();
 }
 
 export function clearMealGoalConfig(cycleRef) {
     if (!cycleRef) return Promise.resolve();
-    return updateDoc(cycleRef, {
+    void updateDoc(cycleRef, {
         mealGoalConfig: deleteField()
+    }).catch((error) => {
+        console.error('[meal-goal-clear] failed:', error);
     });
+    return Promise.resolve();
 }

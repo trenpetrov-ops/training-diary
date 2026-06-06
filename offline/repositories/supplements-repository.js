@@ -9,7 +9,10 @@ export function cloneSupplementPlanSnapshot(planData = { supplements: [], data: 
 
 export function saveSupplementPlanDocument(cycleRef, planData) {
     if (!cycleRef) return Promise.resolve();
-    return updateDoc(cycleRef, { supplementPlan: cloneSupplementPlanSnapshot(planData) });
+    void updateDoc(cycleRef, { supplementPlan: cloneSupplementPlanSnapshot(planData) }).catch((error) => {
+        console.error('[supplement-save-document] failed:', error);
+    });
+    return Promise.resolve();
 }
 
 export function queueSupplementPlanSave(cycleRef, planData, options = {}) {
@@ -22,7 +25,13 @@ export function queueSupplementPlanSave(cycleRef, planData, options = {}) {
 
     void supplementPlanWriter.schedule(
         `${cycleRef.path}::supplementPlan`,
-        () => updateDoc(cycleRef, { supplementPlan: snapshot }),
+        () => {
+            void updateDoc(cycleRef, { supplementPlan: snapshot }).catch((error) => {
+                console.error('[supplement-save] failed:', error);
+                onError?.(error, errorMessage);
+            });
+            return Promise.resolve();
+        },
         { delayMs }
     ).catch((error) => {
         console.error('[supplement-save] failed:', error);

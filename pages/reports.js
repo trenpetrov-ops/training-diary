@@ -11,7 +11,6 @@ import {
     showToast,
     openConfirmModal,
     openDateModal,
-    isOfflineModeActive,
     applyOfflineMediaBackground,
     applyOfflineMediaSource,
     bindPendingMediaUrlsToTarget,
@@ -20,6 +19,32 @@ import {
     uploadUserMediaFileOrQueueWithProgress,
     deleteUserFirebaseStorageFileByDownloadUrl
 } from '../script.js';
+
+function normalizeReportPhotoUrl(url) {
+    return typeof url === 'string' ? url.trim() : '';
+}
+
+function isLocalPendingReportPhotoUrl(url) {
+    return normalizeReportPhotoUrl(url).startsWith('local-media://');
+}
+
+function cleanupReportPhotoUrl(url) {
+    const normalizedUrl = normalizeReportPhotoUrl(url);
+    if (!normalizedUrl) return;
+
+    const cleanupTask = isLocalPendingReportPhotoUrl(normalizedUrl)
+        ? discardPendingMediaDraftUrls([normalizedUrl])
+        : deleteUserFirebaseStorageFileByDownloadUrl(normalizedUrl);
+
+    void Promise.resolve(cleanupTask).catch((error) => {
+        console.warn('[reports] photo cleanup failed:', error);
+    });
+}
+
+function cleanupReportPhotoUrls(urls) {
+    Array.from(new Set((urls || []).map(normalizeReportPhotoUrl).filter(Boolean)))
+        .forEach(cleanupReportPhotoUrl);
+}
 
 // =================================================================
 // 🌟 НОВАЯ ФУНКЦИЯ: РЕНДЕР СТРАНИЦЫ ОТЧЕТОВ (ИСПРАВЛЕНО)
@@ -146,9 +171,8 @@ export function renderReportsPage() {
 
             const deleteBtn = createElement('button', 'btn btn-small btn-danger', '🗑️ Удалить');
             deleteBtn.addEventListener('click', () => {
-                openConfirmModal("Удалить этот отчет?", async () => {
-                    await deleteReport(report.id);
-                    showToast("Отчет удален!");
+                openConfirmModal("Удалить этот отчет?", () => {
+                    deleteReport(report.id);
                 });
             });
 
@@ -190,19 +214,23 @@ export function renderReportsPage() {
         reportToEdit.comment = '';
     }
 
-    const initialPendingPhotoUrls = new Set(
-        (Array.isArray(reportToEdit.photos) ? reportToEdit.photos : [])
-            .map((photo) => String(photo?.url || '').trim())
-            .filter((url) => url.startsWith('local-media://'))
+    if (!Array.isArray(reportToEdit.metrics)) reportToEdit.metrics = [];
+    if (!Array.isArray(reportToEdit.photos)) reportToEdit.photos = [];
+
+    const initialPhotoUrls = new Set(
+        reportToEdit.photos
+            .map((photo) => normalizeReportPhotoUrl(photo?.url))
+            .filter(Boolean)
     );
+    const removedInitialPhotoUrls = new Set();
     let reportModalSaved = false;
 
     const closeReportModal = async () => {
         if (!reportModalSaved) {
-            const draftPendingUrls = (Array.isArray(reportToEdit.photos) ? reportToEdit.photos : [])
-                .map((photo) => String(photo?.url || '').trim())
-                .filter((url) => url.startsWith('local-media://') && !initialPendingPhotoUrls.has(url));
-            await discardPendingMediaDraftUrls(draftPendingUrls);
+            const draftPhotoUrls = reportToEdit.photos
+                .map((photo) => normalizeReportPhotoUrl(photo?.url))
+                .filter((url) => url && !initialPhotoUrls.has(url));
+            cleanupReportPhotoUrls(draftPhotoUrls);
         }
         overlay.remove();
     };
@@ -310,7 +338,8 @@ export function renderReportsPage() {
 
     // Инициализация списков
     renderMetricsList(reportToEdit.metrics, metricsListDiv, true);
-    renderPhotoControls(reportToEdit.photos, photosControlsDiv, reportToEdit.id);
+    const photoEditorOptions = { initialPhotoUrls, removedInitialPhotoUrls };
+    renderPhotoControls(reportToEdit.photos, photosControlsDiv, reportToEdit.id, photoEditorOptions);
     renderMetricsList(reportToEdit.metrics || [], metricsListDiv);
 
     // --- КНОПКИ УПРАВЛЕНИЯ ---
@@ -358,8 +387,10 @@ export function renderReportsPage() {
         const saved = await saveProgressReport(reportToSave, reportToEdit.id);
         if (!saved) return;
 
+        cleanupReportPhotoUrls(Array.from(removedInitialPhotoUrls));
         reportModalSaved = true;
         overlay.remove();
+        render();
     };
 
 
@@ -795,7 +826,7 @@ export function renderMetricsList(metrics, container, focusLast = false) {
 
 
 
-function renderPhotoControls(photos, container, reportId) {
+function renderPhotoControls(photos, container, reportId, options = {}) {
     container.innerHTML = '';
 
     // 1️⃣ Превью фотографий
@@ -828,18 +859,18 @@ function renderPhotoControls(photos, container, reportId) {
         deleteBtn.innerHTML = '?';
 
 
-        deleteBtn.addEventListener('click', async () => {
+        deleteBtn.addEventListener('click', () => {
             if (!confirm('Вы уверены, что хотите удалить это фото?')) return;
-            const url = typeof photo.url === 'string' ? photo.url : '';
+            const url = normalizeReportPhotoUrl(photo.url);
             if (url) {
-                if (url.startsWith('local-media://')) {
-                    await discardPendingMediaDraftUrls([url]);
+                if (options.initialPhotoUrls?.has(url)) {
+                    options.removedInitialPhotoUrls?.add(url);
                 } else {
-                    await deleteUserFirebaseStorageFileByDownloadUrl(url);
+                    cleanupReportPhotoUrl(url);
                 }
             }
             photos.splice(index, 1);
-            renderPhotoControls(photos, container, reportId);
+            renderPhotoControls(photos, container, reportId, options);
         });
 
         // Клик по превью — открытие полного фото
@@ -884,7 +915,7 @@ function renderPhotoControls(photos, container, reportId) {
                 showToast('Ошибка загрузки: ' + file.name, 'error');
             }
             }
-        renderPhotoControls(photos, container, reportId);
+        renderPhotoControls(photos, container, reportId, options);
         e.target.value = '';
     });
 
@@ -918,11 +949,24 @@ async function saveProgressReport(reportData, reportId = null) {
     }
     try {
         const reportRef = reportId
-            ? { path: reportsCollection.path + '/' + reportId }
+            ? { id: reportId, path: reportsCollection.path + '/' + reportId }
             : await createReport(reportsCollection, reportData);
 
         if (reportId) {
-            await updateReport(reportsCollection, reportId, reportData);
+            void updateReport(reportsCollection, reportId, reportData).catch((error) => {
+                console.error('[reports] update queue failed:', error);
+            });
+        }
+
+        const currentReports = Array.isArray(state.reports) ? state.reports : [];
+        if (reportId) {
+            const nextReport = { ...reportData, id: reportId };
+            const hasExistingReport = currentReports.some((report) => report?.id === reportId);
+            state.reports = hasExistingReport
+                ? currentReports.map((report) => report?.id === reportId ? { ...report, ...nextReport } : report)
+                : [nextReport, ...currentReports];
+        } else {
+            state.reports = [{ ...reportData, id: reportRef.id }, ...currentReports];
         }
 
         await bindPendingMediaUrlsToTarget(
@@ -943,17 +987,27 @@ async function saveProgressReport(reportData, reportId = null) {
 }
 
 // 🔥 НОВАЯ ФУНКЦИЯ: Удаление отчета
-async function deleteReport(reportId) {
-    if (!confirm('Вы уверены, что хотите удалить этот отчет о прогрессе?')) return;
+function deleteReport(reportId) {
     const reportsCollection = getReportsCollection();
     if (!reportsCollection) {
         showToast('Нет контекста цикла для удаления.');
         return;
     }
     try {
-        // 🔥 В реальном приложении здесь должна быть логика удаления фото из Storage
-        await deleteReportDocument(reportsCollection, reportId);
+        const reportToDelete = (Array.isArray(state.reports) ? state.reports : [])
+            .find((report) => report?.id === reportId);
+        const photoUrlsToCleanup = (Array.isArray(reportToDelete?.photos) ? reportToDelete.photos : [])
+            .map((photo) => normalizeReportPhotoUrl(photo?.url))
+            .filter(Boolean);
+
+        void deleteReportDocument(reportsCollection, reportId).catch((error) => {
+            console.error('[reports] delete queue failed:', error);
+        });
+        state.reports = (Array.isArray(state.reports) ? state.reports : [])
+            .filter((report) => report?.id !== reportId);
+        cleanupReportPhotoUrls(photoUrlsToCleanup);
         showToast('Отчет удален.');
+        render();
     } catch (error) {
         console.error("Ошибка удаления отчета:", error);
         showToast('Не удалось удалить отчет.');
