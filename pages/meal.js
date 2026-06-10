@@ -39,6 +39,7 @@ import {
     render,
     resolveServerApiUrl,
     requestAppChromeSync,
+    requestAppViewportHeightSync,
     showToast,
     isOfflineModeActive,
     applyOfflineMediaSource,
@@ -116,19 +117,150 @@ let mealNoGoalSummaryCurrentMode = localStorage.getItem(MEAL_NO_GOAL_SUMMARY_VIE
 const MEAL_GOAL_SUMMARY_VIEW_KEY = 'mealGoalSummaryView';
 let mealGoalSummaryCurrentMode = localStorage.getItem(MEAL_GOAL_SUMMARY_VIEW_KEY) === 'current';
 const MEAL_NOTE_MAX_LENGTH = 40;
+const MEAL_CACHE_LIVE_FALLBACK_TIMEOUT_MS = 2600;
+const MEAL_DAY_SNAPSHOT_CACHE_PREFIX = 'mealDaySnapshot:v1';
 
-function getMealDocsCacheAware(refOrQuery) {
-    return isOfflineModeActive()
-        ? getDocsFromCache(refOrQuery)
-        : getDocs(refOrQuery);
+function getMealDaySnapshotCacheKey(dateStr = state.selectedDate, cycleId = state.selectedCycleId) {
+    const safeCycleId = String(cycleId || '').trim();
+    const safeDate = String(dateStr || '').trim();
+    if (!safeCycleId || !safeDate) return '';
+    return `${MEAL_DAY_SNAPSHOT_CACHE_PREFIX}:${safeCycleId}:${safeDate}`;
 }
 
-async function getMealDocCacheFirst(ref) {
+function readMealDaySnapshotCache(dateStr = state.selectedDate, cycleId = state.selectedCycleId) {
+    const key = getMealDaySnapshotCacheKey(dateStr, cycleId);
+    if (!key) return { hit: false, data: null };
+
+    try {
+        const raw = localStorage.getItem(key);
+        if (!raw) return { hit: false, data: null };
+
+        const parsed = JSON.parse(raw);
+        if (String(parsed?.cycleId || '') !== String(cycleId || '')) return { hit: false, data: null };
+        if (String(parsed?.dateStr || '') !== String(dateStr || '')) return { hit: false, data: null };
+
+        return {
+            hit: true,
+            data: normalizeMealsDataForMealUi(parsed?.data || {})
+        };
+    } catch (error) {
+        console.warn('meal day snapshot cache read failed', error);
+        return { hit: false, data: null };
+    }
+}
+
+function writeMealDaySnapshotCache(dateStr = state.selectedDate, mealsData = {}, cycleId = state.selectedCycleId, options = {}) {
+    const key = getMealDaySnapshotCacheKey(dateStr, cycleId);
+    if (!key) return;
+
+    try {
+        localStorage.setItem(key, JSON.stringify({
+            cycleId: String(cycleId || ''),
+            dateStr: String(dateStr || ''),
+            updatedAt: Date.now(),
+            data: normalizeMealsDataForMealUi(mealsData || {}, options)
+        }));
+    } catch (error) {
+        console.warn('meal day snapshot cache write failed', error);
+    }
+}
+
+function hasSelectedDateMealsReady(dateStr = state.selectedDate) {
+    return Boolean(
+        dateStr &&
+        mealsDataLoadedDate === dateStr &&
+        state.mealsData &&
+        typeof state.mealsData === 'object'
+    );
+}
+
+function hydrateSelectedDateMealsFromLocalSnapshot(dateStr = state.selectedDate) {
+    if (!dateStr || hasSelectedDateMealsReady(dateStr)) return hasSelectedDateMealsReady(dateStr);
+
+    const cached = readMealDaySnapshotCache(dateStr);
+    if (!cached.hit) return false;
+
+    state.mealsData = cached.data || {};
+    mealsDataLoadedDate = dateStr;
+
+    const hasFoodForSelectedDate = hasAnyFoodInMealsSnapshot(state.mealsData);
+    updateCachedWeekPresenceForDate(dateStr, hasFoodForSelectedDate);
+    updateCachedMonthMealsDailySummaryForDate(dateStr, state.mealsData);
+
+    return true;
+}
+
+function createMealLiveReadTimeoutError(timeoutMs) {
+    const error = new Error(`meal_live_read_timeout_${timeoutMs}`);
+    error.code = 'offline/live-read-timeout';
+    return error;
+}
+
+function getMealDocsLiveWithTimeout(refOrQuery, timeoutMs = MEAL_CACHE_LIVE_FALLBACK_TIMEOUT_MS) {
+    const normalizedTimeoutMs = Number.isFinite(timeoutMs) ? Math.max(0, Number(timeoutMs)) : 0;
+    if (normalizedTimeoutMs <= 0) {
+        return getDocs(refOrQuery);
+    }
+
+    return Promise.race([
+        getDocs(refOrQuery),
+        new Promise((_, reject) => {
+            window.setTimeout(() => reject(createMealLiveReadTimeoutError(normalizedTimeoutMs)), normalizedTimeoutMs);
+        })
+    ]);
+}
+
+function getMealDocLiveWithTimeout(ref, timeoutMs = MEAL_CACHE_LIVE_FALLBACK_TIMEOUT_MS) {
+    const normalizedTimeoutMs = Number.isFinite(timeoutMs) ? Math.max(0, Number(timeoutMs)) : 0;
+    if (normalizedTimeoutMs <= 0) {
+        return getDoc(ref);
+    }
+
+    return Promise.race([
+        getDoc(ref),
+        new Promise((_, reject) => {
+            window.setTimeout(() => reject(createMealLiveReadTimeoutError(normalizedTimeoutMs)), normalizedTimeoutMs);
+        })
+    ]);
+}
+
+async function getMealDocsCacheAware(refOrQuery, options = {}) {
+    try {
+        const cacheSnap = await getDocsFromCache(refOrQuery);
+        const cacheDocs = Array.isArray(cacheSnap?.docs) ? cacheSnap.docs : [];
+        if (cacheDocs.length > 0 || isOfflineModeActive() || options.liveWhenCacheEmpty === false) {
+            return cacheSnap;
+        }
+
+        try {
+            const timeoutMs = Number.isFinite(options.liveTimeoutMs)
+                ? Number(options.liveTimeoutMs)
+                : MEAL_CACHE_LIVE_FALLBACK_TIMEOUT_MS;
+            return await getMealDocsLiveWithTimeout(refOrQuery, timeoutMs);
+        } catch (liveError) {
+            console.warn('meal cache-aware live fallback skipped', liveError?.code || liveError);
+            return cacheSnap;
+        }
+    } catch (cacheError) {
+        if (isOfflineModeActive() || options.cacheOnly === true) {
+            throw cacheError;
+        }
+        const timeoutMs = Number.isFinite(options.liveTimeoutMs)
+            ? Number(options.liveTimeoutMs)
+            : MEAL_CACHE_LIVE_FALLBACK_TIMEOUT_MS;
+        return getMealDocsLiveWithTimeout(refOrQuery, timeoutMs);
+    }
+}
+
+async function getMealDocCacheFirst(ref, options = {}) {
     try {
         return await getDocFromCache(ref);
     } catch (cacheError) {
-        if (isOfflineModeActive()) throw cacheError;
-        return getDoc(ref);
+        if (isOfflineModeActive() || options.cacheOnly === true) throw cacheError;
+        const timeoutMs = Number.isFinite(options.liveTimeoutMs)
+            ? Number(options.liveTimeoutMs)
+            : MEAL_CACHE_LIVE_FALLBACK_TIMEOUT_MS;
+        return getMealDocLiveWithTimeout(ref, timeoutMs);
     }
 }
 
@@ -147,8 +279,242 @@ function syncMealAppChrome() {
     } catch (_) {}
 }
 
-function applySelectedDateMealsData(mealsData = {}, dateStr = state.selectedDate) {
-    const normalized = normalizeMealsDataSnapshot(mealsData);
+const MEAL_PRESS_EFFECT_CLASSES = [
+    'meal-control-pressed',
+    'meal-surface-pressed',
+    'meal-food-item-pressed',
+    'meal-action-plan-pressed',
+    'meal-action-delete-pressed',
+    'meal-action-note-pressed',
+    'meal-action-stub-pressed'
+];
+const MEAL_SWIPE_PRESS_DELAY_MS = 130;
+const MEAL_SWIPE_PRESS_MOVE_CANCEL_PX = 6;
+const MEAL_SEARCH_ADD_CONFIRM_MS = 700;
+const MEAL_SEARCH_ADD_CONFIRM_PRESS_MS = 90;
+
+function getMealSearchAddButtonPlusMarkup() {
+    return `
+        <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24">
+            <title>Plus SVG Icon</title>
+            <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2" d="M12 20v-8m0 0V4m0 8h8m-8 0H4"></path>
+        </svg>
+    `;
+}
+
+function getMealSearchAddButtonConfirmMarkup() {
+    return `
+        <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+            <title>Confirm SVG Icon</title>
+            <path fill="none" stroke="currentColor" stroke-dasharray="26" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 11l6 6l10 -10">
+                <animate fill="freeze" attributeName="stroke-dashoffset" dur="0.6s" values="26;0"></animate>
+            </path>
+        </svg>
+    `;
+}
+
+function clearMealSearchAddButtonTimers(button) {
+    if (!(button instanceof HTMLElement)) return;
+    const timerId = Number(button.dataset.mealSearchAddConfirmTimer || 0);
+    if (timerId) {
+        window.clearTimeout(timerId);
+    }
+    const startTimerId = Number(button.dataset.mealSearchAddConfirmStartTimer || 0);
+    if (startTimerId) {
+        window.clearTimeout(startTimerId);
+    }
+    delete button.dataset.mealSearchAddConfirmTimer;
+    delete button.dataset.mealSearchAddConfirmStartTimer;
+}
+
+function attachMealSearchAddButtonPressEffect(button) {
+    if (!(button instanceof HTMLElement) || button.dataset.mealSearchAddPressBound === '1') return;
+
+    const press = (event) => {
+        if (button.disabled || button.getAttribute('aria-disabled') === 'true') return;
+        if (event?.button != null && event.button !== 0) return;
+        button.classList.remove('meal-search-add-btn--restoring');
+        button.classList.add('meal-search-add-btn--pressed');
+    };
+    const release = () => {
+        if (button.classList.contains('meal-search-add-btn--confirmed')) return;
+        button.classList.remove('meal-search-add-btn--pressed');
+    };
+
+    button.addEventListener('pointerdown', press, { passive: true });
+    button.addEventListener('pointerup', release, { passive: true });
+    button.addEventListener('pointercancel', release, { passive: true });
+    button.addEventListener('pointerleave', release, { passive: true });
+    button.addEventListener('blur', release);
+    button.addEventListener('dragstart', release);
+    button.dataset.mealSearchAddPressBound = '1';
+}
+
+function setMealSearchAddButtonIdle(button, options = {}) {
+    if (!(button instanceof HTMLElement)) return;
+    const animateRestore = options.animateRestore === true;
+    clearMealSearchAddButtonTimers(button);
+    button.classList.remove('meal-search-add-btn--confirmed');
+    button.classList.remove('meal-search-add-btn--pressed');
+    button.classList.remove('meal-search-add-btn--restoring');
+    button.innerHTML = getMealSearchAddButtonPlusMarkup();
+    attachMealSearchAddButtonPressEffect(button);
+
+    if (animateRestore) {
+        button.classList.add('meal-search-add-btn--restoring');
+        requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+                button.classList.remove('meal-search-add-btn--restoring');
+            });
+        });
+    }
+}
+
+function showMealSearchAddButtonConfirm(button, durationMs = MEAL_SEARCH_ADD_CONFIRM_MS) {
+    if (!(button instanceof HTMLElement)) return Promise.resolve();
+    clearMealSearchAddButtonTimers(button);
+    button.classList.remove('meal-search-add-btn--confirmed', 'meal-search-add-btn--restoring');
+    button.classList.add('meal-search-add-btn--pressed');
+    button.innerHTML = getMealSearchAddButtonPlusMarkup();
+
+    return new Promise((resolve) => {
+        const startTimerId = window.setTimeout(() => {
+            button.classList.remove('meal-search-add-btn--pressed', 'meal-search-add-btn--restoring');
+            button.classList.add('meal-search-add-btn--confirmed');
+            button.innerHTML = getMealSearchAddButtonConfirmMarkup();
+
+            const nextTimerId = window.setTimeout(() => {
+                setMealSearchAddButtonIdle(button, { animateRestore: true });
+                resolve();
+            }, Math.max(0, Number(durationMs) || 0));
+            button.dataset.mealSearchAddConfirmTimer = String(nextTimerId);
+        }, MEAL_SEARCH_ADD_CONFIRM_PRESS_MS);
+        button.dataset.mealSearchAddConfirmStartTimer = String(startTimerId);
+    });
+}
+
+function clearMealPressedState(element) {
+    if (!(element instanceof HTMLElement)) return;
+    MEAL_PRESS_EFFECT_CLASSES.forEach((className) => element.classList.remove(className));
+    const currentClass = element.dataset.mealPressClass;
+    if (currentClass) {
+        element.classList.remove(currentClass);
+    }
+}
+
+function attachMealPressedClassEffect(element, pressedClass, options = {}) {
+    if (!(element instanceof HTMLElement) || !pressedClass) return;
+    const activationDelayMs = Number.isFinite(options.activationDelayMs)
+        ? Math.max(0, Number(options.activationDelayMs))
+        : 0;
+    const activateOnPointerUpOnly = options.activateOnPointerUpOnly === true;
+    const moveCancelPx = Number.isFinite(options.moveCancelPx)
+        ? Math.max(1, Number(options.moveCancelPx))
+        : 10;
+
+    element.dataset.mealPressClass = pressedClass;
+    element.classList.add('meal-press-ready');
+
+    if (element.dataset.mealPressBound === '1') {
+        clearMealPressedState(element);
+        return;
+    }
+
+    let startX = 0;
+    let startY = 0;
+    let isPressed = false;
+    let activationTimer = 0;
+    let hasMovedBeyondTap = false;
+    const MOVE_CANCEL_PX = moveCancelPx;
+
+    const addPressedClass = () => {
+        if (!isPressed) return;
+        clearMealPressedState(element);
+        element.classList.add(element.dataset.mealPressClass || pressedClass);
+    };
+
+    const clearActivationTimer = () => {
+        if (!activationTimer) return;
+        window.clearTimeout(activationTimer);
+        activationTimer = 0;
+    };
+
+    const activate = (event) => {
+        if (element.disabled || element.getAttribute('aria-disabled') === 'true') return;
+        if (event?.button != null && event.button !== 0) return;
+        const nestedPressTarget = event?.target instanceof Element
+            ? event.target.closest('.meal-press-ready')
+            : null;
+        if (nestedPressTarget && nestedPressTarget !== element && element.contains(nestedPressTarget)) return;
+        const nestedInteractiveTarget = event?.target instanceof Element
+            ? event.target.closest('button, input, textarea, select, a, [role="button"]')
+            : null;
+        if (nestedInteractiveTarget && nestedInteractiveTarget !== element && element.contains(nestedInteractiveTarget)) return;
+        startX = event?.clientX ?? 0;
+        startY = event?.clientY ?? 0;
+        isPressed = true;
+        hasMovedBeyondTap = false;
+        clearMealPressedState(element);
+        clearActivationTimer();
+
+        if (activateOnPointerUpOnly) return;
+
+        if (activationDelayMs > 0) {
+            activationTimer = window.setTimeout(() => {
+                activationTimer = 0;
+                addPressedClass();
+            }, activationDelayMs);
+        } else {
+            addPressedClass();
+        }
+    };
+
+    const deactivate = () => {
+        isPressed = false;
+        hasMovedBeyondTap = false;
+        clearActivationTimer();
+        clearMealPressedState(element);
+    };
+
+    const completePress = (event) => {
+        if (!isPressed) return;
+
+        const movedX = Math.abs((event?.clientX ?? startX) - startX);
+        const movedY = Math.abs((event?.clientY ?? startY) - startY);
+        const isTap = !hasMovedBeyondTap && movedX <= MOVE_CANCEL_PX && movedY <= MOVE_CANCEL_PX;
+
+        if (activateOnPointerUpOnly) {
+            if (isTap) addPressedClass();
+            window.setTimeout(deactivate, isTap ? 120 : 0);
+            return;
+        }
+
+        if (activationDelayMs > 0 && activationTimer) {
+            clearActivationTimer();
+            if (isTap) addPressedClass();
+        }
+        window.setTimeout(deactivate, 120);
+    };
+
+    element.addEventListener('pointerdown', activate, { passive: true });
+    element.addEventListener('pointermove', (event) => {
+        if (!isPressed) return;
+        if (Math.abs((event?.clientX ?? 0) - startX) <= MOVE_CANCEL_PX && Math.abs((event?.clientY ?? 0) - startY) <= MOVE_CANCEL_PX) return;
+        hasMovedBeyondTap = true;
+        deactivate();
+    }, { passive: true });
+    element.addEventListener('pointerup', completePress, { passive: true });
+    element.addEventListener('pointercancel', deactivate, { passive: true });
+    element.addEventListener('pointerleave', deactivate, { passive: true });
+    element.addEventListener('blur', deactivate);
+    element.addEventListener('dragstart', deactivate);
+    element.addEventListener('click', () => window.setTimeout(deactivate, 120));
+
+    element.dataset.mealPressBound = '1';
+}
+
+function applySelectedDateMealsData(mealsData = {}, dateStr = state.selectedDate, options = {}) {
+    const normalized = normalizeMealsDataForMealUi(mealsData, options);
     state.mealsData = normalized;
     mealsDataLoadedDate = dateStr || null;
     weekMealsPresenceCache = {};
@@ -162,6 +528,10 @@ function applySelectedDateMealsData(mealsData = {}, dateStr = state.selectedDate
             };
         }
         updateCachedMonthMealsDailySummaryForDate(dateStr, normalized);
+    }
+
+    if (dateStr) {
+        writeMealDaySnapshotCache(dateStr, normalized, state.selectedCycleId, options);
     }
 
     return normalized;
@@ -199,11 +569,11 @@ function getMealSectionNote(mealsData = {}, mealId = '') {
 function setMealSectionNoteInSnapshot(mealsData = {}, mealId, note) {
     const normalizedMealId = String(mealId || '').trim();
     if (!normalizedMealId) {
-        return normalizeMealsDataSnapshot(mealsData || {});
+        return normalizeMealsDataForMealUi(mealsData || {});
     }
 
     const preserveEmptyMealIds = getMealKeysFromData(mealsData || {}).filter((mealKey) => !['meal1', 'meal2', 'meal3'].includes(mealKey));
-    const nextMealsData = normalizeMealsDataSnapshot(mealsData || {}, {
+    const nextMealsData = normalizeMealsDataForMealUi(mealsData || {}, {
         preserveEmptyMealIds
     });
     const nextNotes = getMealNotesMap(nextMealsData);
@@ -238,8 +608,14 @@ function syncMealSectionNoteDom(mealId, note) {
 }
 
 function queueMealsDataSave(cycleRef, dateStr, mealsData, options = {}) {
+    const preserveEmptyMealIds = Array.from(new Set([
+        ...getExtraMealKeysFromData(mealsData || {}),
+        ...(Array.isArray(options.preserveEmptyMealIds) ? options.preserveEmptyMealIds : [])
+    ]));
+
     queueMealsDataSaveViaRepository(cycleRef, dateStr, mealsData, {
         ...options,
+        preserveEmptyMealIds,
         onError: (error, errorMessage) => {
             console.error('[meal-save] failed:', error);
             showToast(errorMessage);
@@ -261,11 +637,14 @@ async function saveSelectedMealItems(mealId, items, options = {}) {
     if (!cycleRef || !dateStr || !mealId) return;
 
     const preserveEmptyMealIds = new Set(
-        (Array.isArray(options.preserveEmptyMealIds) ? options.preserveEmptyMealIds : [])
+        [
+            ...getExtraMealKeysFromData(state.mealsData || {}),
+            ...(Array.isArray(options.preserveEmptyMealIds) ? options.preserveEmptyMealIds : [])
+        ]
             .map((value) => String(value || '').trim())
             .filter(Boolean)
     );
-    const nextMealsData = normalizeMealsDataSnapshot(state.mealsData || {}, {
+    const nextMealsData = normalizeMealsDataForMealUi(state.mealsData || {}, {
         preserveEmptyMealIds: [...preserveEmptyMealIds]
     });
     const nextItems = cloneMealItemsArray(items);
@@ -276,7 +655,9 @@ async function saveSelectedMealItems(mealId, items, options = {}) {
         delete nextMealsData[mealId];
     }
 
-    applySelectedDateMealsData(nextMealsData, dateStr);
+    applySelectedDateMealsData(nextMealsData, dateStr, {
+        preserveEmptyMealIds: [...preserveEmptyMealIds]
+    });
     await saveSelectedDateMealsData(cycleRef, dateStr, nextMealsData, {
         preserveEmptyMealIds: [...preserveEmptyMealIds]
     });
@@ -288,12 +669,14 @@ async function saveMealSectionNote(mealId, note) {
     if (!cycleRef || !dateStr || !mealId) return;
 
     const preserveEmptyMealIds = getMealKeysFromData(state.mealsData || {}).filter((mealKey) => !['meal1', 'meal2', 'meal3'].includes(mealKey));
-    const previousMealsData = normalizeMealsDataSnapshot(state.mealsData || {}, {
+    const previousMealsData = normalizeMealsDataForMealUi(state.mealsData || {}, {
         preserveEmptyMealIds
     });
     const nextMealsData = setMealSectionNoteInSnapshot(state.mealsData || {}, mealId, note);
 
-    applySelectedDateMealsData(nextMealsData, dateStr);
+    applySelectedDateMealsData(nextMealsData, dateStr, {
+        preserveEmptyMealIds: [...preserveEmptyMealIds]
+    });
     syncMealSectionNoteDom(mealId, note);
 
     try {
@@ -301,7 +684,9 @@ async function saveMealSectionNote(mealId, note) {
             preserveEmptyMealIds
         });
     } catch (error) {
-        applySelectedDateMealsData(previousMealsData, dateStr);
+        applySelectedDateMealsData(previousMealsData, dateStr, {
+            preserveEmptyMealIds
+        });
         syncMealSectionNoteDom(mealId, getMealSectionNote(previousMealsData, mealId));
         throw error;
     }
@@ -378,7 +763,10 @@ async function deleteMealSectionAndPersist(mealId) {
     const cycleRef = getCycleDocRef();
     if (!cycleRef || !state.selectedDate || !mealId) return;
 
-    const nextMealsData = normalizeMealsDataSnapshot(state.mealsData || {});
+    const preserveEmptyMealIds = getExtraMealKeysFromData(state.mealsData || {}).filter((key) => key !== mealId);
+    const nextMealsData = normalizeMealsDataForMealUi(state.mealsData || {}, {
+        preserveEmptyMealIds
+    });
     delete nextMealsData[mealId];
     const nextNotes = getMealNotesMap(nextMealsData);
     delete nextNotes[mealId];
@@ -387,8 +775,13 @@ async function deleteMealSectionAndPersist(mealId) {
     } else {
         delete nextMealsData[MEAL_NOTES_FIELD];
     }
-    applySelectedDateMealsData(nextMealsData);
-    await saveSelectedDateMealsData(cycleRef, state.selectedDate, nextMealsData);
+    applySelectedDateMealsData(nextMealsData, state.selectedDate, {
+        preserveEmptyMealIds
+    });
+    syncMealSectionStructure(nextMealsData);
+    await saveSelectedDateMealsData(cycleRef, state.selectedDate, nextMealsData, {
+        preserveEmptyMealIds
+    });
 }
 
 // функция сброса
@@ -652,6 +1045,48 @@ function getMealKeysFromData(mealsData = {}) {
         });
 
     return [...defaultKeys, ...extraKeys];
+}
+
+function getExplicitExtraMealKeysFromSnapshot(mealsData = {}) {
+    const defaultKeys = ['meal1', 'meal2', 'meal3'];
+    const keys = new Set();
+
+    Object.keys(mealsData || {}).forEach((key) => {
+        if (/^meal\d+$/.test(key) && !defaultKeys.includes(key) && Array.isArray(mealsData[key])) {
+            keys.add(key);
+        }
+    });
+
+    const notes = mealsData?.[MEAL_NOTES_FIELD];
+    if (notes && typeof notes === 'object' && !Array.isArray(notes)) {
+        Object.keys(notes).forEach((key) => {
+            if (/^meal\d+$/.test(key) && !defaultKeys.includes(key)) {
+                keys.add(key);
+            }
+        });
+    }
+
+    return [...keys].sort((a, b) => {
+        const aNum = parseInt(a.replace('meal', ''), 10);
+        const bNum = parseInt(b.replace('meal', ''), 10);
+        return aNum - bNum;
+    });
+}
+
+function getExtraMealKeysFromData(mealsData = {}) {
+    return getMealKeysFromData(mealsData || {}).filter((mealKey) => !['meal1', 'meal2', 'meal3'].includes(mealKey));
+}
+
+function normalizeMealsDataForMealUi(mealsData = {}, options = {}) {
+    const preserveEmptyMealIds = Array.from(new Set([
+        ...getExplicitExtraMealKeysFromSnapshot(mealsData || {}),
+        ...(Array.isArray(options.preserveEmptyMealIds) ? options.preserveEmptyMealIds : [])
+    ]));
+
+    return normalizeMealsDataSnapshot(mealsData || {}, {
+        ...options,
+        preserveEmptyMealIds
+    });
 }
 
 function formatLocalDate(date) {
@@ -2077,7 +2512,7 @@ function appendItemToSelectedMeal(item, mealId = state.currentMealId, options = 
     const dateStr = options.dateStr || state.selectedDate;
     if (!cycleRef || !mealId || !dateStr || !item) return false;
 
-    const nextMealsData = normalizeMealsDataSnapshot(state.mealsData || {});
+    const nextMealsData = normalizeMealsDataForMealUi(state.mealsData || {});
     const currentItems = cloneMealItemsArray(nextMealsData[mealId]);
     currentItems.push({ ...item });
     nextMealsData[mealId] = currentItems;
@@ -2792,7 +3227,7 @@ async function getMonthMealsPresence(monthDate) {
         where(documentId(), '<=', endStr)
     );
 
-    const snap = await getDocs(q);
+    const snap = await getMealDocsCacheAware(q);
 
     snap.forEach(docSnap => {
         result[docSnap.id] = hasAnyFoodInDoc(docSnap.data());
@@ -3002,7 +3437,7 @@ async function getMonthMealsDailySummary(monthDate) {
         where(documentId(), '<=', endStr)
     );
 
-    const snap = await getDocs(q);
+    const snap = await getMealDocsCacheAware(q);
     snap.forEach(docSnap => {
         result[docSnap.id] = buildMonthMealsDailySummaryEntry(
             docSnap.id,
@@ -3079,7 +3514,7 @@ async function getWeekMealsPresence(weekDates) {
     if (!weekDates.length) return result;
 
     const q = query(mealsCol, where(documentId(), 'in', weekDates));
-    const snap = await getDocs(q);
+    const snap = await getMealDocsCacheAware(q);
 
     snap.forEach(docSnap => {
         result[docSnap.id] = hasAnyFoodInDoc(docSnap.data());
@@ -3193,21 +3628,37 @@ function syncMealAddSectionButton(mealKeys = []) {
     const mealsContainer = document.getElementById('meals-container');
     if (!mealsContainer) return;
 
-    const existingBtn = document.getElementById('add-meal-section-btn');
+    const page = mealMainEl?.querySelector('.meal-page') || mealsContainer.closest('.meal-page') || mealMainEl;
+    const mealsContainerWrap = mealsContainer.closest('.meals-container-wrap') || mealsContainer;
     const shouldShowAddBtn = mealKeys.length < 6;
+    const existingWraps = [...(page?.querySelectorAll?.('.add-meal-wrap') || [])];
+    let canonicalWrap = existingWraps.find((wrap) => wrap.querySelector('#add-meal-section-btn')) || existingWraps[0] || null;
 
     if (shouldShowAddBtn) {
-        if (!existingBtn) {
-            const addMealWrap = createElement('div', 'add-meal-wrap');
+        if (!canonicalWrap) {
+            canonicalWrap = createElement('div', 'add-meal-wrap');
             const addMealSectionBtn = createElement('button', 'tab-shape-btn');
             addMealSectionBtn.id = 'add-meal-section-btn';
             addMealSectionBtn.innerHTML = ` добавить прием `;
             addMealSectionBtn.onclick = handleAddMealSection;
-            addMealWrap.append(addMealSectionBtn);
-            mealsContainer.insertAdjacentElement('afterend', addMealWrap);
+            canonicalWrap.append(addMealSectionBtn);
         }
-    } else if (existingBtn) {
-        existingBtn.remove();
+
+        const canonicalBtn = canonicalWrap.querySelector('#add-meal-section-btn');
+        if (canonicalBtn) {
+            canonicalBtn.onclick = handleAddMealSection;
+            attachMealPressedClassEffect(canonicalBtn, 'meal-surface-pressed');
+        }
+
+        existingWraps.forEach((wrap) => {
+            if (wrap !== canonicalWrap) wrap.remove();
+        });
+
+        if (canonicalWrap.previousElementSibling !== mealsContainerWrap) {
+            mealsContainerWrap.insertAdjacentElement('afterend', canonicalWrap);
+        }
+    } else {
+        existingWraps.forEach((wrap) => wrap.remove());
     }
 }
 
@@ -3297,6 +3748,15 @@ function refreshMealMainScreenForDateChange() {
     renderMealWeekRowContent(weekRow, weekDates, todayStr, weekPresence);
     applyWeekRowPresence(weekPresence, contentContainer);
 
+    const hasImmediateMealsData = hasSelectedDateMealsReady();
+    const immediateMealsData = hasImmediateMealsData ? (state.mealsData || {}) : {};
+    syncMealSectionStructure(immediateMealsData);
+    if (hasImmediateMealsData) {
+        void renderMeals(immediateMealsData);
+    } else {
+        renderMealsFromData({}, null);
+    }
+
     bindMealCalendarButton();
     scheduleMealRootScrollAvailabilitySync();
 
@@ -3311,9 +3771,12 @@ function switchMealDate(newDate) {
     // ❗ 1. сбрасываем старую подписку
     resetMealsListener();
 
-    // ❗ 2. очищаем старые данные (важно)
-    state.mealsData = {};
-    mealsDataLoadedDate = null;
+    // Берем локальный снимок выбранного дня до Firestore-подписки, чтобы не показывать старый день под blur.
+    const hasCachedDaySnapshot = hydrateSelectedDateMealsFromLocalSnapshot(newDate);
+    if (!hasCachedDaySnapshot) {
+        state.mealsData = {};
+        mealsDataLoadedDate = null;
+    }
 
     // ❗ 3. перерисовываем экран
     if (
@@ -3321,7 +3784,7 @@ function switchMealDate(newDate) {
         (!state.mealView || state.mealView === 'main') &&
         refreshMealMainScreenForDateChange()
     ) {
-        setMealMainLoadingState(true);
+        setMealMainLoadingState(!hasSelectedDateMealsReady(newDate));
         subscribeMeals();
 
         const weekDates = getWeekDates(state.selectedDate);
@@ -3464,7 +3927,7 @@ function applyMealSectionVisualOrder(visualOrder = []) {
     }
 
     const preserveEmptyMealIds = mealKeys.filter((mealId) => !['meal1', 'meal2', 'meal3'].includes(mealId));
-    const currentMealsData = normalizeMealsDataSnapshot(state.mealsData || {}, {
+    const currentMealsData = normalizeMealsDataForMealUi(state.mealsData || {}, {
         preserveEmptyMealIds
     });
     const nextMealsData = {};
@@ -3489,7 +3952,9 @@ function applyMealSectionVisualOrder(visualOrder = []) {
 
     syncMealOpenStateForVisualOrder(mealKeys, visualOrder, dateStr);
 
-    const normalizedNextMealsData = applySelectedDateMealsData(nextMealsData, dateStr);
+    const normalizedNextMealsData = applySelectedDateMealsData(nextMealsData, dateStr, {
+        preserveEmptyMealIds
+    });
     void renderMeals(normalizedNextMealsData);
     queueMealsDataSave(cycleRef, dateStr, normalizedNextMealsData, {
         preserveEmptyMealIds,
@@ -3810,13 +4275,23 @@ async function handleAddMealSection() {
     const cycleRef = getCycleDocRef();
     if (!cycleRef || !state.selectedDate) return;
 
-    const nextMealsData = normalizeMealsDataSnapshot(state.mealsData || {}, {
-        preserveEmptyMealIds: [newMealId]
+    const preserveEmptyMealIds = Array.from(new Set([
+        ...getExtraMealKeysFromData(state.mealsData || {}),
+        newMealId
+    ]));
+    const nextMealsData = normalizeMealsDataForMealUi(state.mealsData || {}, {
+        preserveEmptyMealIds
     });
     nextMealsData[newMealId] = [];
-    applySelectedDateMealsData(nextMealsData);
+    applySelectedDateMealsData(nextMealsData, state.selectedDate, {
+        preserveEmptyMealIds
+    });
+    syncMealSectionStructure(nextMealsData);
+    renderMealsFromData(nextMealsData, foodsMapCache && foodsMapLibraryKey === getMealLibraryContextKey()
+        ? foodsMapCache
+        : null);
     await saveSelectedDateMealsData(cycleRef, state.selectedDate, nextMealsData, {
-        preserveEmptyMealIds: [newMealId]
+        preserveEmptyMealIds
     });
 }
 
@@ -3899,11 +4374,13 @@ function createMealCard(meal) {
     noteBtn.type = 'button';
     noteBtn.setAttribute('aria-label', 'Комментарий к приему');
     noteBtn.innerHTML = getMealSectionNoteIconMarkup();
+    attachMealPressedClassEffect(noteBtn, 'meal-action-note-pressed');
     const stubBtn = createElement('button', 'action-btn action-edit meal-action-stub');
     stubBtn.type = 'button';
     stubBtn.innerHTML = `
          <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 512 512"><title>Copy-outline SVG Icon</title><rect width="336" height="336" x="128" y="128" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="32" rx="57" ry="57"></rect><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="32" d="m383.5 128l.5-24a56.16 56.16 0 0 0-56-56H112a64.19 64.19 0 0 0-64 64v216a56.16 56.16 0 0 0 56 56h24"></path></svg>
          `;
+    attachMealPressedClassEffect(stubBtn, 'meal-action-stub-pressed');
     actionsSlot.append(noteBtn, stubBtn);
 
     const card = createElement('div', 'meal-card');
@@ -3952,7 +4429,10 @@ function createMealCard(meal) {
 
     const addIconBtn = createElement('div', 'meal-add-icon');
     addIconBtn.setAttribute('aria-label', 'Добавить продукт');
-    addIconBtn.innerHTML = getMealAddIconMarkup();
+    const addIconInner = createElement('div', 'meal-add-icon-inner');
+    addIconInner.innerHTML = getMealAddIconMarkup();
+    addIconBtn.append(addIconInner);
+    attachMealPressedClassEffect(addIconBtn, 'meal-control-pressed');
 
     function toggleMealFromHeader(ev) {
         if (header.dataset.suppressClick === '1') {
@@ -4059,6 +4539,7 @@ function createMealCard(meal) {
                  <path fill="currentColor" d="M9.206 7.501a.75.75 0 0 1 .793.705l.5 8.5A.75.75 0 1 1 9 16.794l-.5-8.5a.75.75 0 0 1 .705-.793Zm6.293.793A.75.75 0 1 0 14 8.206l-.5 8.5a.75.75 0 0 0 1.498.088l.5-8.5Z"/>
              </svg>
          `;
+        attachMealPressedClassEffect(deleteBtn, 'meal-action-delete-pressed');
         deleteBtn.onclick = async (e) => {
             e.stopPropagation();
             const currentMealName = swipeWrap.dataset.mealName || meal.name;
@@ -4092,52 +4573,6 @@ function rebuildMealsSection() {
     const mealsContainer = document.getElementById('meals-container');
     if (!mealsContainer) return;
     syncMealSectionStructure(state.mealsData || {});
-    return;
-
-    mealsContainer.innerHTML = '';
-
-    const mealKeys = getMealKeysFromData(state.mealsData || {});
-    lastRenderedMealStructure = mealKeys.join('|');
-
-    const meals = mealKeys.map((id, index) => ({
-        id,
-        name: `Прием ${index + 1}`
-    }));
-
-    meals.forEach(meal => {
-        mealsContainer.append(createMealCard(meal));
-    });
-
-    const existingBtn = document.getElementById('add-meal-section-btn');
-    const shouldShowAddBtn = mealKeys.length < 6;
-
-    if (shouldShowAddBtn) {
-        if (!existingBtn) {
-            const addMealWrap = createElement('div', 'add-meal-wrap');
-
-            const addMealSectionBtn = createElement('button', 'tab-shape-btn');
-            addMealSectionBtn.id = 'add-meal-section-btn';
-
-            addMealSectionBtn.innerHTML = ` добавить прием `;
-
-
-
-            addMealSectionBtn.onclick = handleAddMealSection;
-
-            addMealWrap.append(addMealSectionBtn);
-
-            mealsContainer.insertAdjacentElement('afterend', addMealWrap);
-        }
-    } else {
-        if (existingBtn) {
-            existingBtn.remove();
-        }
-    }
-
-    setTimeout(() => {
-        initMealSwipe();
-        scheduleMealRootScrollAvailabilitySync();
-    }, 0);
 }
 
 function initOpenStateForCurrentDay(mealsData) {
@@ -4209,7 +4644,7 @@ function formatCopyMealDayLabel(dateStr) {
 async function getDaysWithMealsForCopy() {
     const cycleRef = getCycleDocRef();
     const mealsCol = collection(cycleRef, 'meals');
-    const snap = await getDocs(mealsCol);
+    const snap = await getMealDocsCacheAware(mealsCol);
 
     const result = [];
 
@@ -4248,15 +4683,22 @@ async function copyMealFromAnotherDay(targetMealId, sourceDate, sourceMealId) {
 
     const cycleRef = getCycleDocRef();
 
-    const sourceRef = doc(cycleRef, 'meals', sourceDate);
-    const sourceSnap = await getDoc(sourceRef);
+    const cachedSource = readMealDaySnapshotCache(sourceDate);
+    let sourceData = cachedSource.hit ? cachedSource.data : null;
 
-    if (!sourceSnap.exists()) {
-        showToast('Источник не найден');
-        return;
+    if (!sourceData) {
+        const sourceRef = doc(cycleRef, 'meals', sourceDate);
+        const sourceSnap = await getMealDocCacheFirst(sourceRef);
+
+        if (!sourceSnap.exists()) {
+            showToast('Источник не найден');
+            return;
+        }
+
+        sourceData = normalizeMealsDataForMealUi(sourceSnap.data() || {});
+        writeMealDaySnapshotCache(sourceDate, sourceData);
     }
 
-    const sourceData = sourceSnap.data();
     const sourceItems = Array.isArray(sourceData[sourceMealId]) ? sourceData[sourceMealId] : [];
 
     if (!sourceItems.length) {
@@ -4264,7 +4706,7 @@ async function copyMealFromAnotherDay(targetMealId, sourceDate, sourceMealId) {
         return;
     }
 
-    const targetData = normalizeMealsDataSnapshot(state.mealsData || {});
+    const targetData = normalizeMealsDataForMealUi(state.mealsData || {});
     const targetItems = Array.isArray(targetData[targetMealId]) ? targetData[targetMealId] : [];
     const copiedItems = cloneMealItemsForCopy(sourceItems);
     await saveSelectedMealItems(targetMealId, [...targetItems, ...copiedItems]);
@@ -4683,6 +5125,7 @@ function pushMealOverlay(content, { isSearch = false } = {}) {
     ensureMealShell();
     if (!mealOverlayEl || !content) return;
 
+    requestAppViewportHeightSync();
     mealOverlayEl.style.display = 'block';
 
     const prev = mealOverlayStack.length ? mealOverlayStack[mealOverlayStack.length - 1] : null;
@@ -4704,6 +5147,7 @@ function pushMealOverlay(content, { isSearch = false } = {}) {
 
     mealOverlayEl.append(content);
     mealOverlayStack.push(content);
+    requestAppViewportHeightSync();
     syncMealOverlayScrollMode();
     syncMealOverlayBottomNav();
     syncMealAppChrome();
@@ -4881,6 +5325,7 @@ function syncMealOverlayTopbarActionButton(button, {
     }
 
     button.onclick = typeof onClick === 'function' ? onClick : null;
+    attachMealPressedClassEffect(button, 'meal-control-pressed');
 }
 
 function createMealOverlayTopbarActionButton(config = {}) {
@@ -4902,6 +5347,7 @@ function createMealOverlayInlineTopbar({
     backBtn.setAttribute('aria-label', 'Назад');
     backBtn.innerHTML = getMealOverlayBackIconMarkup();
     backBtn.onclick = typeof onBack === 'function' ? onBack : null;
+    attachMealPressedClassEffect(backBtn, 'meal-control-pressed');
     leading.append(backBtn);
 
     const center = createElement('div', 'meal-search-topbar__center');
@@ -4912,6 +5358,7 @@ function createMealOverlayInlineTopbar({
     }
 
     const actionsWrap = createElement('div', 'meal-search-actions meal-search-topbar__actions');
+    attachMealPressedClassEffect(actionsWrap, 'meal-control-pressed');
     const actionButtons = actions.map((action) => {
         const button = action instanceof Node ? action : createMealOverlayTopbarActionButton(action);
         actionsWrap.append(button);
@@ -4997,6 +5444,8 @@ function renderMealMainScreen() {
         return;
     }
 
+    hydrateSelectedDateMealsFromLocalSnapshot(state.selectedDate);
+
     const title = createElement('h3');
     title.innerHTML = `Питание: <span>${currentCycle.name}</span>`;
     contentContainer.append(title);
@@ -5020,6 +5469,7 @@ function renderMealMainScreen() {
     calendarBtn.innerHTML = `
                     <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24"><title>Calendar SVG Icon</title><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M15 4V2m0 2v2m0-2h-4.5M3 10v9a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-9zm0 0V6a2 2 0 0 1 2-2h2m0-2v4m14 4V6a2 2 0 0 0-2-2h-.5"></path></svg>
                 `;
+    attachMealPressedClassEffect(calendarBtn, 'meal-control-pressed');
 
     const weekTitle = createElement('div', 'week-strip-title', getSelectedDayTitle(state.selectedDate));
     weekTitle.id = 'week-strip-title';
@@ -5030,6 +5480,7 @@ function renderMealMainScreen() {
     goTodayBtn.id = 'week-strip-today-btn';
     goTodayBtn.style.display = state.selectedDate === todayStr ? 'none' : 'inline-flex';
     goTodayBtn.onclick = () => switchMealDate(todayStr);
+    attachMealPressedClassEffect(goTodayBtn, 'meal-control-pressed');
     weekHeader.append(goTodayBtn);
 
     contentContainer.append(weekHeader);
@@ -5095,30 +5546,23 @@ function renderMealMainScreen() {
         mealsContainer.append(createMealCard(meal));
     });
 
+    const hasImmediateMealsData = hasSelectedDateMealsReady();
+    if (hasImmediateMealsData) {
+        syncMealSectionStructure(state.mealsData || {});
+        void renderMeals(state.mealsData || {});
+    }
+
     setupMealMacrosBorderObserver();
     setupTopBarMealBorderObserver();
 
-    const existingMealKeys = getMealKeysFromData(state.mealsData || {});
-    if (existingMealKeys.length < 6) {
-        const addMealWrap = createElement('div', 'add-meal-wrap');
-
-        const addMealSectionBtn = createElement('button', 'tab-shape-btn');
-        addMealSectionBtn.id = 'add-meal-section-btn';
-
-        addMealSectionBtn.innerHTML = ` добавить прием`;
-
-
-        addMealSectionBtn.onclick = handleAddMealSection;
-        addMealWrap.append(addMealSectionBtn);
-        contentContainer.append(addMealWrap);
-    }
+    syncMealAddSectionButton(getMealKeysFromData(state.mealsData || {}));
 
     setTimeout(() => {
         initMealSwipe();
         scheduleMealRootScrollAvailabilitySync();
     }, 0);
 
-    setMealMainLoadingState(true);
+    setMealMainLoadingState(!hasImmediateMealsData);
     getFoodsMap();
     subscribeMeals();
 
@@ -5598,7 +6042,7 @@ async function getMealEatenCaloriesForDate(dateStr) {
 
     const cycleRef = getCycleDocRef();
     if (!cycleRef) return 0;
-    const snap = await getDoc(doc(cycleRef, 'meals', dateStr));
+    const snap = await getMealDocCacheFirst(doc(cycleRef, 'meals', dateStr));
     if (!snap.exists()) return 0;
     return Math.round(Number(calcMealsTotalsFast(snap.data(), foodsMap).total.cal || 0));
 }
@@ -9490,12 +9934,7 @@ async function renderFoodDetails() {
     } else if (isFoodsSource || isRecipeFoodsSource || isFatSecretSource || isGlobalCatalogSource) {
         saveBtn = createElement('button', 'food-add-btn meal-search-add-btn');
         saveBtn.type = 'button';
-        saveBtn.innerHTML = `
-            <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24">
-                <title>Plus SVG Icon</title>
-                <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2" d="M12 20v-8m0 0V4m0 8h8m-8 0H4"></path>
-            </svg>
-        `;
+        setMealSearchAddButtonIdle(saveBtn);
     }
 
     const deleteBtn = createElement('button', 'delete-food-from-meal-btn');
@@ -10574,12 +11013,7 @@ async function renderRecipeDetails() {
     if (!isMealSource) {
         saveBtn = createElement('button', 'food-add-btn meal-search-add-btn');
         saveBtn.type = 'button';
-        saveBtn.innerHTML = `
-            <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24">
-                <title>Plus SVG Icon</title>
-                <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2" d="M12 20v-8m0 0V4m0 8h8m-8 0H4"></path>
-            </svg>
-        `;
+        setMealSearchAddButtonIdle(saveBtn);
 
         saveBtn.onclick = async () => {
             const newAmount = Number(amountInput.value || 0);
@@ -10637,11 +11071,7 @@ async function renderRecipeDetails() {
 
                 const cycleRef = getCycleDocRef();
                 if (cycleRef && mealDetailsId) {
-                    const mealRef = doc(cycleRef, 'meals', state.selectedDate);
-                    const snap = await getDoc(mealRef);
-                    if (!snap.exists()) return;
-
-                    const data = snap.data();
+                    const data = normalizeMealsDataForMealUi(state.mealsData || {});
                     const fromItems = [...(data[mealDetailsId] || [])];
                     const existingItem = fromItems[mealItemIndex];
 
@@ -10677,7 +11107,7 @@ async function renderRecipeDetails() {
                             const toItems = [...(data[toMealId] || [])];
                             fromItems.splice(mealItemIndex, 1);
                             toItems.push(updatedItem);
-                            const nextMealsData = normalizeMealsDataSnapshot(state.mealsData || {});
+                            const nextMealsData = normalizeMealsDataForMealUi(state.mealsData || {});
                             nextMealsData[toMealId] = toItems;
                             if (fromItems.length) {
                                 nextMealsData[mealDetailsId] = fromItems;
@@ -11950,7 +12380,7 @@ async function getFoodsMapForReport() {
 
 async function getMealsByDate(date) {
     if (date && state.selectedDate === date && mealsDataLoadedDate === date && state.mealsData) {
-        return normalizeMealsDataSnapshot(state.mealsData || {});
+        return normalizeMealsDataForMealUi(state.mealsData || {});
     }
 
     const cycleRef = getCycleDocRef();
@@ -11960,7 +12390,7 @@ async function getMealsByDate(date) {
 
     try {
         const snap = await getMealDocCacheFirst(mealRef);
-        return snap.exists() ? normalizeMealsDataSnapshot(snap.data()) : {};
+        return snap.exists() ? normalizeMealsDataForMealUi(snap.data()) : {};
     } catch (error) {
         console.warn('getMealsByDate: cache/live read failed', error?.code);
         return {};
@@ -11989,7 +12419,7 @@ async function removeFoodFromMeal(mealId, index){
     const cycleRef = getCycleDocRef();
     if (!cycleRef || !state.selectedDate) return;
 
-    const nextMealsData = normalizeMealsDataSnapshot(state.mealsData || {});
+    const nextMealsData = normalizeMealsDataForMealUi(state.mealsData || {});
     const updated = cloneMealItemsArray(nextMealsData[mealId]);
     const removed = updated[index];
     if (!removed) return;
@@ -12024,7 +12454,7 @@ async function updateFoodInMeal(mealId, itemIndex, newAmount) {
     const cycleRef = getCycleDocRef();
     if (!cycleRef || !state.selectedDate) return;
 
-    const nextMealsData = normalizeMealsDataSnapshot(state.mealsData || {});
+    const nextMealsData = normalizeMealsDataForMealUi(state.mealsData || {});
     const items = cloneMealItemsArray(nextMealsData[mealId]);
 
     if (!items[itemIndex]) return;
@@ -12046,7 +12476,7 @@ async function updateOrMoveFoodInMeal(fromMealId, itemIndex, newAmount, toMealId
     const cycleRef = getCycleDocRef();
     if (!cycleRef || !state.selectedDate) return;
 
-    const nextMealsData = normalizeMealsDataSnapshot(state.mealsData || {});
+    const nextMealsData = normalizeMealsDataForMealUi(state.mealsData || {});
     const fromItems = cloneMealItemsArray(nextMealsData[fromMealId]);
     const item = fromItems[itemIndex];
     if (!item) return;
@@ -12599,6 +13029,7 @@ function renderMealSearch() {
         </svg>
     `;
     backBtn.onclick = handleMealSearchBack;
+    attachMealPressedClassEffect(backBtn, 'meal-control-pressed');
     leadingWrap.append(backBtn);
 
     const centerWrap = createElement('div', 'meal-search-topbar__center');
@@ -12626,6 +13057,7 @@ function renderMealSearch() {
     centerWrap.append(titleWrap);
 
     const actionsWrap = createElement('div', 'meal-search-actions meal-search-topbar__actions');
+    attachMealPressedClassEffect(actionsWrap, 'meal-control-pressed');
 
     const menuBackdrop = createElement('button', 'meal-search-picker-backdrop');
     menuBackdrop.type = 'button';
@@ -12771,6 +13203,7 @@ function renderMealSearch() {
         if (typeof onClick === 'function') {
             btn.onclick = onClick;
         }
+        attachMealPressedClassEffect(btn, 'meal-control-pressed');
         return btn;
     }
 
@@ -12782,6 +13215,7 @@ function renderMealSearch() {
         const btn = createElement('button', 'meal-search-topbar-action meal-search-base-mode-action');
         btn.type = 'button';
         btn.setAttribute('aria-label', 'Сменить поиск');
+        attachMealPressedClassEffect(btn, 'meal-control-pressed');
 
         const arrow = createElement('span', 'meal-search-base-mode-action__arrow meal-search-meal-arrow');
         arrow.innerHTML = `
@@ -13283,7 +13717,7 @@ function renderMealSearch() {
                     : getFoodsSortQuery(pager.sortId, foodsCol, afterDoc);
                 let snap;
                 try {
-                    snap = await getDocs(qRef);
+                    snap = await getMealDocsCacheAware(qRef);
                 } catch (e) {
                     console.warn('foods page query failed', e);
                     const hint = e?.code === 'permission-denied'
@@ -13319,7 +13753,7 @@ function renderMealSearch() {
                     : getRecipesSortQuery(pager.sortId, recipesCol, afterDoc);
                 let snap;
                 try {
-                    snap = await getDocs(qRef);
+                    snap = await getMealDocsCacheAware(qRef);
                 } catch (e) {
                     console.warn('recipes page query failed', e);
                     const hint = e?.code === 'permission-denied'
@@ -14265,6 +14699,10 @@ function renderMealSearch() {
 
             const itemEl = createElement('div', 'food-item meal-search-item');
             itemEl.dataset.globalFoodCatalogId = catalogId;
+            attachMealPressedClassEffect(itemEl, 'meal-surface-pressed', {
+                activationDelayMs: MEAL_SWIPE_PRESS_DELAY_MS,
+                moveCancelPx: MEAL_SWIPE_PRESS_MOVE_CANCEL_PX
+            });
 
             const contentHeader = createElement('div', 'food-info-header-content');
             const header = createElement('div', 'food-info-header');
@@ -14288,12 +14726,7 @@ function renderMealSearch() {
 
             const addBtn = createElement('button', 'food-add-btn meal-search-add-btn');
             addBtn.type = 'button';
-            addBtn.innerHTML = `
-                <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24">
-                    <title>Plus SVG Icon</title>
-                    <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2" d="M12 20v-8m0 0V4m0 8h8m-8 0H4"></path>
-                </svg>
-            `;
+            setMealSearchAddButtonIdle(addBtn);
 
             addBtn.onclick = async (e) => {
                 e.stopPropagation();
@@ -14314,6 +14747,7 @@ function renderMealSearch() {
                     await getFoodsMap(true);
                     await addFoodToMeal(foodId);
                     showToast('Продукт добавлен в прием');
+                    await showMealSearchAddButtonConfirm(addBtn);
                 } catch (err) {
                     console.error(err);
                     showToast('Не удалось добавить продукт');
@@ -14478,6 +14912,10 @@ function renderMealSearch() {
 
             const itemEl = createElement('div', 'food-item meal-search-item');
             itemEl.dataset.fatsecretId = fatId;
+            attachMealPressedClassEffect(itemEl, 'meal-surface-pressed', {
+                activationDelayMs: MEAL_SWIPE_PRESS_DELAY_MS,
+                moveCancelPx: MEAL_SWIPE_PRESS_MOVE_CANCEL_PX
+            });
 
             const contentHeader = createElement('div', 'food-info-header-content');
             const header = createElement('div', 'food-info-header');
@@ -14503,13 +14941,8 @@ function renderMealSearch() {
             };
 
             const addBtn = createElement('button', 'food-add-btn meal-search-add-btn');
-            addBtn.innerHTML = `
-                <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24">
-                    <title>Plus SVG Icon</title>
-                    <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2" d="M12 20v-8m0 0V4m0 8h8m-8 0H4"></path>
-                </svg>
-            `;
             addBtn.type = 'button';
+            setMealSearchAddButtonIdle(addBtn);
 
             addBtn.onclick = async (e) => {
                 e.stopPropagation();
@@ -14519,6 +14952,7 @@ function renderMealSearch() {
                     if (!foodId) return;
                     await addFoodToMeal(foodId);
                     showToast('Продукт добавлен в прием');
+                    await showMealSearchAddButtonConfirm(addBtn);
                 } catch (err) {
                     console.error(err);
                     showToast('Не удалось добавить продукт');
@@ -15073,12 +15507,7 @@ async function renderRecipeFoodPreview() {
 
     const saveBtn = createElement('button', 'food-add-btn meal-search-add-btn');
     saveBtn.type = 'button';
-    saveBtn.innerHTML = `
-        <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24">
-            <title>Plus SVG Icon</title>
-            <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2" d="M12 20v-8m0 0V4m0 8h8m-8 0H4"></path>
-        </svg>
-    `;
+    setMealSearchAddButtonIdle(saveBtn);
 
     const currentValuesWrap = createElement('div', 'food-current-card');
     function renderCurrentValuesBlock() {
@@ -16770,6 +17199,10 @@ async function getRecipes(query = '') {
 function createFoodSearchSwipeItem(food, onDeleted) {
     const item = createElement('div', 'food-item meal-search-item');
     item.dataset.foodId = food.id;
+    attachMealPressedClassEffect(item, 'meal-surface-pressed', {
+        activationDelayMs: MEAL_SWIPE_PRESS_DELAY_MS,
+        moveCancelPx: MEAL_SWIPE_PRESS_MOVE_CANCEL_PX
+    });
 
     const contentHeader = createElement('div', 'food-info-header-content');
     const header = createElement('div', 'food-info-header');
@@ -16806,10 +17239,8 @@ function createFoodSearchSwipeItem(food, onDeleted) {
    };
 
     const addBtn = createElement('button', 'food-add-btn meal-search-add-btn');
-    addBtn.innerHTML = `
-                <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24"><title>Plus SVG Icon</title><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2" d="M12 20v-8m0 0V4m0 8h8m-8 0H4"></path></svg>
-        `;
     addBtn.type = 'button';
+    setMealSearchAddButtonIdle(addBtn);
 
     addBtn.onclick = async (e) => {
         e.stopPropagation();
@@ -16819,21 +17250,11 @@ function createFoodSearchSwipeItem(food, onDeleted) {
             addBtn.disabled = true;
             await addFoodToMeal(food);
             showToast('Продукт добавлен в прием');
-            addBtn.innerHTML = `
-                 <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 512 512">
-                                   <title>Checkmark-sharp SVG Icon</title>
-                                   <path fill="none" stroke="currentColor" stroke-linecap="square" stroke-miterlimit="10" stroke-width="44" d="M416 128L192 384l-96-96"></path>
-                                 </svg>
-            `;
-            setTimeout(() => {
-                addBtn.innerHTML = `
-                      <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24"><title>Plus SVG Icon</title><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2" d="M12 20v-8m0 0V4m0 8h8m-8 0H4"></path></svg>
-                `;
-                addBtn.disabled = false;
-            }, 600);
+            await showMealSearchAddButtonConfirm(addBtn);
         } catch (error) {
             console.error(error);
             showToast('Не удалось добавить продукт');
+        } finally {
             addBtn.disabled = false;
         }
     };
@@ -16927,6 +17348,10 @@ function notifyRecipeDraftIngredientsChanged() {
 function createRecipeSearchSwipeItem(recipe, onDeleted = null) {
     const item = createElement('div', 'food-item meal-search-item');
     item.dataset.recipeId = recipe.id;
+    attachMealPressedClassEffect(item, 'meal-surface-pressed', {
+        activationDelayMs: MEAL_SWIPE_PRESS_DELAY_MS,
+        moveCancelPx: MEAL_SWIPE_PRESS_MOVE_CANCEL_PX
+    });
 
     const contentHeader = createElement('div', 'food-info-header-content');
     const foodHeader = createElement('div', 'food-info-header');
@@ -16963,18 +17388,23 @@ function createRecipeSearchSwipeItem(recipe, onDeleted = null) {
 
     const addBtn = createElement('button', 'food-add-btn meal-search-add-btn');
     addBtn.type = 'button';
-    addBtn.innerHTML = `
-        <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24">
-            <title>Plus SVG Icon</title>
-            <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2" d="M12 20v-8m0 0V4m0 8h8m-8 0H4"></path>
-        </svg>
-    `;
+    setMealSearchAddButtonIdle(addBtn);
 
     addBtn.onclick = async (e) => {
         e.stopPropagation();
 
-        await addRecipeToCurrentMeal(recipe, Number(recipe.defaultServings || recipe.servings || 1));
-        showToast('Рецепт добавлен в прием');
+        if (addBtn.disabled) return;
+        addBtn.disabled = true;
+        try {
+            await addRecipeToCurrentMeal(recipe, Number(recipe.defaultServings || recipe.servings || 1));
+            showToast('Рецепт добавлен в прием');
+            await showMealSearchAddButtonConfirm(addBtn);
+        } catch (error) {
+            console.error(error);
+            showToast('Не удалось добавить рецепт');
+        } finally {
+            addBtn.disabled = false;
+        }
     };
 
     foodHeader.append(info, addBtn);
@@ -16990,6 +17420,10 @@ function createMealFoodSwipeItem({ item, index, mealId, food }) {
     swipeWrap.dataset.itemIndex = String(index);
 
     const row = createElement('div', 'meal-food-item');
+    attachMealPressedClassEffect(row, 'meal-food-item-pressed', {
+        activationDelayMs: MEAL_SWIPE_PRESS_DELAY_MS,
+        moveCancelPx: MEAL_SWIPE_PRESS_MOVE_CANCEL_PX
+    });
 
     const content = createElement('div', 'food-info-header-content');
     const header = createElement('div', 'food-info-header');
@@ -17066,6 +17500,7 @@ function createMealFoodSwipeItem({ item, index, mealId, food }) {
     const deleteSlot = createElement('div', 'food-swipe-delete-slot');
     const deleteBtn = createElement('button', 'action-btn action-delete');
     deleteBtn.type = 'button';
+    attachMealPressedClassEffect(deleteBtn, 'meal-action-delete-pressed');
     deleteBtn.innerHTML = `
             <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
                 <path fill="currentColor" d="M16 1.75V3h5.25a.75.75 0 0 1 0 1.5H2.75a.75.75 0 0 1 0-1.5H8V1.75C8 .784 8.784 0 9.75 0h4.5C15.216 0 16 .784 16 1.75m-6.5 0V3h5V1.75a.25.25 0 0 0-.25-.25h-4.5a.25.25 0 0 0-.25.25M4.997 6.178a.75.75 0 1 0-1.493.144L4.916 20.92a1.75 1.75 0 0 0 1.742 1.58h10.684a1.75 1.75 0 0 0 1.742-1.581l1.413-14.597a.75.75 0 0 0-1.494-.144l-1.412 14.596a.25.25 0 0 1-.249.226H6.658a.25.25 0 0 1-.249-.226z"></path>
@@ -17100,6 +17535,7 @@ function createMealFoodSwipeItem({ item, index, mealId, food }) {
     const planSlot = createElement('div', 'food-swipe-plan-slot');
     const planBtn = createElement('button', 'action-btn action-plan');
     planBtn.type = 'button';
+    attachMealPressedClassEffect(planBtn, 'meal-action-plan-pressed');
     let isPlanned = item.planned === true;
 
     const planOverlay = createElement('div', 'food-planned-overlay');
@@ -17181,6 +17617,10 @@ function createMealPhotoSwipeItem({ item, index, mealId }) {
     swipeWrap.dataset.itemIndex = String(index);
 
     const row = createElement('div', 'meal-food-item');
+    attachMealPressedClassEffect(row, 'meal-food-item-pressed', {
+        activationDelayMs: MEAL_SWIPE_PRESS_DELAY_MS,
+        moveCancelPx: MEAL_SWIPE_PRESS_MOVE_CANCEL_PX
+    });
     const content = createElement('div', 'food-info-header-content');
     const header = createElement('div', 'food-info-header');
 
@@ -17215,6 +17655,7 @@ function createMealPhotoSwipeItem({ item, index, mealId }) {
     const planSlot = createElement('div', 'food-swipe-plan-slot');
     const planBtn = createElement('button', 'action-btn action-plan');
     planBtn.type = 'button';
+    attachMealPressedClassEffect(planBtn, 'meal-action-plan-pressed');
     let isPlanned = item.planned === true;
 
     const planOverlay = createElement('div', 'food-planned-overlay');
@@ -17275,6 +17716,7 @@ function createMealPhotoSwipeItem({ item, index, mealId }) {
     const deleteSlot = createElement('div', 'food-swipe-delete-slot');
     const deleteBtn = createElement('button', 'action-btn action-delete');
     deleteBtn.type = 'button';
+    attachMealPressedClassEffect(deleteBtn, 'meal-action-delete-pressed');
     deleteBtn.innerHTML = `
         <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
             <path fill="currentColor" d="M16 1.75V3h5.25a.75.75 0 0 1 0 1.5H2.75a.75.75 0 0 1 0-1.5H8V1.75C8 .784 8.784 0 9.75 0h4.5C15.216 0 16 .784 16 1.75m-6.5 0V3h5V1.75a.25.25 0 0 0-.25-.25h-4.5a.25.25 0 0 0-.25.25M4.997 6.178a.75.75 0 1 0-1.493.144L4.916 20.92a1.75 1.75 0 0 0 1.742 1.58h10.684a1.75 1.75 0 0 0 1.742-1.581l1.413-14.597a.75.75 0 0 0-1.494-.144l-1.412 14.596a.25.25 0 0 1-.249.226H6.658a.25.25 0 0 1-.249-.226z"></path>
@@ -17313,6 +17755,10 @@ function createMealPhotoSwipeItem({ item, index, mealId }) {
 function createRecipeFoodSearchSwipeItem(food, onDeleted = null) {
     const item = createElement('div', 'food-item meal-search-item');
     item.dataset.foodId = food.id;
+    attachMealPressedClassEffect(item, 'meal-surface-pressed', {
+        activationDelayMs: MEAL_SWIPE_PRESS_DELAY_MS,
+        moveCancelPx: MEAL_SWIPE_PRESS_MOVE_CANCEL_PX
+    });
 
     const contentHeader = createElement('div', 'food-info-header-content');
     const foodHeader = createElement('div', 'food-info-header');
@@ -17348,32 +17794,20 @@ function createRecipeFoodSearchSwipeItem(food, onDeleted = null) {
 
     const addBtn = createElement('button', 'food-add-btn meal-search-add-btn');
     addBtn.type = 'button';
-    addBtn.innerHTML = `
-        <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24">
-            <title>Plus SVG Icon</title>
-            <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2" d="M12 20v-8m0 0V4m0 8h8m-8 0H4"></path>
-        </svg>
-    `;
+    setMealSearchAddButtonIdle(addBtn);
 
-    addBtn.onclick = (e) => {
+    addBtn.onclick = async (e) => {
         e.stopPropagation();
+        if (addBtn.disabled) return;
 
-        addFoodToRecipeDraft({ id: food.id, ...food }, actualAmt, null);
-        showToast('Добавлено в рецепт');
-
-        addBtn.innerHTML = `
-            <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 512 512">
-                <path fill="none" stroke="currentColor" stroke-linecap="square" stroke-miterlimit="10" stroke-width="44" d="M416 128L192 384l-96-96"></path>
-            </svg>
-        `;
-        setTimeout(() => {
-            addBtn.innerHTML = `
-                <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24">
-                    <title>Plus SVG Icon</title>
-                    <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2" d="M12 20v-8m0 0V4m0 8h8m-8 0H4"></path>
-                </svg>
-            `;
-        }, 600);
+        try {
+            addBtn.disabled = true;
+            addFoodToRecipeDraft({ id: food.id, ...food }, actualAmt, null);
+            showToast('Добавлено в рецепт');
+            await showMealSearchAddButtonConfirm(addBtn);
+        } finally {
+            addBtn.disabled = false;
+        }
     };
 
     foodHeader.append(info, addBtn);
@@ -17678,9 +18112,12 @@ async function subscribeMeals() {
     try {
         const cachedSnap = await getDocFromCache(mealRef);
         if (cachedSnap.exists() && state.selectedDate === selectedDateAtSubscribe) {
-            const cachedData = cachedSnap.data();
+            const cachedData = normalizeMealsDataForMealUi(cachedSnap.data() || {}, {
+                preserveEmptyMealIds: getExtraMealKeysFromData(state.mealsData || {})
+            });
             state.mealsData = cachedData;
             mealsDataLoadedDate = selectedDateAtSubscribe;
+            writeMealDaySnapshotCache(selectedDateAtSubscribe, cachedData);
             initOpenStateForCurrentDay(cachedData);
             const hasFoodForSelectedDate = hasAnyFoodInDoc(cachedData);
             updateCachedWeekPresenceForDate(selectedDateAtSubscribe, hasFoodForSelectedDate);
@@ -17696,9 +18133,12 @@ async function subscribeMeals() {
     unsubscribeMeals = onSnapshot(mealRef, async (docSnap) => {
         if (selectedDateAtSubscribe !== state.selectedDate) return;
 
-        const data = docSnap.exists() ? docSnap.data() : {};
+        const data = normalizeMealsDataForMealUi(docSnap.exists() ? docSnap.data() : {}, {
+            preserveEmptyMealIds: getExtraMealKeysFromData(state.mealsData || {})
+        });
         state.mealsData = data;
         mealsDataLoadedDate = selectedDateAtSubscribe;
+        writeMealDaySnapshotCache(selectedDateAtSubscribe, data);
         initOpenStateForCurrentDay(data);
         const hasFoodForSelectedDate = hasAnyFoodInDoc(data);
         updateCachedWeekPresenceForDate(selectedDateAtSubscribe, hasFoodForSelectedDate);
@@ -18190,6 +18630,7 @@ function createMealListFooter(mealId) {
     const fBtn3 = createElement('button', 'meal-food-list-footer-btn meal-food-list-footer-btn--add');
     fBtn3.type = 'button';
     fBtn3.setAttribute('aria-label', 'Добавить');
+    attachMealPressedClassEffect(fBtn3, 'meal-surface-pressed');
     fBtn3.innerHTML = `
             <span class="meal-food-list-footer-btn-icon">${getMealAddIconMarkup()}</span>
             <span class="meal-food-list-footer-btn-text">Добавить продукт</span>

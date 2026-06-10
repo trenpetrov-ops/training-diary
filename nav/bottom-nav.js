@@ -516,6 +516,12 @@ export function syncBottomNavAfterRender(currentPage) {
     navEl.style.display = 'flex';
     if (navFon) navFon.style.display = '';
 
+    const mealOverlayActive = currentPage === 'meal'
+        && Boolean(window.state?.mealView && window.state.mealView !== 'main');
+    if (!mealOverlayActive) {
+        setMealBottomNavOverlayVisibility(false);
+    }
+
     navEl.classList.toggle('navigation--cycle-gate-locked', isBottomNavLocked());
 
     document.querySelectorAll('.nav-btn').forEach((btn) => btn.classList.remove('active'));

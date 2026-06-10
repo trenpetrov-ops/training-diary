@@ -6279,6 +6279,7 @@ function __createProgramReorderPlaceholder(fromEl) {
 
 function __createProgramReorderGhost(fromEl, rect) {
     const ghost = fromEl.cloneNode(true);
+    clearModalButtonPressedState(ghost);
     ghost.classList.add('program-reorder-ghost');
     ghost.style.width = `${Math.round(rect.width)}px`;
     ghost.style.height = `${Math.round(rect.height)}px`;
@@ -6356,7 +6357,7 @@ function __syncProgramReorderGhost(active, clientX, clientY) {
     const rawX = cx - gw / 2 + ox;
     const rawY = cy - gh / 2 + oy;
     const { x, y } = __clampGhostTranslateToViewport(active.ghostEl, rawX, rawY);
-    active.ghostEl.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    active.ghostEl.style.setProperty('transform', `translate3d(${x}px, ${y}px, 0)`, 'important');
 }
 
 function __applyProgramSlotIndex(active, slotIndex) {
@@ -6593,6 +6594,7 @@ function attachProgramReorderLongPress({ itemEl, parentEl }) {
         if (__activeProgramReorder || !parentEl) return;
         reorderStarted = true;
         itemEl.dataset.suppressClick = '1';
+        clearModalButtonPressedState(itemEl);
         const rect = itemEl.getBoundingClientRect();
         const originIndex = [...parentEl.querySelectorAll('.program-item')].indexOf(itemEl);
         const placeholderEl = __createProgramReorderPlaceholder(itemEl);
@@ -9174,6 +9176,82 @@ root.append(contentContainer);
 // ------------------------------------------------
 let journalCalendarSuppressTapUntil = 0;
 let detachTrainingDropdownOutsideClose = null;
+let activeTrainingDropdownCell = null;
+
+function clearJournalCalendarCellPressState(cell) {
+    if (!cell) return;
+    cell.classList.remove(
+        'journal-cell-pressed',
+        'journal-cell-dropdown-active',
+        'journal-cell-longpress'
+    );
+}
+
+function setJournalCalendarCellPressed(cell, isPressed) {
+    if (!cell || activeTrainingDropdownCell === cell) return;
+    cell.classList.toggle('journal-cell-pressed', Boolean(isPressed));
+    if (!isPressed) {
+        cell.classList.remove('journal-cell-longpress');
+    }
+}
+
+function setActiveTrainingDropdownCell(cell) {
+    if (activeTrainingDropdownCell && activeTrainingDropdownCell !== cell) {
+        clearJournalCalendarCellPressState(activeTrainingDropdownCell);
+    }
+
+    activeTrainingDropdownCell = cell || null;
+    if (activeTrainingDropdownCell) {
+        activeTrainingDropdownCell.classList.add('journal-cell-pressed', 'journal-cell-dropdown-active');
+        activeTrainingDropdownCell.classList.remove('journal-cell-longpress');
+    }
+}
+
+function clearActiveTrainingDropdownCell() {
+    if (!activeTrainingDropdownCell) return;
+    clearJournalCalendarCellPressState(activeTrainingDropdownCell);
+    activeTrainingDropdownCell = null;
+}
+
+function attachJournalCalendarCellPressVisual(cell, { keepActiveForDropdown = false } = {}) {
+    if (!cell || cell.dataset.journalPressVisualBound === '1') return;
+    cell.dataset.journalPressVisualBound = '1';
+
+    let startX = 0;
+    let startY = 0;
+    let pointerActive = false;
+    const MOVE_CANCEL_PX = 10;
+
+    const release = () => {
+        pointerActive = false;
+        window.setTimeout(() => {
+            if (keepActiveForDropdown && activeTrainingDropdownCell === cell) return;
+            setJournalCalendarCellPressed(cell, false);
+        }, keepActiveForDropdown ? 120 : 180);
+    };
+
+    cell.addEventListener('pointerdown', (event) => {
+        if (event.button != null && event.button !== 0) return;
+        if (shouldSuppressJournalCalendarCellTap()) return;
+        startX = event.clientX;
+        startY = event.clientY;
+        pointerActive = true;
+        setJournalCalendarCellPressed(cell, true);
+    }, { passive: true });
+
+    cell.addEventListener('pointermove', (event) => {
+        if (!pointerActive) return;
+        if (Math.abs(event.clientX - startX) <= MOVE_CANCEL_PX && Math.abs(event.clientY - startY) <= MOVE_CANCEL_PX) return;
+        pointerActive = false;
+        if (!(keepActiveForDropdown && activeTrainingDropdownCell === cell)) {
+            setJournalCalendarCellPressed(cell, false);
+        }
+    }, { passive: true });
+
+    cell.addEventListener('pointerup', release, { passive: true });
+    cell.addEventListener('pointercancel', release, { passive: true });
+    cell.addEventListener('pointerleave', release, { passive: true });
+}
 
 function getJournalCalendarMonthDate() {
     if (state.calendarYear === undefined) {
@@ -9216,6 +9294,7 @@ function shouldSuppressJournalCalendarCellTap() {
 function removeTrainingDropdown({ suppressTap = false } = {}) {
     const dropdown = document.querySelector('.training-dropdown');
     if (dropdown) dropdown.remove();
+    clearActiveTrainingDropdownCell();
 
     if (typeof detachTrainingDropdownOutsideClose === 'function') {
         detachTrainingDropdownOutsideClose();
@@ -9489,6 +9568,9 @@ function renderJournalCalendarMonthPage(page, monthDate, journalRecords) {
         const cell = createElement('div', 'calendar-cell');
         cell.dataset.date = dateStr;
         cell.innerHTML = `<div class="day-number">${day}</div>`;
+        attachJournalCalendarCellPressVisual(cell, {
+            keepActiveForDropdown: dayRecords.length === 0
+        });
 
         if (day === now.getDate() && month === now.getMonth() && year === now.getFullYear()) {
             cell.classList.add('today');
@@ -9503,6 +9585,7 @@ function renderJournalCalendarMonthPage(page, monthDate, journalRecords) {
 
             const openJournalDayRecord = async () => {
                 if (shouldSuppressJournalCalendarCellTap()) return;
+                setJournalCalendarCellPressed(cell, true);
 
                 const record = dayRecords[0];
                 if (!record.isPlanned) {
@@ -9538,6 +9621,7 @@ function renderJournalCalendarMonthPage(page, monthDate, journalRecords) {
 
             cell.addEventListener('touchstart', (event) => {
                 if (shouldSuppressJournalCalendarCellTap()) return;
+                setJournalCalendarCellPressed(cell, true);
                 // Не глушим события: свайп месяца должен работать даже если палец на ячейке с тренировкой.
 
                 const touch = event.touches?.[0];
@@ -9548,6 +9632,7 @@ function renderJournalCalendarMonthPage(page, monthDate, journalRecords) {
 
                 longPressTimer = setTimeout(() => {
                     isLongPress = true;
+                    cell.classList.add('journal-cell-pressed', 'journal-cell-longpress');
                     openConfirmModal(
                         `Удалить запланированную тренировку "${dayRecords[0].programName}"?`,
                         () => {
@@ -9567,23 +9652,32 @@ function renderJournalCalendarMonthPage(page, monthDate, journalRecords) {
                     touchMoved = true;
                     clearTimeout(longPressTimer);
                     longPressTimer = null;
+                    setJournalCalendarCellPressed(cell, false);
                 }
             }, { passive: true });
 
             cell.addEventListener('touchend', async (event) => {
                 clearTimeout(longPressTimer);
                 longPressTimer = null;
-                if (touchMoved || isLongPress || shouldSuppressJournalCalendarCellTap()) return;
+                if (touchMoved || isLongPress || shouldSuppressJournalCalendarCellTap()) {
+                    setJournalCalendarCellPressed(cell, false);
+                    return;
+                }
                 await openJournalDayRecord();
+                setJournalCalendarCellPressed(cell, false);
             });
 
             cell.addEventListener('touchcancel', () => {
                 clearTimeout(longPressTimer);
                 longPressTimer = null;
+                setJournalCalendarCellPressed(cell, false);
             });
         } else {
             cell.addEventListener('click', () => {
-                if (shouldSuppressJournalCalendarCellTap()) return;
+                if (shouldSuppressJournalCalendarCellTap()) {
+                    setJournalCalendarCellPressed(cell, false);
+                    return;
+                }
                 openPlanTrainingDropdown(cell, dateStr);
             });
         }
@@ -9652,6 +9746,7 @@ function openPlanTrainingDropdown(cell, dateStr) {
 
         const dropdown = document.createElement('ul');
         dropdown.className = 'training-dropdown';
+        setActiveTrainingDropdownCell(cell);
 
         programList.forEach(program => {
             const li = document.createElement('li');
@@ -11715,14 +11810,28 @@ export function requestAppChromeSync() {
 }
 
 function syncAppViewportHeightVar() {
-    const viewportHeight = Math.round(
+    const layoutHeight = Math.round(
         window.innerHeight ||
         document.documentElement.clientHeight ||
         0
     );
+    const visualHeight = Math.round(window.visualViewport?.height || 0);
+    const viewportHeight = Math.max(layoutHeight, visualHeight);
 
     if (!viewportHeight) return;
     document.documentElement.style.setProperty('--app-height', `${viewportHeight}px`);
+}
+
+export function requestAppViewportHeightSync() {
+    const sync = () => {
+        syncAppViewportHeightVar();
+        syncBottomNavClearanceVar();
+    };
+
+    sync();
+    requestAnimationFrame(sync);
+    window.setTimeout(sync, 120);
+    window.setTimeout(sync, 360);
 }
 
 function readCssPxVar(name, fallback = 0) {
@@ -11772,6 +11881,8 @@ function ensureAppViewportHeightBinding() {
 
     window.addEventListener('resize', resyncAppViewportHeight);
     window.addEventListener('orientationchange', resyncAppViewportHeight);
+    window.visualViewport?.addEventListener('resize', resyncAppViewportHeight);
+    window.visualViewport?.addEventListener('scroll', resyncAppViewportHeight);
 
     appViewportBindingsReady = true;
 }

@@ -1248,13 +1248,15 @@ button.btn.modal-button-press-ready.modal-button-pressed-danger {
 }
 .mode-btn.modal-button-press-ready.list-card-pressed {
      transition: transform 0.12s ease, background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease !important;
-     background: #f9f9f9 !important;
+     background: #edeef1 !important;
      box-shadow: none !important;
+     transform: scale(0.97) !important;
 }
 .list-card-pressed {
     transition: transform 0.12s ease, background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease !important;
-    background: #f9f9f9 !important;
+    background: #edeef1 !important;
     box-shadow: none !important;
+    transform: scale(0.97) !important;
 }
 .comment-btn-group.comment-trigger-pressed {
     transform: scale(0.97);
@@ -1269,8 +1271,17 @@ button.btn.edit-note-btn.edit-note-btn-pressed {
 button.btn.edit-note-btn.edit-note-btn-pressed {
     background: #edeef1 !important;
 }
+button.btn.edit-note-btn.edit-note-btn-pressed svg {
+    transform: scale(0.95) !important;
+}
 button.action-btn.action-plan.action-edit.exercise-action-edit-pressed {
     background: #b4b8bd !important;
+}
+button.action-btn.action-plan.action-edit.exercise-action-edit-pressed svg {
+    transform: scale(0.95) !important;
+}
+button.action-btn.action-delete.exercise-action-delete-pressed svg {
+    transform: scale(0.95) !important;
 }
 button.action-btn.action-delete.exercise-action-delete-pressed {
     background: #992f29 !important;
@@ -1278,7 +1289,7 @@ button.action-btn.action-delete.exercise-action-delete-pressed {
 .add-set-btn.set-add-btn-pressed,
 button.btn.modal-set-add-part-btn.set-add-btn-pressed {
     transform: scale(0.97) !important;
-    color: #1f4b79 !important;
+    color: #6da2dc; !important;
 }
 .set-row.set-row-pressed {
     background: #edeef1 !important;
@@ -1287,6 +1298,7 @@ button.btn.complete-training-btn.complete-training-btn-pressed {
     background: #397dc7 !important;
     border-color: #3a7bc2 !important;
     box-shadow: none !important;
+    transform: scale(0.97) !important;
 }
 .edit-note-btn {
     background: none;
@@ -2699,11 +2711,7 @@ div#journal-content {
     flex-direction: column;
     text-align: center;
 }
-.calendar-cell:active {
-    transform: scale(1.05);
-    transition: transform 0.2s ease;
-    z-index: 100;
-}
+
 .day-number {
     font-weight: 600;
     display: inline-flex;
@@ -3280,7 +3288,7 @@ button#select-own-mode .mode-icon svg {
     padding: 4px 15px;
     width: 100%;
     cursor: pointer;
-    box-shadow: 0px 1px 3px #0000001f!important;
+    box-shadow: 0px 1px 3px #00000030!important;
     border: 0.5px solid #d9d9d9;
     height: 70px;
     justify-content: space-evenly;
@@ -3606,7 +3614,7 @@ input {
         overflow: hidden;
         border: 1px solid #93bdea !important;
         background: linear-gradient(135deg, #f0f7ff, #e8f0fe);
-        box-shadow: 0 1px 3px #5195e094 !important;
+        box-shadow: 0 1px 3px #5195e0d4 !important;
         border: 1px solid #d7d7d7;
     }
 .programs-list--cycles-board .cycle-card-header {
@@ -3688,7 +3696,7 @@ input {
         display: flex;
         flex-direction: column;
         color: #111827;
-        box-shadow: 0px 1px 3px #0000001f;
+        box-shadow: 0px 1px 3px #00000030;
         border: 0.5px solid #d9d9d9;
     }
 .list-item.client-item, .programs-list-page .list-item.program-item {
@@ -3705,7 +3713,7 @@ button.btn.btn-primary.add-cycle-btn, button.btn.btn-primary.add-client-btn, but
         align-items: center;
         justify-content: center;
         color: #5291d7;
-        box-shadow: 0px 1px 3px #0000001f !important;
+        box-shadow: 0px 1px 3px #00000030 !important;
         border: 0.5px solid #d9d9d9;
     }
 button.btn.btn-primary.add-cycle-btn {
@@ -4779,7 +4787,7 @@ div#program-details-content h3 {
         border: none;
         background-color: #ffffff;
         border-radius: 8px;
-        box-shadow: 0px 1px 3px #0000001f;
+        box-shadow: 0px 1px 3px #00000030;
         border: 0.5px solid #d9d9d9;
     }
 .exercise-header {
@@ -5131,13 +5139,14 @@ small.unit-label {
         color: #317ccd;
         font-size: 12px;
         border: none;
-        margin: 0px auto 0px 64px;
+        margin: 0px auto 0px 70px;
         display: flex;
         justify-content: flex-start;
         align-content: center;
         align-items: center;
         font-weight: 600;
         gap: 16px;
+        padding: 0;
     }
 button.add-set-btn span {
     }
@@ -5277,12 +5286,13 @@ button.btn.btn-primary.add-exercise-btn {
         margin-top: 5px;
         font-weight: 600;
         font-size: 12px;
-        box-shadow: 0px 1px 3px #0000001f!important;
+        box-shadow: 0px 1px 3px #00000030!important;
         border: 0.5px solid #d9d9d9;
     }
 button.btn.btn-primary.add-exercise-btn.list-card-pressed {
-        background: #f9f9f9 !important;
+        background: #edeef1 !important;
         box-shadow: none !important;
+        transform: scale(0.97) !important;
     }
 .modal-overlay.program-details .modal-content {
         display: flex;
@@ -11794,12 +11804,12 @@ html.meal-reorder-lock #root {
 .meal-add-icon {
     display: flex;
     align-items: center;
-    justify-content: flex-end;
-    width: 67px;
+    justify-content: center;
+    width: 68px;
     height: 100%;
     margin: 0;
     padding: 0;
-    padding-right: 24px;
+    margin-left: 23px;
     line-height: 0;
     flex-shrink: 0;
     border: none;
@@ -11808,6 +11818,14 @@ html.meal-reorder-lock #root {
     -webkit-tap-highlight-color: transparent;
     user-select: none;
     color: #59a5f8;
+}
+.meal-add-icon-inner {
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
 }
 .meal-macros-row {
     position: sticky;
@@ -12614,10 +12632,7 @@ button.action-btn.action-delete.meal-action-delete {
     height: 19px;
     color: #cd3931;
 }
-.meal-swipe .action-btn:active svg {
-    transform: scale(1.1);
-    transition: transform 0.2s ease;
-}
+
 .meal-page button.btn.btn-primary {
     width: calc(100% - 8px);
     background: #ffffff;
@@ -14495,7 +14510,7 @@ span.meal-search-meal-arrow svg {
     transform: none;
     min-width: 112px;
     max-width: calc(100vw - 32px);
-    background: #eeeff3;
+    background: white;
     border-radius: 0px 0px 6px 6px;
     /* box-shadow: 0 8px 22px rgb(0 0 0 / 21%); */
     padding: 0px;
@@ -15981,9 +15996,13 @@ button.meal-goal-interval-delete-btn {
     inset: 0;
     z-index: 30;
     background-color: #eeeff3;
+    height: var(--app-height, 100dvh);
+    min-height: var(--app-height, 100dvh);
+    max-height: var(--app-height, 100dvh);
     padding-top: 0;
     overflow-y: auto;
     -webkit-overflow-scrolling: touch;
+    box-sizing: border-box;
 }
 .meal-overlay-layer--search {
     overflow: hidden !important;
@@ -20758,4 +20777,101 @@ html.program-reorder-lock #root {
 .top-bar-sync-status--error,
 .top-bar-sync-status--offline-error {
     color: #b42318;
+}
+.calendar-cell:not(.header-cell) {
+    transform-origin: center;
+    transition: transform 0.2s ease, background-color 0.2s ease, border-color 0.2s ease;
+}
+.calendar-cell:not(.header-cell):not(.planned):not(.has-training).journal-cell-pressed,
+.calendar-cell:not(.header-cell):not(.planned):not(.has-training).journal-cell-dropdown-active {
+    transform: scale(0.95);
+    background: #f1f1f1;
+    border: 1.5px solid #9a9a9a;
+}
+.calendar-cell.planned.journal-cell-pressed {
+    transform: scale(0.95);
+    background: #e3e1e1;
+    border: 1px solid #b9b8b8;
+}
+.calendar-cell.has-training.journal-cell-pressed {
+    transform: scale(0.95);
+    background-color: #c8e5cf;
+    border: 1px solid #8ab695;
+}
+.calendar-cell.journal-cell-longpress {
+    transform: scale(0.90);
+}
+.meal-control-pressed {
+    transform: scale(0.97) !important;
+    color: #6da2dc !important;
+}
+.meal-add-icon.meal-press-ready.meal-control-pressed {
+   transform: scale(1) !important;
+   color: #6da2dc !important;
+}
+.meal-add-icon.meal-press-ready.meal-control-pressed .meal-add-icon-inner{
+   background: #edeef1 !important;
+}
+.meal-add-icon.meal-press-ready.meal-control-pressed svg{
+    transform: scale(0.95) !important;
+}
+.meal-surface-pressed {
+    background: #edeef1 !important;
+}
+.food-item.meal-search-item.meal-surface-pressed,
+.food-item.meal-search-item.meal-surface-pressed .food-info-header,
+.food-item.meal-search-item.meal-surface-pressed .food-info-header-content,
+.meal-food-list-footer-btn.meal-food-list-footer-btn--add.meal-surface-pressed,
+.tab-shape-btn.meal-surface-pressed {
+    background: #edeef1 !important;
+}
+.meal-food-list-footer-btn.meal-food-list-footer-btn--add.meal-surface-pressed {
+    transform: scale(0.97) !important;
+}
+.meal-main-layer .meal-page .add-meal-wrap button.tab-shape-btn.meal-surface-pressed {
+    transform: scale(0.97) !important;
+    box-shadow:none !important;
+}
+.meal-food-item.meal-food-item-pressed,
+.meal-food-item.meal-food-item-pressed .food-info-header,
+.meal-food-item.meal-food-item-pressed .food-info-header-content {
+    background: #edeef1 !important;
+}
+button.action-btn.action-plan.meal-action-plan-pressed {
+    background: #b4b8bd !important;
+}
+button.action-btn.action-plan.meal-action-plan-pressed svg {
+    transform: scale(0.95) !important;
+}
+button.action-btn.action-delete.meal-action-delete-pressed {
+    background: #992f29 !important;
+}
+button.action-btn.action-delete.meal-action-delete-pressed svg {
+    transform: scale(0.95) !important;
+}
+button.action-btn.action-edit.meal-header-action-btn.meal-action-note.meal-action-note-pressed {
+    background: #454b52 !important;
+}
+button.action-btn.action-edit.meal-header-action-btn.meal-action-note.meal-action-note-pressed svg {
+    transform: scale(0.95) !important;
+}
+button.action-btn.action-edit.meal-action-stub.meal-action-stub-pressed {
+    background: #cb8c3d !important;
+}
+button.action-btn.action-edit.meal-action-stub.meal-action-stub-pressed svg {
+    transform: scale(0.95) !important;
+}
+.meal-search-add-btn {
+}
+.meal-search-add-btn.meal-search-add-btn--pressed,
+.meal-search-add-btn.meal-search-add-btn--restoring {
+    transform: scale(0.95) !important;
+}
+.meal-search-add-btn.meal-search-add-btn--confirmed {
+    background: transparent !important;
+    color: #23a455 !important;
+    transform: scale(1) !important;
+}
+.meal-search-add-btn.meal-search-add-btn--confirmed svg {
+    color: #23a455 !important;
 }
