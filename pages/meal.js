@@ -53,7 +53,6 @@ import { debounce } from './supplement.js';
 import {
     cloneMealItemsArray,
     clearMealGoalConfig,
-    hasAnyFoodInMealsSnapshot,
     MEAL_NOTES_FIELD,
     normalizeMealsDataSnapshot,
     queueMealsDataSave as queueMealsDataSaveViaRepository,
@@ -110,6 +109,9 @@ let cleanupMealMacrosBorderObserver = null;
 let cleanupTopBarMealBorderObserver = null;
 let weekMealsPresenceCache = {};
 let mealsDataLoadedDate = null;
+const mealMonthRefreshInFlight = new Map();
+const mealCycleMealsWarmInFlight = new Map();
+const mealCycleMealsWarmCompletedAt = new Map();
 const APPLE_HEALTH_ONLINE_ONLY_MESSAGE = 'Apple Health доступен только онлайн. Подключитесь к интернету и повторите.';
 const GLOBAL_CATALOG_ONLINE_ONLY_MESSAGE = 'Общая база продуктов доступна только онлайн. В офлайн-режиме используйте ваши локальные продукты и рецепты.';
 const MEAL_NO_GOAL_SUMMARY_VIEW_KEY = 'mealNoGoalSummaryView';
@@ -119,6 +121,9 @@ let mealGoalSummaryCurrentMode = localStorage.getItem(MEAL_GOAL_SUMMARY_VIEW_KEY
 const MEAL_NOTE_MAX_LENGTH = 40;
 const MEAL_CACHE_LIVE_FALLBACK_TIMEOUT_MS = 2600;
 const MEAL_DAY_SNAPSHOT_CACHE_PREFIX = 'mealDaySnapshot:v1';
+const MEAL_MONTH_INDEX_CACHE_PREFIX = 'mealMonthIndex:v1';
+const MEAL_MONTH_INDEX_UPDATED_EVENT = 'meal-month-index-updated';
+const MEAL_CYCLE_WARM_RECENT_MS = 90 * 1000;
 
 function getMealDaySnapshotCacheKey(dateStr = state.selectedDate, cycleId = state.selectedCycleId) {
     const safeCycleId = String(cycleId || '').trim();
@@ -165,6 +170,277 @@ function writeMealDaySnapshotCache(dateStr = state.selectedDate, mealsData = {},
     }
 }
 
+function getMealMonthIndexStorageKey(monthKey, cycleId = state.selectedCycleId) {
+    const safeCycleId = String(cycleId || '').trim();
+    const safeMonth = String(monthKey || '').trim();
+    if (!safeCycleId || !/^\d{4}-\d{2}$/.test(safeMonth)) return '';
+    return `${MEAL_MONTH_INDEX_CACHE_PREFIX}:${safeCycleId}:${safeMonth}`;
+}
+
+function roundMealMacroValue(value) {
+    const numeric = Number(value || 0);
+    if (!Number.isFinite(numeric)) return 0;
+    return Math.round(numeric * 10) / 10;
+}
+
+function buildMealMonthIndexEntry(dateStr, mealsDoc = {}, foodsMap = null) {
+    const normalized = normalizeMealsDataForMealUi(mealsDoc || {});
+    const { total } = calcMealsTotalsFast(normalized, foodsMap);
+
+    return {
+        date: String(dateStr || ''),
+        hasFood: hasAnyFoodInDoc(normalized),
+        eatenCalories: Math.round(Number(total.cal || 0) || 0),
+        protein: roundMealMacroValue(total.p),
+        fat: roundMealMacroValue(total.f),
+        carbs: roundMealMacroValue(total.c),
+        updatedAt: Date.now()
+    };
+}
+
+function normalizeMealMonthIndexEntry(dateStr, entry = {}) {
+    const source = typeof entry === 'boolean'
+        ? { hasFood: entry }
+        : (entry && typeof entry === 'object' ? entry : {});
+    const eatenCalories = Math.round(Number(source.eatenCalories ?? source.calories ?? 0) || 0);
+
+    return {
+        date: String(source.date || dateStr || ''),
+        hasFood: Boolean(source.hasFood || eatenCalories > 0),
+        eatenCalories,
+        protein: roundMealMacroValue(source.protein),
+        fat: roundMealMacroValue(source.fat),
+        carbs: roundMealMacroValue(source.carbs),
+        updatedAt: Number(source.updatedAt || 0) || 0
+    };
+}
+
+function normalizeMealMonthIndexCache(parsed, monthKey, cycleId) {
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (String(parsed.cycleId || '') !== String(cycleId || '')) return null;
+    if (String(parsed.monthKey || '') !== String(monthKey || '')) return null;
+
+    const days = {};
+    Object.entries(parsed.days || {}).forEach(([dateStr, entry]) => {
+        if (!String(dateStr || '').startsWith(`${monthKey}-`)) return;
+        days[dateStr] = normalizeMealMonthIndexEntry(dateStr, entry);
+    });
+
+    return {
+        cycleId: String(cycleId || ''),
+        monthKey: String(monthKey || ''),
+        savedAt: Number(parsed.savedAt || 0) || 0,
+        days
+    };
+}
+
+function writeMealMonthIndexCache(monthKey, index, cycleId = state.selectedCycleId) {
+    const key = getMealMonthIndexStorageKey(monthKey, cycleId);
+    if (!key || !index) return;
+
+    const normalized = normalizeMealMonthIndexCache({
+        cycleId,
+        monthKey,
+        savedAt: Date.now(),
+        days: index.days || {}
+    }, monthKey, cycleId);
+    if (!normalized) return;
+
+    try {
+        localStorage.setItem(key, JSON.stringify(normalized));
+    } catch (error) {
+        console.warn('meal month index cache write failed', error);
+    }
+}
+
+function buildMealMonthIndexFromDaySnapshots(monthKey, cycleId = state.selectedCycleId, options = {}) {
+    const monthDate = parseMealSummaryMonthKey(monthKey);
+    if (!monthDate) return null;
+
+    const days = {};
+    getMealSummaryMonthDays(monthDate).forEach((dateStr) => {
+        const cached = readMealDaySnapshotCache(dateStr, cycleId);
+        if (!cached.hit) return;
+        days[dateStr] = buildMealMonthIndexEntry(dateStr, cached.data || {}, options.foodsMap || null);
+    });
+
+    if (Object.keys(days).length === 0) return null;
+
+    const index = {
+        cycleId: String(cycleId || ''),
+        monthKey,
+        savedAt: Date.now(),
+        days
+    };
+    writeMealMonthIndexCache(monthKey, index, cycleId);
+    return index;
+}
+
+function readMealMonthIndexCache(monthKey, cycleId = state.selectedCycleId, options = {}) {
+    const key = getMealMonthIndexStorageKey(monthKey, cycleId);
+    let parsedIndex = null;
+
+    if (key) {
+        try {
+            const raw = localStorage.getItem(key);
+            if (raw) {
+                parsedIndex = normalizeMealMonthIndexCache(JSON.parse(raw), monthKey, cycleId);
+            }
+        } catch (error) {
+            console.warn('meal month index cache read failed', error);
+        }
+    }
+
+    if (parsedIndex) return parsedIndex;
+    if (options.hydrateFromDaySnapshots === false) return null;
+    return buildMealMonthIndexFromDaySnapshots(monthKey, cycleId, options);
+}
+
+function upsertMealMonthIndexDate(dateStr, mealsDoc = {}, options = {}) {
+    const cycleId = options.cycleId || state.selectedCycleId;
+    const normalizedDate = String(dateStr || '').trim();
+    const monthKey = normalizedDate.slice(0, 7);
+    if (!cycleId || !/^\d{4}-\d{2}-\d{2}$/.test(normalizedDate)) return null;
+
+    const current = readMealMonthIndexCache(monthKey, cycleId, { hydrateFromDaySnapshots: false }) || {
+        cycleId: String(cycleId || ''),
+        monthKey,
+        savedAt: 0,
+        days: {}
+    };
+
+    current.days = {
+        ...(current.days || {}),
+        [normalizedDate]: buildMealMonthIndexEntry(normalizedDate, mealsDoc, options.foodsMap || null)
+    };
+    current.savedAt = Date.now();
+    writeMealMonthIndexCache(monthKey, current, cycleId);
+    return current.days[normalizedDate];
+}
+
+function getMealMonthPresenceFromLocalIndex(monthDate, options = {}) {
+    const cycleId = options.cycleId || state.selectedCycleId;
+    const monthKey = getMealSummaryMonthKey(monthDate);
+    const index = readMealMonthIndexCache(monthKey, cycleId, options);
+    if (!index) return null;
+
+    const result = {};
+    Object.entries(index.days || {}).forEach(([dateStr, entry]) => {
+        result[dateStr] = Boolean(entry?.hasFood);
+    });
+
+    if (state.selectedDate && mealsDataLoadedDate === state.selectedDate && state.mealsData) {
+        const selectedMonthKey = state.selectedDate.slice(0, 7);
+        if (selectedMonthKey === monthKey) {
+            result[state.selectedDate] = hasAnyFoodInDoc(state.mealsData);
+        }
+    }
+
+    return result;
+}
+
+function buildMonthMealsDailySummaryEntryFromIndex(dateStr, indexEntry = {}, healthDaily = null) {
+    const eatenCalories = Math.round(Number(indexEntry.eatenCalories || 0) || 0);
+    const hasFood = Boolean(indexEntry.hasFood || eatenCalories > 0);
+    const activeGoal = getActiveMealGoalForDate(dateStr);
+    const goalCalories = Number(activeGoal?.calories || 0);
+    const eatenPercent = hasFood && goalCalories > 0
+        ? Math.max(0, Math.round((eatenCalories / goalCalories) * 100))
+        : null;
+
+    return {
+        date: dateStr,
+        hasFood,
+        eatenCalories,
+        burnedCalories: healthDaily?.totalBurned ?? null,
+        healthDaily,
+        goalCalories,
+        eatenPercent
+    };
+}
+
+function getMealMonthDailySummaryFromLocalIndex(monthDate, foodsMap = null, healthMap = {}, options = {}) {
+    const cycleId = options.cycleId || state.selectedCycleId;
+    const monthKey = getMealSummaryMonthKey(monthDate);
+    const index = readMealMonthIndexCache(monthKey, cycleId, { ...options, foodsMap });
+    if (!index) return null;
+
+    const result = {};
+    getMealSummaryMonthDays(monthDate).forEach((dateStr) => {
+        const entry = index.days?.[dateStr];
+        const healthDaily = healthMap?.[dateStr] || null;
+        if (entry) {
+            const cachedDay = readMealDaySnapshotCache(dateStr, cycleId);
+            result[dateStr] = cachedDay.hit
+                ? buildMonthMealsDailySummaryEntry(dateStr, cachedDay.data || {}, foodsMap, healthDaily)
+                : buildMonthMealsDailySummaryEntryFromIndex(dateStr, entry, healthDaily);
+            return;
+        }
+
+        if (healthDaily) {
+            result[dateStr] = buildMonthMealsDailySummaryEntry(dateStr, {}, foodsMap, healthDaily);
+        }
+    });
+
+    if (state.selectedDate && mealsDataLoadedDate === state.selectedDate && state.mealsData) {
+        if (state.selectedDate.slice(0, 7) === monthKey) {
+            result[state.selectedDate] = buildMonthMealsDailySummaryEntry(
+                state.selectedDate,
+                state.mealsData,
+                foodsMap,
+                healthMap?.[state.selectedDate] || null
+            );
+        }
+    }
+
+    return result;
+}
+
+function dispatchMealMonthIndexUpdated(monthKey, cycleId = state.selectedCycleId) {
+    if (!monthKey || typeof document === 'undefined') return;
+    document.dispatchEvent(new CustomEvent(MEAL_MONTH_INDEX_UPDATED_EVENT, {
+        detail: {
+            cycleId: String(cycleId || ''),
+            monthKey: String(monthKey || '')
+        }
+    }));
+}
+
+function updateMealLocalIndexesForDate(dateStr, mealsData = {}, options = {}) {
+    const cycleId = options.cycleId || state.selectedCycleId;
+    if (!cycleId || !dateStr) return mealsData;
+
+    const normalized = normalizeMealsDataForMealUi(mealsData || {}, options);
+    const hasFood = hasAnyFoodInDoc(normalized);
+    const monthKey = String(dateStr || '').slice(0, 7);
+
+    if (options.writeDaySnapshot !== false) {
+        writeMealDaySnapshotCache(dateStr, normalized, cycleId, options);
+    }
+
+    updateCachedWeekPresenceForDate(dateStr, hasFood, cycleId);
+    upsertMealMonthIndexDate(dateStr, normalized, {
+        cycleId,
+        foodsMap: options.foodsMap || null
+    });
+
+    if (cycleId === state.selectedCycleId) {
+        if (monthMealsPresenceCycleId === cycleId && monthMealsPresenceCache[monthKey]) {
+            monthMealsPresenceCache[monthKey] = {
+                ...monthMealsPresenceCache[monthKey],
+                [dateStr]: hasFood
+            };
+        }
+        updateCachedMonthMealsDailySummaryForDate(dateStr, normalized);
+    }
+
+    if (options.emit !== false) {
+        dispatchMealMonthIndexUpdated(monthKey, cycleId);
+    }
+
+    return normalized;
+}
+
 function hasSelectedDateMealsReady(dateStr = state.selectedDate) {
     return Boolean(
         dateStr &&
@@ -183,9 +459,10 @@ function hydrateSelectedDateMealsFromLocalSnapshot(dateStr = state.selectedDate)
     state.mealsData = cached.data || {};
     mealsDataLoadedDate = dateStr;
 
-    const hasFoodForSelectedDate = hasAnyFoodInMealsSnapshot(state.mealsData);
-    updateCachedWeekPresenceForDate(dateStr, hasFoodForSelectedDate);
-    updateCachedMonthMealsDailySummaryForDate(dateStr, state.mealsData);
+    updateMealLocalIndexesForDate(dateStr, state.mealsData, {
+        writeDaySnapshot: false,
+        emit: false
+    });
 
     return true;
 }
@@ -288,8 +565,10 @@ const MEAL_PRESS_EFFECT_CLASSES = [
     'meal-action-note-pressed',
     'meal-action-stub-pressed'
 ];
-const MEAL_SWIPE_PRESS_DELAY_MS = 130;
+const MEAL_CARD_PRESS_DELAY_MS = 42;
 const MEAL_SWIPE_PRESS_MOVE_CANCEL_PX = 6;
+const MEAL_FOOD_SWIPE_EDGE_WIDTH = 40;
+const MEAL_PRESS_NAVIGATION_DELAY_MS = 90;
 const MEAL_SEARCH_ADD_CONFIRM_MS = 700;
 const MEAL_SEARCH_ADD_CONFIRM_PRESS_MS = 90;
 
@@ -411,6 +690,7 @@ function attachMealPressedClassEffect(element, pressedClass, options = {}) {
     const moveCancelPx = Number.isFinite(options.moveCancelPx)
         ? Math.max(1, Number(options.moveCancelPx))
         : 10;
+    const skipPressStart = typeof options.skipPressStart === 'function' ? options.skipPressStart : null;
 
     element.dataset.mealPressClass = pressedClass;
     element.classList.add('meal-press-ready');
@@ -450,6 +730,11 @@ function attachMealPressedClassEffect(element, pressedClass, options = {}) {
             ? event.target.closest('button, input, textarea, select, a, [role="button"]')
             : null;
         if (nestedInteractiveTarget && nestedInteractiveTarget !== element && element.contains(nestedInteractiveTarget)) return;
+        if (skipPressStart) {
+            try {
+                if (skipPressStart(event, element)) return;
+            } catch (_) {}
+        }
         startX = event?.clientX ?? 0;
         startY = event?.clientY ?? 0;
         isPressed = true;
@@ -513,6 +798,21 @@ function attachMealPressedClassEffect(element, pressedClass, options = {}) {
     element.dataset.mealPressBound = '1';
 }
 
+function isMealFoodSwipePressSuppressed(event, element) {
+    const swipeRoot = element?.closest?.('.food-swipe.food-swipe--meal-item');
+    if (!(swipeRoot instanceof HTMLElement)) return false;
+    if (swipeRoot.classList.contains('open') || swipeRoot.classList.contains('open-left')) return true;
+
+    const rect = swipeRoot.getBoundingClientRect();
+    const edgeWidth = Number(swipeRoot.dataset.swipePressEdgeWidth || MEAL_FOOD_SWIPE_EDGE_WIDTH);
+    return rect.right - (event?.clientX ?? rect.right) <= edgeWidth;
+}
+
+function scheduleMealPressedNavigation(callback, delayMs = MEAL_PRESS_NAVIGATION_DELAY_MS) {
+    if (typeof callback !== 'function') return;
+    window.setTimeout(callback, Math.max(0, Number(delayMs) || 0));
+}
+
 function applySelectedDateMealsData(mealsData = {}, dateStr = state.selectedDate, options = {}) {
     const normalized = normalizeMealsDataForMealUi(mealsData, options);
     state.mealsData = normalized;
@@ -520,18 +820,10 @@ function applySelectedDateMealsData(mealsData = {}, dateStr = state.selectedDate
     weekMealsPresenceCache = {};
 
     if (dateStr) {
-        const monthKey = dateStr.slice(0, 7);
-        if (monthMealsPresenceCycleId === state.selectedCycleId && monthMealsPresenceCache[monthKey]) {
-            monthMealsPresenceCache[monthKey] = {
-                ...monthMealsPresenceCache[monthKey],
-                [dateStr]: hasAnyFoodInMealsSnapshot(normalized)
-            };
-        }
-        updateCachedMonthMealsDailySummaryForDate(dateStr, normalized);
-    }
-
-    if (dateStr) {
-        writeMealDaySnapshotCache(dateStr, normalized, state.selectedCycleId, options);
+        updateMealLocalIndexesForDate(dateStr, normalized, {
+            ...options,
+            cycleId: state.selectedCycleId
+        });
     }
 
     return normalized;
@@ -955,10 +1247,10 @@ const WEEK_DAY_CHECK_MARKUP = `
     </svg>
 `;
 
-function getWeekPresenceCacheKey(weekDates = []) {
+function getWeekPresenceCacheKey(weekDates = [], cycleId = state.selectedCycleId) {
     const first = weekDates[0] || 'no-start';
     const last = weekDates[weekDates.length - 1] || 'no-end';
-    return `${state.selectedCycleId || 'no-cycle'}__${first}__${last}`;
+    return `${cycleId || 'no-cycle'}__${first}__${last}`;
 }
 
 function getWeekPresenceStorageKey(cacheKey) {
@@ -973,31 +1265,39 @@ function normalizeWeekPresenceForDates(weekDates = [], presence = {}) {
     return normalized;
 }
 
-function readWeekMealsPresenceCache(weekDates = []) {
+function readWeekMealsPresenceCache(weekDates = [], cycleId = state.selectedCycleId) {
     if (!weekDates.length) return null;
 
-    const cacheKey = getWeekPresenceCacheKey(weekDates);
+    const cacheKey = getWeekPresenceCacheKey(weekDates, cycleId);
     if (weekMealsPresenceCache[cacheKey]) {
         return normalizeWeekPresenceForDates(weekDates, weekMealsPresenceCache[cacheKey]);
     }
 
     try {
         const raw = localStorage.getItem(getWeekPresenceStorageKey(cacheKey));
-        if (!raw) return null;
-        const parsed = JSON.parse(raw);
-        const presence = parsed?.presence || parsed;
-        if (!presence || typeof presence !== 'object') return null;
-        weekMealsPresenceCache[cacheKey] = normalizeWeekPresenceForDates(weekDates, presence);
-        return weekMealsPresenceCache[cacheKey];
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            const presence = parsed?.presence || parsed;
+            if (presence && typeof presence === 'object') {
+                weekMealsPresenceCache[cacheKey] = normalizeWeekPresenceForDates(weekDates, presence);
+                return weekMealsPresenceCache[cacheKey];
+            }
+        }
     } catch (_) {
-        return null;
+        // fallback ниже соберет неделю из месячного индекса
     }
+
+    const indexedPresence = readWeekMealsPresenceFromMonthIndexes(weekDates, cycleId);
+    if (!indexedPresence) return null;
+    weekMealsPresenceCache[cacheKey] = indexedPresence;
+    writeWeekMealsPresenceCache(weekDates, indexedPresence, cycleId);
+    return indexedPresence;
 }
 
-function writeWeekMealsPresenceCache(weekDates = [], presence = {}) {
+function writeWeekMealsPresenceCache(weekDates = [], presence = {}, cycleId = state.selectedCycleId) {
     if (!weekDates.length) return;
 
-    const cacheKey = getWeekPresenceCacheKey(weekDates);
+    const cacheKey = getWeekPresenceCacheKey(weekDates, cycleId);
     const normalized = normalizeWeekPresenceForDates(weekDates, presence);
     weekMealsPresenceCache[cacheKey] = normalized;
 
@@ -1009,12 +1309,28 @@ function writeWeekMealsPresenceCache(weekDates = [], presence = {}) {
     } catch (_) {}
 }
 
-function updateCachedWeekPresenceForDate(dateStr, hasFood) {
+function readWeekMealsPresenceFromMonthIndexes(weekDates = [], cycleId = state.selectedCycleId) {
+    const result = normalizeWeekPresenceForDates(weekDates);
+    let hasKnownDay = false;
+
+    weekDates.forEach((dateStr) => {
+        const monthKey = String(dateStr || '').slice(0, 7);
+        const index = readMealMonthIndexCache(monthKey, cycleId);
+        const entry = index?.days?.[dateStr];
+        if (!entry) return;
+        hasKnownDay = true;
+        result[dateStr] = Boolean(entry.hasFood);
+    });
+
+    return hasKnownDay ? result : null;
+}
+
+function updateCachedWeekPresenceForDate(dateStr, hasFood, cycleId = state.selectedCycleId) {
     if (!dateStr) return;
     const weekDates = getWeekDates(dateStr);
-    const cached = readWeekMealsPresenceCache(weekDates) || normalizeWeekPresenceForDates(weekDates);
+    const cached = readWeekMealsPresenceCache(weekDates, cycleId) || normalizeWeekPresenceForDates(weekDates);
     cached[dateStr] = Boolean(hasFood);
-    writeWeekMealsPresenceCache(weekDates, cached);
+    writeWeekMealsPresenceCache(weekDates, cached, cycleId);
 }
 
 function applyWeekRowPresence(presence = {}, root = mealMainEl) {
@@ -3202,6 +3518,193 @@ function getMonthDateRange(monthDate) {
     };
 }
 
+function getMealMonthRefreshKey(monthDate, cycleId = state.selectedCycleId) {
+    return `${cycleId || 'no-cycle'}__${getMealSummaryMonthKey(monthDate)}`;
+}
+
+function invalidateMealMonthRuntimeCaches(monthDate, cycleId = state.selectedCycleId) {
+    const monthKey = getMealSummaryMonthKey(monthDate);
+
+    if (monthMealsPresenceCycleId === cycleId) {
+        const localPresence = getMealMonthPresenceFromLocalIndex(monthDate, { cycleId });
+        if (localPresence) {
+            monthMealsPresenceCache[monthKey] = localPresence;
+        } else {
+            delete monthMealsPresenceCache[monthKey];
+        }
+    }
+
+    if (monthMealsDailySummaryCycleId === cycleId) {
+        delete monthMealsDailySummaryCache[`${cycleId || 'no-cycle'}__${monthKey}`];
+    }
+}
+
+function applyMealDocsToLocalCache(mealDocs = [], options = {}) {
+    const cycleId = options.cycleId || state.selectedCycleId;
+    if (!cycleId || !Array.isArray(mealDocs) || mealDocs.length === 0) {
+        return { count: 0, months: [] };
+    }
+
+    const touchedMonths = new Set();
+    let count = 0;
+
+    mealDocs.forEach((entry) => {
+        const dateStr = String(entry?.id || entry?.date || '').trim();
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return;
+
+        const data = typeof entry?.data === 'function'
+            ? entry.data()
+            : (entry?.data || entry?.mealsData || {});
+
+        updateMealLocalIndexesForDate(dateStr, data, {
+            cycleId,
+            foodsMap: options.foodsMap || null,
+            emit: false
+        });
+        touchedMonths.add(dateStr.slice(0, 7));
+        count += 1;
+    });
+
+    touchedMonths.forEach((monthKey) => {
+        const monthDate = parseMealSummaryMonthKey(monthKey);
+        if (!monthDate) return;
+        invalidateMealMonthRuntimeCaches(monthDate, cycleId);
+    });
+
+    return {
+        count,
+        months: [...touchedMonths]
+    };
+}
+
+async function refreshMealMonthFromServer(monthDate, options = {}) {
+    const cycleId = options.cycleId || state.selectedCycleId;
+    if (!cycleId || cycleId !== state.selectedCycleId || isOfflineModeActive()) return null;
+
+    const cycleRef = getCycleDocRef();
+    if (!cycleRef) return null;
+
+    const mealsCol = collection(cycleRef, 'meals');
+    const { startStr, endStr } = getMonthDateRange(monthDate);
+    const q = query(
+        mealsCol,
+        where(documentId(), '>=', startStr),
+        where(documentId(), '<=', endStr)
+    );
+
+    const [snap, foodsMap] = await Promise.all([
+        getDocs(q),
+        getFoodsMap().catch(() => null)
+    ]);
+
+    const applied = applyMealDocsToLocalCache(snap.docs || [], {
+        cycleId,
+        foodsMap
+    });
+    const monthKey = getMealSummaryMonthKey(monthDate);
+    invalidateMealMonthRuntimeCaches(monthDate, cycleId);
+    dispatchMealMonthIndexUpdated(monthKey, cycleId);
+    return applied;
+}
+
+function scheduleMealMonthLiveRefresh(monthDate, options = {}) {
+    const cycleId = options.cycleId || state.selectedCycleId;
+    if (!cycleId || isOfflineModeActive()) return;
+
+    const refreshKey = getMealMonthRefreshKey(monthDate, cycleId);
+    if (mealMonthRefreshInFlight.has(refreshKey)) return;
+
+    const run = refreshMealMonthFromServer(monthDate, { cycleId }).catch((error) => {
+        console.warn('[meal-month-refresh] failed:', error);
+    }).finally(() => {
+        if (mealMonthRefreshInFlight.get(refreshKey) === run) {
+            mealMonthRefreshInFlight.delete(refreshKey);
+        }
+    });
+
+    mealMonthRefreshInFlight.set(refreshKey, run);
+}
+
+export async function primeMealCycleLocalCacheFromDocs(mealDocs = [], options = {}) {
+    const cycleId = options.cycleId || state.selectedCycleId;
+    if (!cycleId || !Array.isArray(mealDocs)) {
+        return { ok: false, skipped: 'missing-cycle-or-docs' };
+    }
+
+    let foodsMap = options.foodsMap || null;
+    if (!foodsMap) {
+        try {
+            foodsMap = await getFoodsMap();
+        } catch (_) {
+            foodsMap = null;
+        }
+    }
+
+    const applied = applyMealDocsToLocalCache(mealDocs, {
+        cycleId,
+        foodsMap
+    });
+
+    applied.months.forEach((monthKey) => {
+        dispatchMealMonthIndexUpdated(monthKey, cycleId);
+    });
+
+    if (cycleId === state.selectedCycleId) {
+        const cycleRef = getCycleDocRef();
+        const preloadKey = cycleRef?.path || cycleId;
+        mealCycleMealsWarmCompletedAt.set(preloadKey, Date.now());
+    }
+
+    return {
+        ok: true,
+        cycleId,
+        count: applied.count,
+        months: applied.months
+    };
+}
+
+async function warmMealCycleLocalCache(options = {}) {
+    const cycleId = state.selectedCycleId;
+    if (!cycleId || isOfflineModeActive()) return { ok: false, skipped: 'offline-or-missing-cycle' };
+
+    const cycleRef = getCycleDocRef();
+    if (!cycleRef) return { ok: false, skipped: 'missing-cycle-ref' };
+
+    const preloadKey = cycleRef.path || cycleId;
+    const completedAt = mealCycleMealsWarmCompletedAt.get(preloadKey) || 0;
+    if (options.force !== true && completedAt && Date.now() - completedAt < MEAL_CYCLE_WARM_RECENT_MS) {
+        return { ok: true, skipped: 'recently-warmed', at: completedAt };
+    }
+
+    if (mealCycleMealsWarmInFlight.has(preloadKey)) {
+        return mealCycleMealsWarmInFlight.get(preloadKey);
+    }
+
+    const run = (async () => {
+        const snap = await getDocs(collection(cycleRef, 'meals'));
+        return primeMealCycleLocalCacheFromDocs(snap.docs || [], {
+            cycleId,
+            force: options.force === true
+        });
+    })();
+
+    mealCycleMealsWarmInFlight.set(preloadKey, run);
+
+    try {
+        return await run;
+    } finally {
+        if (mealCycleMealsWarmInFlight.get(preloadKey) === run) {
+            mealCycleMealsWarmInFlight.delete(preloadKey);
+        }
+    }
+}
+
+function scheduleMealCycleLocalCacheWarm(options = {}) {
+    void warmMealCycleLocalCache(options).catch((error) => {
+        console.warn('[meal-cycle-warm] failed:', error);
+    });
+}
+
 async function getMonthMealsPresence(monthDate) {
     const cycleId = state.selectedCycleId;
     const monthKey = getMonthPresenceKey(monthDate);
@@ -3212,6 +3715,13 @@ async function getMonthMealsPresence(monthDate) {
     }
 
     if (monthMealsPresenceCache[monthKey]) {
+        return monthMealsPresenceCache[monthKey];
+    }
+
+    const localPresence = getMealMonthPresenceFromLocalIndex(monthDate, { cycleId });
+    if (localPresence) {
+        monthMealsPresenceCache[monthKey] = localPresence;
+        scheduleMealMonthLiveRefresh(monthDate, { cycleId });
         return monthMealsPresenceCache[monthKey];
     }
 
@@ -3227,10 +3737,18 @@ async function getMonthMealsPresence(monthDate) {
         where(documentId(), '<=', endStr)
     );
 
-    const snap = await getMealDocsCacheAware(q);
+    scheduleMealMonthLiveRefresh(monthDate, { cycleId });
+
+    const snap = await getMealDocsCacheAware(q, { liveWhenCacheEmpty: false });
 
     snap.forEach(docSnap => {
-        result[docSnap.id] = hasAnyFoodInDoc(docSnap.data());
+        const data = docSnap.data();
+        result[docSnap.id] = hasAnyFoodInDoc(data);
+        updateMealLocalIndexesForDate(docSnap.id, data, {
+            cycleId,
+            writeDaySnapshot: true,
+            emit: false
+        });
     });
 
     // чтобы текущий выбранный день сразу был актуален,
@@ -3425,8 +3943,19 @@ async function getMonthMealsDailySummary(monthDate) {
 
     const [foodsMap, healthMap] = await Promise.all([
         getFoodsMap(),
-        getAppleHealthMonthMap(monthDate)
+        getAppleHealthMonthMap(monthDate).catch((error) => {
+            console.warn('meal monthly summary health read failed', error?.code || error);
+            return {};
+        })
     ]);
+
+    const localSummary = getMealMonthDailySummaryFromLocalIndex(monthDate, foodsMap, healthMap, { cycleId });
+    if (localSummary) {
+        monthMealsDailySummaryCache[cacheKey] = localSummary;
+        scheduleMealMonthLiveRefresh(monthDate, { cycleId });
+        return localSummary;
+    }
+
     const mealsCol = collection(cycleRef, 'meals');
     const { startStr, endStr } = getMonthDateRange(monthDate);
     const result = {};
@@ -3437,14 +3966,23 @@ async function getMonthMealsDailySummary(monthDate) {
         where(documentId(), '<=', endStr)
     );
 
-    const snap = await getMealDocsCacheAware(q);
+    scheduleMealMonthLiveRefresh(monthDate, { cycleId });
+
+    const snap = await getMealDocsCacheAware(q, { liveWhenCacheEmpty: false });
     snap.forEach(docSnap => {
+        const data = docSnap.data();
         result[docSnap.id] = buildMonthMealsDailySummaryEntry(
             docSnap.id,
-            docSnap.data(),
+            data,
             foodsMap,
             healthMap[docSnap.id] || null
         );
+        updateMealLocalIndexesForDate(docSnap.id, data, {
+            cycleId,
+            foodsMap,
+            writeDaySnapshot: true,
+            emit: false
+        });
     });
 
     Object.entries(healthMap).forEach(([dateStr, healthDaily]) => {
@@ -4696,8 +5234,9 @@ async function copyMealFromAnotherDay(targetMealId, sourceDate, sourceMealId) {
         }
 
         sourceData = normalizeMealsDataForMealUi(sourceSnap.data() || {});
-        writeMealDaySnapshotCache(sourceDate, sourceData);
     }
+
+    updateMealLocalIndexesForDate(sourceDate, sourceData, { emit: false });
 
     const sourceItems = Array.isArray(sourceData[sourceMealId]) ? sourceData[sourceMealId] : [];
 
@@ -5599,6 +6138,8 @@ function renderMealMonthlySummaryPage() {
     let monthPickerYear = visibleMonth.getFullYear();
     let renderToken = 0;
     let cleanupSticky = null;
+    let monthIndexRefreshTimer = 0;
+    let renderedMonthContentSignature = '';
 
     const todayStr = formatLocalDate(new Date());
     if (!state.mealSummarySelectedDate) {
@@ -5948,14 +6489,38 @@ function renderMealMonthlySummaryPage() {
         scrollSummaryViewportToTodayCentered();
     }
 
-    async function loadAndRenderMonth() {
+    function getMonthContentSignature(monthDate, dailySummary = {}) {
+        return JSON.stringify({
+            month: getMealSummaryMonthKey(monthDate),
+            days: getMealSummaryMonthDays(monthDate).map((dateStr) => {
+                const entry = dailySummary[dateStr] || null;
+                return entry
+                    ? [
+                        dateStr,
+                        entry.hasFood === true,
+                        Math.round(Number(entry.eatenCalories || 0)),
+                        Math.round(Number(entry.burnedCalories || 0)),
+                        Number.isFinite(entry.eatenPercent) ? Math.round(entry.eatenPercent) : null
+                    ]
+                    : [dateStr, false, 0, 0, null];
+            })
+        });
+    }
+
+    async function loadAndRenderMonth(options = {}) {
         const currentToken = ++renderToken;
+        const showLoading = options.showLoading !== false;
         syncMonthButtonLabel();
-        renderLoadingState();
+        if (showLoading) {
+            renderLoadingState();
+        }
 
         try {
             const dailySummary = await getMonthMealsDailySummary(visibleMonth);
             if (currentToken !== renderToken || !screen.isConnected) return;
+            const nextSignature = getMonthContentSignature(visibleMonth, dailySummary);
+            if (!showLoading && nextSignature === renderedMonthContentSignature) return;
+            renderedMonthContentSignature = nextSignature;
             renderMonthContent(dailySummary);
         } catch (error) {
             console.error('meal monthly summary load failed', error);
@@ -5992,9 +6557,28 @@ function renderMealMonthlySummaryPage() {
         renderMonthPicker();
     };
 
+    function handleMealMonthIndexUpdated(event) {
+        const detail = event?.detail || {};
+        if (String(detail.cycleId || '') !== String(state.selectedCycleId || '')) return;
+        if (String(detail.monthKey || '') !== getMealSummaryMonthKey(visibleMonth)) return;
+        if (monthIndexRefreshTimer) {
+            window.clearTimeout(monthIndexRefreshTimer);
+        }
+        monthIndexRefreshTimer = window.setTimeout(() => {
+            monthIndexRefreshTimer = 0;
+            void loadAndRenderMonth({ showLoading: false });
+        }, 80);
+    }
+
     attachMealOverlayTopbarMode(screen);
+    document.addEventListener(MEAL_MONTH_INDEX_UPDATED_EVENT, handleMealMonthIndexUpdated);
 
     screen._mealOverlayCleanup = () => {
+        document.removeEventListener(MEAL_MONTH_INDEX_UPDATED_EVENT, handleMealMonthIndexUpdated);
+        if (monthIndexRefreshTimer) {
+            window.clearTimeout(monthIndexRefreshTimer);
+            monthIndexRefreshTimer = 0;
+        }
         closeMonthPicker();
         cleanupSticky?.();
     };
@@ -6421,6 +7005,7 @@ export async function renderMealPage() {
 
     clearStaleMealScrollLocks();
     getFoodsMap();
+    scheduleMealCycleLocalCacheWarm();
 
     state.currentPage = 'meal';
 
@@ -14700,7 +15285,7 @@ function renderMealSearch() {
             const itemEl = createElement('div', 'food-item meal-search-item');
             itemEl.dataset.globalFoodCatalogId = catalogId;
             attachMealPressedClassEffect(itemEl, 'meal-surface-pressed', {
-                activationDelayMs: MEAL_SWIPE_PRESS_DELAY_MS,
+                activationDelayMs: MEAL_CARD_PRESS_DELAY_MS,
                 moveCancelPx: MEAL_SWIPE_PRESS_MOVE_CANCEL_PX
             });
 
@@ -14721,7 +15306,7 @@ function renderMealSearch() {
             info.style.cursor = 'pointer';
             info.onclick = (e) => {
                 e.stopPropagation();
-                openGlobalCatalogItemDetails(catalogId);
+                scheduleMealPressedNavigation(() => openGlobalCatalogItemDetails(catalogId));
             };
 
             const addBtn = createElement('button', 'food-add-btn meal-search-add-btn');
@@ -14913,7 +15498,7 @@ function renderMealSearch() {
             const itemEl = createElement('div', 'food-item meal-search-item');
             itemEl.dataset.fatsecretId = fatId;
             attachMealPressedClassEffect(itemEl, 'meal-surface-pressed', {
-                activationDelayMs: MEAL_SWIPE_PRESS_DELAY_MS,
+                activationDelayMs: MEAL_CARD_PRESS_DELAY_MS,
                 moveCancelPx: MEAL_SWIPE_PRESS_MOVE_CANCEL_PX
             });
 
@@ -14937,7 +15522,7 @@ function renderMealSearch() {
             info.style.cursor = 'pointer';
             info.onclick = async (e) => {
                 e.stopPropagation();
-                openFatSecretItemDetails(it);
+                scheduleMealPressedNavigation(() => openFatSecretItemDetails(it));
             };
 
             const addBtn = createElement('button', 'food-add-btn meal-search-add-btn');
@@ -17200,7 +17785,7 @@ function createFoodSearchSwipeItem(food, onDeleted) {
     const item = createElement('div', 'food-item meal-search-item');
     item.dataset.foodId = food.id;
     attachMealPressedClassEffect(item, 'meal-surface-pressed', {
-        activationDelayMs: MEAL_SWIPE_PRESS_DELAY_MS,
+        activationDelayMs: MEAL_CARD_PRESS_DELAY_MS,
         moveCancelPx: MEAL_SWIPE_PRESS_MOVE_CANCEL_PX
     });
 
@@ -17218,25 +17803,27 @@ function createFoodSearchSwipeItem(food, onDeleted) {
 
     info.style.cursor = 'pointer';
 
-   info.onclick = (e) => {
-       e.stopPropagation();
+    info.onclick = (e) => {
+        e.stopPropagation();
 
-       saveMealPageScroll();
-       mealScrollRestorePending = true;
+        scheduleMealPressedNavigation(() => {
+            saveMealPageScroll();
+            mealScrollRestorePending = true;
 
-       state.mealSearchReturnTab = state.mealSearchTab || 'all';
+            state.mealSearchReturnTab = state.mealSearchTab || 'all';
 
-       const freshFood = foodsMapCache?.[food.id] || food;
-       state.foodDetailsPrefill = { ...freshFood, id: food.id };
+            const freshFood = foodsMapCache?.[food.id] || food;
+            state.foodDetailsPrefill = { ...freshFood, id: food.id };
 
-       state.currentFoodId = food.id;
-       state.foodDetailsSource = 'foods';
-       state.currentMealItemIndex = null;
-       state.currentMealDetailsId = null;
-       state.mealView = 'foodDetails';
+            state.currentFoodId = food.id;
+            state.foodDetailsSource = 'foods';
+            state.currentMealItemIndex = null;
+            state.currentMealDetailsId = null;
+            state.mealView = 'foodDetails';
 
-       renderMealPage();
-   };
+            renderMealPage();
+        });
+    };
 
     const addBtn = createElement('button', 'food-add-btn meal-search-add-btn');
     addBtn.type = 'button';
@@ -17349,7 +17936,7 @@ function createRecipeSearchSwipeItem(recipe, onDeleted = null) {
     const item = createElement('div', 'food-item meal-search-item');
     item.dataset.recipeId = recipe.id;
     attachMealPressedClassEffect(item, 'meal-surface-pressed', {
-        activationDelayMs: MEAL_SWIPE_PRESS_DELAY_MS,
+        activationDelayMs: MEAL_CARD_PRESS_DELAY_MS,
         moveCancelPx: MEAL_SWIPE_PRESS_MOVE_CANCEL_PX
     });
 
@@ -17383,7 +17970,7 @@ function createRecipeSearchSwipeItem(recipe, onDeleted = null) {
 
     info.onclick = (e) => {
         e.stopPropagation();
-        openRecipeDetails();
+        scheduleMealPressedNavigation(openRecipeDetails);
     };
 
     const addBtn = createElement('button', 'food-add-btn meal-search-add-btn');
@@ -17421,8 +18008,9 @@ function createMealFoodSwipeItem({ item, index, mealId, food }) {
 
     const row = createElement('div', 'meal-food-item');
     attachMealPressedClassEffect(row, 'meal-food-item-pressed', {
-        activationDelayMs: MEAL_SWIPE_PRESS_DELAY_MS,
-        moveCancelPx: MEAL_SWIPE_PRESS_MOVE_CANCEL_PX
+        activationDelayMs: MEAL_CARD_PRESS_DELAY_MS,
+        moveCancelPx: MEAL_SWIPE_PRESS_MOVE_CANCEL_PX,
+        skipPressStart: isMealFoodSwipePressSuppressed
     });
 
     const content = createElement('div', 'food-info-header-content');
@@ -17475,26 +18063,28 @@ function createMealFoodSwipeItem({ item, index, mealId, food }) {
     text.onclick = (e) => {
         e.stopPropagation();
 
-        saveMealPageScroll();
-        mealScrollRestorePending = true;
+        scheduleMealPressedNavigation(() => {
+            saveMealPageScroll();
+            mealScrollRestorePending = true;
 
-        if (item.isRecipe && item.recipeId) {
-            state.currentRecipeId = item.recipeId;
-            state.recipeServingsDraft = item.servings || item.grams || 1;
-            state.recipeDetailsSource = 'meal';
-            state.currentMealItemIndex = index;
-            state.currentMealDetailsId = mealId;
-            state.recipeMealSnapshot = item;
-            state.mealView = 'recipeDetails';
-        } else {
-            state.currentFoodId = item.foodId;
-            state.foodDetailsSource = 'meal';
-            state.currentMealItemIndex = index;
-            state.currentMealDetailsId = mealId;
-            state.mealView = 'foodDetails';
-        }
+            if (item.isRecipe && item.recipeId) {
+                state.currentRecipeId = item.recipeId;
+                state.recipeServingsDraft = item.servings || item.grams || 1;
+                state.recipeDetailsSource = 'meal';
+                state.currentMealItemIndex = index;
+                state.currentMealDetailsId = mealId;
+                state.recipeMealSnapshot = item;
+                state.mealView = 'recipeDetails';
+            } else {
+                state.currentFoodId = item.foodId;
+                state.foodDetailsSource = 'meal';
+                state.currentMealItemIndex = index;
+                state.currentMealDetailsId = mealId;
+                state.mealView = 'foodDetails';
+            }
 
-        renderMealPage();
+            renderMealPage();
+        });
     };
 
     const deleteSlot = createElement('div', 'food-swipe-delete-slot');
@@ -17618,8 +18208,9 @@ function createMealPhotoSwipeItem({ item, index, mealId }) {
 
     const row = createElement('div', 'meal-food-item');
     attachMealPressedClassEffect(row, 'meal-food-item-pressed', {
-        activationDelayMs: MEAL_SWIPE_PRESS_DELAY_MS,
-        moveCancelPx: MEAL_SWIPE_PRESS_MOVE_CANCEL_PX
+        activationDelayMs: MEAL_CARD_PRESS_DELAY_MS,
+        moveCancelPx: MEAL_SWIPE_PRESS_MOVE_CANCEL_PX,
+        skipPressStart: isMealFoodSwipePressSuppressed
     });
     const content = createElement('div', 'food-info-header-content');
     const header = createElement('div', 'food-info-header');
@@ -17756,7 +18347,7 @@ function createRecipeFoodSearchSwipeItem(food, onDeleted = null) {
     const item = createElement('div', 'food-item meal-search-item');
     item.dataset.foodId = food.id;
     attachMealPressedClassEffect(item, 'meal-surface-pressed', {
-        activationDelayMs: MEAL_SWIPE_PRESS_DELAY_MS,
+        activationDelayMs: MEAL_CARD_PRESS_DELAY_MS,
         moveCancelPx: MEAL_SWIPE_PRESS_MOVE_CANCEL_PX
     });
 
@@ -17788,9 +18379,9 @@ function createRecipeFoodSearchSwipeItem(food, onDeleted = null) {
 
     info.onclick = (e) => {
         e.stopPropagation();
-        openPreview();
+        scheduleMealPressedNavigation(openPreview);
     };
-    item.onclick = openPreview;
+    item.onclick = () => scheduleMealPressedNavigation(openPreview);
 
     const addBtn = createElement('button', 'food-add-btn meal-search-add-btn');
     addBtn.type = 'button';
@@ -18117,11 +18708,11 @@ async function subscribeMeals() {
             });
             state.mealsData = cachedData;
             mealsDataLoadedDate = selectedDateAtSubscribe;
-            writeMealDaySnapshotCache(selectedDateAtSubscribe, cachedData);
             initOpenStateForCurrentDay(cachedData);
             const hasFoodForSelectedDate = hasAnyFoodInDoc(cachedData);
-            updateCachedWeekPresenceForDate(selectedDateAtSubscribe, hasFoodForSelectedDate);
-            updateCachedMonthMealsDailySummaryForDate(selectedDateAtSubscribe, cachedData);
+            updateMealLocalIndexesForDate(selectedDateAtSubscribe, cachedData, {
+                emit: false
+            });
             applyWeekRowPresence({ [selectedDateAtSubscribe]: hasFoodForSelectedDate });
             syncMealSectionStructure(cachedData);
             await renderMeals(cachedData);
@@ -18138,11 +18729,9 @@ async function subscribeMeals() {
         });
         state.mealsData = data;
         mealsDataLoadedDate = selectedDateAtSubscribe;
-        writeMealDaySnapshotCache(selectedDateAtSubscribe, data);
         initOpenStateForCurrentDay(data);
         const hasFoodForSelectedDate = hasAnyFoodInDoc(data);
-        updateCachedWeekPresenceForDate(selectedDateAtSubscribe, hasFoodForSelectedDate);
-        updateCachedMonthMealsDailySummaryForDate(selectedDateAtSubscribe, data);
+        updateMealLocalIndexesForDate(selectedDateAtSubscribe, data);
         applyWeekRowPresence({ [selectedDateAtSubscribe]: hasFoodForSelectedDate });
         syncMealSectionStructure(data);
         await renderMeals(data);
@@ -18926,6 +19515,7 @@ function openMealCalendarSheet() {
     function closeCalendar() {
         if (isClosing) return;
         isClosing = true;
+        document.removeEventListener(MEAL_MONTH_INDEX_UPDATED_EVENT, handleMealMonthIndexUpdated);
 
         overlay.classList.remove('open');
         panel.classList.remove('open');
@@ -19027,6 +19617,19 @@ function openMealCalendarSheet() {
         [...monthsTrack.children].forEach((page) => syncMonthPagePresence(page));
     }
 
+    function handleMealMonthIndexUpdated(event) {
+        const detail = event?.detail || {};
+        if (String(detail.cycleId || '') !== String(state.selectedCycleId || '')) return;
+        const monthDate = parseMealSummaryMonthKey(detail.monthKey);
+        if (monthDate) {
+            const presence = getMealMonthPresenceFromLocalIndex(monthDate, { cycleId: detail.cycleId });
+            if (presence) {
+                monthMealsPresenceCache[detail.monthKey] = presence;
+            }
+        }
+        syncRenderedMonthTripletPresence();
+    }
+
     function resetMonthTripletPages(baseMonth) {
         const prevMonth = addMonths(baseMonth, -1);
         const nextMonth = addMonths(baseMonth, 1);
@@ -19088,6 +19691,7 @@ function openMealCalendarSheet() {
         selectDate(today);
     };
 
+    document.addEventListener(MEAL_MONTH_INDEX_UPDATED_EVENT, handleMealMonthIndexUpdated);
     renderMonthTriplet();
 
     requestAnimationFrame(() => {
@@ -19218,4 +19822,3 @@ function initMealSwipe() {
         mealSwipeDocumentBound = true;
     }
 }
-

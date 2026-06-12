@@ -1,5 +1,6 @@
 const STYLE_ID = 'plus-check-animation-style';
-const SELECTOR = '.meal-search-add-btn, .food-add-btn';
+const SELECTOR = '.food-add-btn:not(.meal-search-add-btn)';
+const ANIMATING_SELECTOR = '.food-add-btn.plus-check-animating:not(.meal-search-add-btn)';
 
 function ensurePlusCheckAnimationStyles() {
     if (document.getElementById(STYLE_ID)) return;
@@ -7,20 +8,20 @@ function ensurePlusCheckAnimationStyles() {
     const style = document.createElement('style');
     style.id = STYLE_ID;
     style.textContent = `
-        ${SELECTOR}.plus-check-animating {
+        ${ANIMATING_SELECTOR} {
             position: relative;
             overflow: hidden;
         }
 
-        ${SELECTOR}.plus-check-animating .plus-check-svg {
+        ${ANIMATING_SELECTOR} .plus-check-svg {
             width: 17px;
             height: 17px;
             display: block;
             overflow: visible;
         }
 
-        ${SELECTOR}.plus-check-animating .plus-check-line,
-        ${SELECTOR}.plus-check-animating .plus-check-mark {
+        ${ANIMATING_SELECTOR} .plus-check-line,
+        ${ANIMATING_SELECTOR} .plus-check-mark {
             fill: none;
             stroke: currentColor;
             stroke-linecap: round;
@@ -28,7 +29,7 @@ function ensurePlusCheckAnimationStyles() {
             vector-effect: non-scaling-stroke;
         }
 
-        ${SELECTOR}.plus-check-animating .plus-check-line {
+        ${ANIMATING_SELECTOR} .plus-check-line {
             stroke-width: 2;
             stroke-dasharray: 16;
             stroke-dashoffset: 0;
@@ -40,7 +41,7 @@ function ensurePlusCheckAnimationStyles() {
                 transform 170ms cubic-bezier(.4, 0, .2, 1);
         }
 
-        ${SELECTOR}.plus-check-animating .plus-check-mark {
+        ${ANIMATING_SELECTOR} .plus-check-mark {
             stroke-width: 2.3;
             stroke-dasharray: 22;
             stroke-dashoffset: 22;
@@ -53,13 +54,13 @@ function ensurePlusCheckAnimationStyles() {
                 transform 260ms 125ms cubic-bezier(.22, 1, .36, 1);
         }
 
-        ${SELECTOR}.plus-check-animating.is-checked .plus-check-line {
+        ${ANIMATING_SELECTOR}.is-checked .plus-check-line {
             stroke-dashoffset: 16;
             opacity: 0;
             transform: scale(.82) rotate(45deg);
         }
 
-        ${SELECTOR}.plus-check-animating.is-checked .plus-check-mark {
+        ${ANIMATING_SELECTOR}.is-checked .plus-check-mark {
             stroke-dashoffset: 0;
             opacity: 1;
             transform: scale(1);

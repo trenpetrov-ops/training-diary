@@ -4679,12 +4679,6 @@ button.btn.comment-toggle-btn svg {
         line-height: 1.1;
         padding: 0 7px;
     }
-.supplement-plan-table .weekend .day-col, .supplement-plan-table .weekend .date-col {
-        background-color: #f2efef;
-    }
-.supplement-plan-table .weekend .dose-col {
-        background-color: #f2efef54;
-    }
 .dose-col {
         width: 50px;
         min-width: 50px;
@@ -14032,7 +14026,7 @@ button.delete-food-from-meal-btn {
 .meal-search-tabs {
     display: inline-flex;
     align-items: center;
-    gap: 38px;
+    gap: 35px;
     overflow: visible;
     padding: 2px 0 0;
     justify-content: flex-start;
@@ -20862,6 +20856,13 @@ button.action-btn.action-edit.meal-action-stub.meal-action-stub-pressed svg {
     transform: scale(0.95) !important;
 }
 .meal-search-add-btn {
+    transform-origin: center center !important;
+    transition: transform 0.16s ease, background-color 0.18s ease, color 0.18s ease !important;
+    will-change: transform;
+}
+.meal-search-add-btn svg {
+    display: block;
+    flex: 0 0 auto;
 }
 .meal-search-add-btn.meal-search-add-btn--pressed,
 .meal-search-add-btn.meal-search-add-btn--restoring {
@@ -20874,4 +20875,39 @@ button.action-btn.action-edit.meal-action-stub.meal-action-stub-pressed svg {
 }
 .meal-search-add-btn.meal-search-add-btn--confirmed svg {
     color: #23a455 !important;
+}
+#root.root-programs-list-contained-scroll {
+    overflow: hidden !important;
+    -webkit-overflow-scrolling: auto;
+    overscroll-behavior: none;
+}
+#root.root-programs-list-contained-scroll #cycles-content,
+#root.root-programs-list-contained-scroll #programs-content {
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    overscroll-behavior: none;
+    box-sizing: border-box;
+}
+#root.root-programs-list-contained-scroll #cycles-content > h3,
+#root.root-programs-list-contained-scroll #programs-content > h3 {
+    flex: 0 0 auto;
+    position: relative;
+    z-index: 1;
+}
+#root.root-programs-list-contained-scroll #cycles-content > .programs-list.list-section,
+#root.root-programs-list-contained-scroll #programs-content > .programs-list.list-section {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-y: contain;
+    touch-action: pan-y;
+    align-content: start;
+    padding-bottom: calc(var(--bottom-nav-clearance, 100px) + 12px) !important;
+    box-sizing: border-box;
 }

@@ -14,7 +14,7 @@ import { isSupplementsTableViewActive } from './pages/supplement.js';
 import { openMealsPdfModal } from './pages/meal.js';
 import { generateMealsPdf } from './pages/meal.js';
 import { renderMealsReportPage } from './pages/meal.js';
-import { destroyMealShellState, resetMealsState } from './pages/meal.js';
+import { destroyMealShellState, primeMealCycleLocalCacheFromDocs, resetMealsState } from './pages/meal.js';
 
 import { resolveSwipePanAxis } from './gestures.js';
 import { attachSwipeRow, closeSwipeRowVisual } from './swipe-engine.js';
@@ -2332,6 +2332,14 @@ async function preloadSelectedCycleOfflineBundle(cycle = state.cycles?.find((ite
         const mealDocs = settled[3]?.status === 'fulfilled'
             ? settled[3].value.docs.map((docSnap) => ({ id: docSnap.id, data: docSnap.data() }))
             : [];
+
+        if (mealDocs.length > 0) {
+            try {
+                await primeMealCycleLocalCacheFromDocs(mealDocs, { cycleId: cycle.id });
+            } catch (error) {
+                console.warn('[cycle-preload] meal local cache prime failed:', error);
+            }
+        }
 
         const mediaUrls = Array.from(new Set([
             ...collectProgramMediaUrls(programs),
@@ -12548,6 +12556,7 @@ export function render() {
     }
 
     root.innerHTML = '';
+    root.classList.remove('root-programs-list-contained-scroll');
 
     renderTopBar();
     syncTopBarSyncStatusIndicator();
@@ -12574,6 +12583,10 @@ export function render() {
     }
 
     applyPendingAppleHealthSyncReturn();
+    root.classList.toggle(
+        'root-programs-list-contained-scroll',
+        state.currentPage === 'programs' || state.currentPage === 'programsInCycle'
+    );
 
     if (state.currentPage === 'programs') {
         renderCyclesPage();
