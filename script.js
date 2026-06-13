@@ -29,7 +29,8 @@ import {
     syncBottomNavAfterRender,
     syncBottomNavTrialCountdown,
     setBottomNavLayoutFromAppVisibility,
-    syncSupplementsBottomNavBadge
+    syncSupplementsBottomNavBadge,
+    setMealBottomNavSuppressed
 } from './nav/bottom-nav.js';
 // Чтобы отключить нижнее меню: замените импорт выше на './nav/bottom-nav.stub.js'
 import {
@@ -959,6 +960,24 @@ function getUserProgramsCollection() {
 }
 
 // ✅ ДНЕВНИК
+function getProgramsCollectionForCycle(cycleId) {
+    const normalizedCycleId = String(cycleId || '').trim();
+    if (!normalizedCycleId) return null;
+
+    if (state.currentMode === 'own') {
+        return collection(db, `artifacts/${appId}/users/${userId}/cycles/${normalizedCycleId}/programs`);
+    }
+    if (state.currentMode === 'personal' && state.selectedClientId) {
+        const linked = getActiveLinkedClientUid();
+        const cycle = state.cycles?.find((item) => item.id === normalizedCycleId);
+        if (linked && cycle?._firesAtClient) {
+            return collection(db, `artifacts/${appId}/users/${linked}/cycles/${normalizedCycleId}/programs`);
+        }
+        return collection(db, `artifacts/${appId}/users/${userId}/clients/${state.selectedClientId}/cycles/${normalizedCycleId}/programs`);
+    }
+    return null;
+}
+
 function getUserJournalCollection() {
     if (state.currentMode === 'own') {
         return collection(db, `artifacts/${appId}/users/${userId}/journal`);
@@ -2241,6 +2260,8 @@ function collectProgramMediaUrls(programs = []) {
             if (url) urls.push(url);
         });
         (Array.isArray(program?.exercises) ? program.exercises : []).forEach((exercise) => {
+            const exercisePhoto = normalizeExercisePhoto(exercise?.photo || exercise?.photoUrl);
+            if (exercisePhoto?.url) urls.push(exercisePhoto.url);
             (Array.isArray(exercise?.media) ? exercise.media : []).forEach((item) => {
                 const url = String(item?.url || '').trim();
                 if (url) urls.push(url);
@@ -5129,6 +5150,27 @@ function replaceExerciseMediaPendingUrl(exercises = [], exerciseId, pendingUrl, 
     return { changed, nextExercises };
 }
 
+function replaceExercisePhotoPendingUrl(exercises = [], exerciseId, pendingUrl, remoteUrl) {
+    let changed = false;
+    const nextExercises = JSON.parse(JSON.stringify(Array.isArray(exercises) ? exercises : []));
+
+    nextExercises.forEach((exercise) => {
+        if (String(exercise?.id || '').trim() !== String(exerciseId || '').trim()) return;
+        const currentPhoto = normalizeExercisePhoto(exercise.photo || exercise.photoUrl);
+        if (!currentPhoto || String(currentPhoto.url || '').trim() !== pendingUrl) return;
+
+        changed = true;
+        exercise.photo = {
+            ...currentPhoto,
+            url: remoteUrl,
+            type: 'photo'
+        };
+        delete exercise.photoUrl;
+    });
+
+    return { changed, nextExercises };
+}
+
 function replaceMealPhotoPendingUrl(items = [], pendingUrl, remoteUrl) {
     let changed = false;
     const nextItems = (Array.isArray(items) ? items : []).map((item) => {
@@ -5172,6 +5214,11 @@ async function buildPendingMediaTargetUpdate(target, pendingUrl, remoteUrl) {
         }
         case 'program-exercise-media': {
             const { changed, nextExercises } = replaceExerciseMediaPendingUrl(data.exercises, target.exerciseId, pendingUrl, remoteUrl);
+            if (!changed) return { ok: false, skipped: 'missing-placeholder' };
+            return { ok: true, ref: refToUpdate, patch: { exercises: nextExercises } };
+        }
+        case 'program-exercise-photo': {
+            const { changed, nextExercises } = replaceExercisePhotoPendingUrl(data.exercises, target.exerciseId, pendingUrl, remoteUrl);
             if (!changed) return { ok: false, skipped: 'missing-placeholder' };
             return { ok: true, ref: refToUpdate, patch: { exercises: nextExercises } };
         }
@@ -5648,6 +5695,154 @@ function renderMediaPreview(container, media, afterRender = null) {
 // =================================================================
 // 🌟 ФУНКЦИЯ: Сохранение комментария к тренировке
 // =================================================================
+const EXERCISE_PHOTO_CAMERA_ICON = `
+    <svg xmlns="http://www.w3.org/2000/svg" width="56" height="56" viewBox="0 0 56 56" aria-hidden="true"><title>Camera-on-rectangle SVG Icon</title><path fill="currentColor" d="M6.155 41.944h3.763V47c0 4.038 2.078 6.076 6.155 6.076h33.772C53.922 53.076 56 51.038 56 47V26.479c0-4.038-2.078-6.077-6.155-6.077H45.26c-1.53 0-2-.294-2.882-1.293l-.313-.334v-4.312c0-4.038-2.059-6.076-6.135-6.076H6.155C2.058 8.387 0 10.425 0 14.463v21.424c0 4.038 2.058 6.057 6.155 6.057m.058-3.156c-1.96 0-3.057-1.039-3.057-3.077V14.64c0-2.039 1.097-3.097 3.057-3.097H35.87c1.94 0 3.038 1.058 3.038 3.097v1.372c-.568-.216-1.235-.314-2.098-.314h-7.82c-2.019 0-3.019.588-3.999 1.666l-1.587 1.745c-.863.98-1.353 1.293-2.882 1.293h-4.45c-4.076 0-6.154 2.039-6.154 6.077v12.309Zm9.919 11.133c-1.94 0-3.058-1.058-3.058-3.096v-20.19c0-2.019 1.117-3.077 3.058-3.077h5.174c1.764 0 2.725-.333 3.685-1.43l1.549-1.706c1.117-1.255 1.685-1.568 3.43-1.568h5.86c1.726 0 2.294.314 3.43 1.568l1.53 1.705c.98 1.098 1.92 1.431 3.685 1.431h5.312c1.94 0 3.057 1.058 3.057 3.077v20.19c0 2.038-1.117 3.096-3.057 3.096Zm16.837-3.136c5.92 0 10.682-4.743 10.682-10.721c0-5.96-4.743-10.703-10.682-10.703a10.654 10.654 0 0 0-10.702 10.702c0 5.979 4.763 10.722 10.702 10.722m14.073-15.504c1.333 0 2.43-1.078 2.43-2.411a2.43 2.43 0 1 0-4.86 0c0 1.333 1.097 2.41 2.43 2.41M32.97 43.806a7.734 7.734 0 0 1-7.742-7.742c0-4.293 3.469-7.723 7.742-7.723a7.7 7.7 0 0 1 7.722 7.722a7.704 7.704 0 0 1-7.722 7.743"/></svg>
+`;
+
+function normalizeExercisePhoto(photo) {
+    if (!photo) return null;
+    if (typeof photo === 'string') {
+        const url = photo.trim();
+        return url ? { url, type: 'photo' } : null;
+    }
+    if (typeof photo !== 'object') return null;
+
+    const url = String(photo.url || photo.photoUrl || '').trim();
+    if (!url) return null;
+
+    return {
+        ...photo,
+        url,
+        type: 'photo'
+    };
+}
+
+async function bindPendingExercisePhotoTarget(programId, exerciseId, photo) {
+    const normalizedPhoto = normalizeExercisePhoto(photo);
+    if (!normalizedPhoto?.url || !isPendingMediaUrl(normalizedPhoto.url)) return;
+
+    const programsCollection = getUserProgramsCollection();
+    const programDocPath = programsCollection ? doc(programsCollection, programId).path : '';
+    if (!programDocPath) return;
+
+    await attachPendingMediaTargetsByUrls([normalizedPhoto.url], {
+        type: 'program-exercise-photo',
+        docPath: programDocPath,
+        exerciseId
+    });
+    void schedulePendingMediaUploadFlush();
+}
+
+function createExercisePhotoPicker(initialPhoto = null) {
+    const root = createElement('div', 'exercise-photo-picker');
+    const input = createElement('input', 'exercise-photo-picker__input');
+    input.type = 'file';
+    input.accept = 'image/*';
+    input.style.display = 'none';
+
+    let currentPhoto = normalizeExercisePhoto(initialPhoto);
+    const initialUrl = String(currentPhoto?.url || '').trim();
+    const draftPendingUrls = new Set();
+    const removedPendingUrls = new Set();
+
+    const render = () => {
+        root.replaceChildren();
+
+        if (currentPhoto?.url) {
+            const item = createElement('div', 'exercise-photo-picker__preview media-item');
+            const img = createElement('img', 'media-thumb exercise-photo-picker__thumb');
+            applyOfflineMediaSource(img, currentPhoto.url, 'photo');
+            img.alt = 'Фото упражнения';
+            img.addEventListener('click', (event) => {
+                event.stopPropagation();
+                openMediaFullScreen(currentPhoto.url, 'photo');
+            });
+
+            const deleteBtn = createElement('button', 'btn delete-media-btn exercise-photo-picker__delete');
+            deleteBtn.type = 'button';
+            deleteBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><title>Close SVG Icon</title><path fill="currentColor" d="M18.3 5.71a1 1 0 0 0-1.41 0L12 10.59L7.11 5.7A1 1 0 1 0 5.7 7.11L10.59 12L5.7 16.89a1 1 0 1 0 1.41 1.41L12 13.41l4.89 4.89a1 1 0 0 0 1.41-1.41L13.41 12l4.89-4.89a1 1 0 0 0 0-1.4z"/></svg>`;
+            deleteBtn.addEventListener('click', (event) => {
+                event.stopPropagation();
+                if (isPendingMediaUrl(currentPhoto.url)) {
+                    removedPendingUrls.add(currentPhoto.url);
+                }
+                currentPhoto = null;
+                render();
+            });
+
+            item.append(img, deleteBtn);
+            root.append(item, input);
+            return;
+        }
+
+        const addBtn = createElement('button', 'btn btn-secondary exercise-photo-picker__add');
+        addBtn.type = 'button';
+        attachModalButtonPressEffect(addBtn, 'neutral');
+        addBtn.innerHTML = `${EXERCISE_PHOTO_CAMERA_ICON}<span class="exercise-photo-picker__add-text">Добавить фото</span>`;
+        addBtn.addEventListener('click', () => input.click());
+        root.append(addBtn, input);
+    };
+
+    input.addEventListener('change', async () => {
+        const file = input.files?.[0];
+        if (!file) return;
+
+        if (!String(file.type || '').toLowerCase().startsWith('image/')) {
+            showToast('Можно добавить только фото');
+            input.value = '';
+            return;
+        }
+
+        const progressWrap = createElement('div', 'upload-progress-wrap exercise-photo-picker__progress');
+        const progressBar = createElement('div', 'upload-progress-bar');
+        progressWrap.append(progressBar);
+        root.append(progressWrap);
+
+        try {
+            const url = await uploadUserMediaFileOrQueueWithProgress(file, 'training-media', (percent) => {
+                progressBar.style.width = `${percent}%`;
+                progressBar.textContent = `${percent}%`;
+            });
+            currentPhoto = {
+                url,
+                type: 'photo',
+                addedAt: Date.now()
+            };
+            if (isPendingMediaUrl(url) && url !== initialUrl) {
+                draftPendingUrls.add(url);
+            }
+            showToast(isPendingMediaUrl(url) ? getOfflineMediaQueuedMessage() : 'Фото добавлено');
+            render();
+        } catch (error) {
+            console.error('[exercise-photo] upload failed:', error);
+            showToast('Не удалось сохранить фото', 'error');
+            progressWrap.remove();
+        } finally {
+            input.value = '';
+        }
+    });
+
+    render();
+
+    return {
+        element: root,
+        getPhoto: () => normalizeExercisePhoto(currentPhoto),
+        markSaved: () => {
+            draftPendingUrls.clear();
+        },
+        discardDrafts: async () => {
+            await purgePendingMediaUrls(Array.from(draftPendingUrls));
+            draftPendingUrls.clear();
+        },
+        purgeRemovedAfterSave: async () => {
+            const activeUrl = String(currentPhoto?.url || '').trim();
+            const urls = Array.from(removedPendingUrls).filter((url) => url && url !== activeUrl);
+            await purgePendingMediaUrls(urls);
+            removedPendingUrls.clear();
+        }
+    };
+}
+
 async function saveTrainingNote(programId, note, media = []) {
     const program = state.programs.find(p => p.id === programId);
     if (!program) return;
@@ -7435,10 +7630,25 @@ exerciseHeader.addEventListener('click', () => {
                     createElement('div', 'exercise-description', exercise.description.trim())
                 );
             }
-            exerciseTitle.append(
-                createElement('span', 'exercise-number', `${index + 1}.`),
-                exerciseTitleCopy
-            );
+            const exerciseTitleParts = [
+                createElement('span', 'exercise-number', `${index + 1}.`)
+            ];
+            const exercisePhoto = normalizeExercisePhoto(exercise.photo || exercise.photoUrl);
+            if (exercisePhoto?.url) {
+                const photoBtn = createElement('button', 'exercise-title-photo');
+                photoBtn.type = 'button';
+                const photoImg = createElement('img', 'exercise-title-photo__img');
+                applyOfflineMediaSource(photoImg, exercisePhoto.url, 'photo');
+                photoImg.alt = 'Фото упражнения';
+                photoBtn.append(photoImg);
+                photoBtn.addEventListener('click', (event) => {
+                    event.stopPropagation();
+                    openMediaFullScreen(exercisePhoto.url, 'photo');
+                });
+                exerciseTitleParts.push(photoBtn);
+            }
+            exerciseTitleParts.push(exerciseTitleCopy);
+            exerciseTitle.append(...exerciseTitleParts);
 
 
             // Кнопка "добавить комментарий": показываем только если комментария нет.
@@ -8082,12 +8292,32 @@ function openAddExerciseModal(program) {
     const modalContent = createElement('div', `modal-content modal-add-exercise modal-simple-form ${MODAL_TEXT_INPUT_CLASS}`);
     prepareKeyboardDockedModal(modal, modalContent);
 
+    const titleRow = createElement('div', 'modal-simple-form__header');
     const title = createElement('h3', 'modal-simple-form__title', 'Новое упражнение');
+    const libraryBtn = createElement('button', 'modal-simple-form__library-btn', 'добавить из списка');
+    libraryBtn.type = 'button';
+    attachPressedClassEffect(libraryBtn, 'modal-button-pressed-neutral');
+    libraryBtn.addEventListener('click', () => {
+        document.body.removeChild(modal);
+        openExerciseLibraryPicker(program);
+    });
+    titleRow.append(title, libraryBtn);
 
     const input = createElement('input', 'modal-input');
     input.placeholder = 'Название упражнения';
     const descriptionInput = createElement('input', 'modal-input');
     descriptionInput.placeholder = 'Уточнение';
+    const photoPicker = createExercisePhotoPicker();
+    let isAddExerciseSaved = false;
+
+    const closeAddExerciseModal = async () => {
+        if (!isAddExerciseSaved) {
+            await photoPicker.discardDrafts();
+        }
+        if (document.body.contains(modal)) {
+            document.body.removeChild(modal);
+        }
+    };
 
     const btnGroup = createElement('div', 'modal-buttons');
 
@@ -8099,7 +8329,7 @@ function openAddExerciseModal(program) {
     });
 
     cancelBtn.addEventListener('click', () => {
-        document.body.removeChild(modal);
+        void closeAddExerciseModal();
     });
 
     saveBtn.addEventListener('click', async () => {
@@ -8107,6 +8337,7 @@ function openAddExerciseModal(program) {
         if (!name) return showToast('Введите название упражнения!');
 
         const description = descriptionInput.value.trim();
+        const exercisePhoto = photoPicker.getPhoto();
         const newExercise = {
             id: Date.now().toString(),
             name,
@@ -8114,23 +8345,30 @@ function openAddExerciseModal(program) {
             sets: [{ weight: '', reps: '' }],
             note: ''
         };
+        if (exercisePhoto) {
+            newExercise.photo = exercisePhoto;
+        }
         program.exercises = program.exercises || [];
         program.exercises.push(newExercise);
 
         queueProgramExercisesSave(program.id, program.exercises, { errorMessage: 'Не удалось сохранить изменения тренировки' });
+        isAddExerciseSaved = true;
+        photoPicker.markSaved();
+        await bindPendingExercisePhotoTarget(program.id, newExercise.id, exercisePhoto);
+        await photoPicker.purgeRemovedAfterSave();
         document.body.removeChild(modal);
         render();
     });
 
     btnGroup.append(cancelBtn, saveBtn);
-    modalContent.append(title, input, descriptionInput, btnGroup);
+    modalContent.append(titleRow, input, descriptionInput, photoPicker.element, btnGroup);
     modal.append(modalContent);
     presentKeyboardDockedModal(modal, modalContent);
 
     // Закрытие при клике вне модалки
     modal.addEventListener('click', (e) => {
         if (e.target === modal) {
-            document.body.removeChild(modal);
+            void closeAddExerciseModal();
         }
     });
 }
@@ -8206,8 +8444,18 @@ function openExerciseMenuModal(program, exercise) {
   // =================================================================
   function openEditExerciseModal(selectedProgram, exercise) {
       const overlay = createElement('div', 'modal-overlay');
+      const photoPicker = createExercisePhotoPicker(exercise.photo || exercise.photoUrl);
+      let isEditExerciseSaved = false;
+      const closeEditExerciseModal = async () => {
+          if (!isEditExerciseSaved) {
+              await photoPicker.discardDrafts();
+          }
+          if (document.body.contains(overlay)) {
+              document.body.removeChild(overlay);
+          }
+      };
       overlay.addEventListener('click', (e) => {
-          if (e.target === overlay) document.body.removeChild(overlay);
+          if (e.target === overlay) void closeEditExerciseModal();
       });
 
       const modal = createElement('div', `modal-content modal-compact modal-edit-exercise-name modal-simple-form ${MODAL_TEXT_INPUT_CLASS}`);
@@ -8232,7 +8480,7 @@ function openExerciseMenuModal(program, exercise) {
       });
 
       cancel.addEventListener('click', () => {
-          document.body.removeChild(overlay);
+          void closeEditExerciseModal();
       });
 
       save.addEventListener('click', async () => {
@@ -8244,16 +8492,27 @@ function openExerciseMenuModal(program, exercise) {
 
           exercise.name = nextName;
           exercise.description = descriptionInput.value.trim();
+          const exercisePhoto = photoPicker.getPhoto();
+          if (exercisePhoto) {
+              exercise.photo = exercisePhoto;
+          } else {
+              delete exercise.photo;
+          }
+          delete exercise.photoUrl;
           queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, {
               errorMessage: 'Не удалось сохранить изменения тренировки'
           });
+          isEditExerciseSaved = true;
+          photoPicker.markSaved();
+          await bindPendingExercisePhotoTarget(selectedProgram.id, exercise.id, exercisePhoto);
+          await photoPicker.purgeRemovedAfterSave();
           showToast('Обновлено');
           document.body.removeChild(overlay);
           render();
       });
 
       controls.append(cancel, save);
-      modal.append(title, nameInput, descriptionInput, controls);
+      modal.append(title, nameInput, descriptionInput, photoPicker.element, controls);
       overlay.appendChild(modal);
       presentKeyboardDockedModal(overlay, modal);
   }
@@ -10988,6 +11247,398 @@ function openFullScreenPhoto(url, name = '') {
     overlay.addEventListener('click', () => overlay.remove());
 
     document.body.appendChild(overlay);
+}
+
+function sortProgramsForExerciseLibrary(programs = []) {
+    return [...programs].sort((a, b) => {
+        const ao = Number.isFinite(Number(a?.order)) ? Number(a.order) : Number.POSITIVE_INFINITY;
+        const bo = Number.isFinite(Number(b?.order)) ? Number(b.order) : Number.POSITIVE_INFINITY;
+        if (ao !== bo) return ao - bo;
+        return String(a?.name || '').localeCompare(String(b?.name || ''), 'ru');
+    });
+}
+
+async function loadProgramsForExerciseLibrary(cycleId) {
+    const normalizedCycleId = String(cycleId || '').trim();
+    if (!normalizedCycleId) return [];
+
+    if (normalizedCycleId === state.selectedCycleId) {
+        return sortProgramsForExerciseLibrary(state.programs || []);
+    }
+
+    const ref = getProgramsCollectionForCycle(normalizedCycleId);
+    if (!ref) return [];
+
+    let cacheError = null;
+    try {
+        const cachedSnap = await getDocsFromCache(ref);
+        const cachedPrograms = cachedSnap.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }));
+        if (cachedPrograms.length > 0 || isOfflineModeActive()) {
+            return sortProgramsForExerciseLibrary(cachedPrograms);
+        }
+    } catch (error) {
+        cacheError = error;
+    }
+
+    if (isOfflineModeActive()) {
+        if (cacheError) console.warn('[exercise-library] cache load failed:', cacheError);
+        return [];
+    }
+
+    const snap = await getDocs(ref);
+    return sortProgramsForExerciseLibrary(snap.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() })));
+}
+
+function createExerciseLibraryTopbar({ title, showTitle = true, onBack, actionText = '', actionDisabled = true, onAction = null } = {}) {
+    const topbar = createElement('div', 'exercise-library-topbar');
+
+    const leading = createElement('div', 'exercise-library-topbar__leading');
+    const backBtn = createElement('button', 'exercise-library-back-btn');
+    backBtn.type = 'button';
+    backBtn.innerHTML = TOPBAR_BACK_ARROW_MARKUP;
+    backBtn.addEventListener('click', () => {
+        if (typeof onBack === 'function') onBack();
+    });
+    leading.append(backBtn);
+
+    const center = showTitle
+        ? createElement('div', 'exercise-library-topbar__title', title || '')
+        : createElement('div', 'exercise-library-topbar__spacer');
+    const actions = createElement('div', 'exercise-library-topbar__actions');
+
+    if (actionText) {
+        const actionBtn = createElement('button', 'exercise-library-add-btn', actionText);
+        actionBtn.type = 'button';
+        actionBtn.disabled = actionDisabled;
+        actionBtn.classList.toggle('active', !actionDisabled);
+        actionBtn.addEventListener('click', () => {
+            if (actionBtn.disabled) return;
+            if (typeof onAction === 'function') onAction();
+        });
+        actions.append(actionBtn);
+    }
+
+    topbar.append(leading, center, actions);
+    return topbar;
+}
+
+function createExerciseLibraryEmpty(text) {
+    return createElement('div', 'exercise-library-empty', text);
+}
+
+function getExerciseLibraryCycleName(cycleId) {
+    return state.cycles?.find((cycle) => cycle.id === cycleId)?.name || 'Цикл не выбран';
+}
+
+function makeExerciseCopyId() {
+    const random = Math.random().toString(36).slice(2, 8);
+    return `exercise_${Date.now()}_${random}`;
+}
+
+function cloneExerciseFromLibrary(sourceExercise = {}) {
+    const source = JSON.parse(JSON.stringify(sourceExercise || {}));
+    delete source.done;
+    delete source.completed;
+    const sets = Array.isArray(source.sets) && source.sets.length > 0
+        ? source.sets.map((set) => {
+            const nextSet = { ...set };
+            delete nextSet.done;
+            return nextSet;
+        })
+        : [{ weight: '', reps: '' }];
+
+    return {
+        ...source,
+        id: makeExerciseCopyId(),
+        name: String(source.name || '').trim() || 'Упражнение',
+        description: String(source.description || '').trim(),
+        sets,
+        note: String(source.note || ''),
+        media: Array.isArray(source.media) ? source.media.map((item) => ({ ...item })) : []
+    };
+}
+
+function openExerciseLibraryPicker(targetProgram) {
+    if (!targetProgram?.id) {
+        showToast('Программа не найдена');
+        return;
+    }
+
+    const overlay = createElement('div', 'exercise-library-overlay');
+    const pickerState = {
+        view: 'programs',
+        selectedCycleId: state.selectedCycleId || state.cycles?.[0]?.id || '',
+        selectedProgram: null,
+        selectedExerciseId: '',
+        programs: [],
+        loading: false,
+        loadToken: 0,
+        cycleDropdownOpen: false
+    };
+    let cleanupExerciseLibraryStuckBorder = null;
+
+    function closePicker() {
+        if (typeof cleanupExerciseLibraryStuckBorder === 'function') {
+            cleanupExerciseLibraryStuckBorder();
+            cleanupExerciseLibraryStuckBorder = null;
+        }
+        overlay.remove();
+        document.body?.classList.remove('exercise-library-overlay-active');
+        setMealBottomNavSuppressed(false);
+    }
+
+    function addSelectedExercise() {
+        const exercise = pickerState.selectedProgram?.exercises?.find((item) => item.id === pickerState.selectedExerciseId);
+        if (!exercise) {
+            showToast('Выберите упражнение');
+            return;
+        }
+
+        const copiedExercise = cloneExerciseFromLibrary(exercise);
+        targetProgram.exercises = Array.isArray(targetProgram.exercises) ? targetProgram.exercises : [];
+        targetProgram.exercises.push(copiedExercise);
+        state.expandedExerciseId = copiedExercise.id;
+        state.editingSetId = null;
+        state.openSwipedExerciseId = null;
+        state.openSide = null;
+
+        queueProgramExercisesSave(targetProgram.id, targetProgram.exercises, {
+            errorMessage: 'Не удалось сохранить изменения тренировки'
+        });
+        showToast('Упражнение добавлено');
+        closePicker();
+        render();
+    }
+
+    async function loadPrograms(cycleId) {
+        const token = ++pickerState.loadToken;
+        pickerState.selectedCycleId = cycleId;
+        pickerState.selectedProgram = null;
+        pickerState.selectedExerciseId = '';
+        pickerState.programs = [];
+        pickerState.loading = true;
+        pickerState.cycleDropdownOpen = false;
+        renderPicker();
+
+        try {
+            const programs = await loadProgramsForExerciseLibrary(cycleId);
+            if (token !== pickerState.loadToken) return;
+            pickerState.programs = programs;
+        } catch (error) {
+            if (token !== pickerState.loadToken) return;
+            console.error('[exercise-library] programs load failed:', error);
+            showToast('Не удалось загрузить программы');
+            pickerState.programs = [];
+        } finally {
+            if (token !== pickerState.loadToken) return;
+            pickerState.loading = false;
+            renderPicker();
+        }
+    }
+
+    function bindExerciseLibraryStuckBorder(scrollRoot, fixedBlock, contentBlock, className) {
+        if (!scrollRoot || !fixedBlock || !contentBlock) return;
+        if (typeof cleanupExerciseLibraryStuckBorder === 'function') {
+            cleanupExerciseLibraryStuckBorder();
+            cleanupExerciseLibraryStuckBorder = null;
+        }
+
+        let ticking = false;
+        let isBorderVisible = false;
+        const EPS = 0.5;
+
+        const updateBorderState = () => {
+            ticking = false;
+
+            const fixedRect = fixedBlock.getBoundingClientRect();
+            const contentRect = contentBlock.getBoundingClientRect();
+            const hasOverlap = contentRect.top < fixedRect.bottom - EPS;
+
+            if (hasOverlap !== isBorderVisible) {
+                isBorderVisible = hasOverlap;
+                fixedBlock.classList.toggle(className, hasOverlap);
+            }
+        };
+
+        const scheduleUpdate = () => {
+            if (ticking) return;
+            ticking = true;
+            requestAnimationFrame(updateBorderState);
+        };
+
+        updateBorderState();
+        requestAnimationFrame(updateBorderState);
+        scrollRoot.addEventListener('scroll', scheduleUpdate, { passive: true });
+        scrollRoot.addEventListener('touchend', scheduleUpdate, { passive: true });
+        window.addEventListener('resize', scheduleUpdate);
+        cleanupExerciseLibraryStuckBorder = () => {
+            scrollRoot.removeEventListener('scroll', scheduleUpdate);
+            scrollRoot.removeEventListener('touchend', scheduleUpdate);
+            window.removeEventListener('resize', scheduleUpdate);
+            fixedBlock.classList.remove(className);
+        };
+    }
+
+    function renderProgramsView() {
+        overlay.innerHTML = '';
+        const topbar = createExerciseLibraryTopbar({
+            showTitle: false,
+            title: 'Список упражнений',
+            onBack: closePicker
+        });
+
+        const body = createElement('div', 'exercise-library-body exercise-library-body--programs');
+        const list = createElement('div', 'exercise-library-program-list');
+
+        if (pickerState.loading) {
+            list.append(createExerciseLibraryEmpty('Загрузка программ...'));
+        } else if (!pickerState.programs.length) {
+            list.append(createExerciseLibraryEmpty('В этом цикле пока нет программ'));
+        } else {
+            pickerState.programs.forEach((program) => {
+                const item = createElement('button', 'exercise-library-program-item');
+                item.type = 'button';
+                attachPressedClassEffect(item, 'list-card-pressed');
+
+                const title = createElement('span', 'exercise-library-program-item__title', program.name || 'Без названия');
+                const count = Array.isArray(program.exercises) ? program.exercises.length : 0;
+                const meta = createElement(
+                    'span',
+                    'exercise-library-program-item__meta',
+                    `${count} ${pluralizeRussianUnit(count, 'упражнение', 'упражнения', 'упражнений')}`
+                );
+                item.append(title, meta);
+                item.addEventListener('click', () => {
+                    pickerState.view = 'exercises';
+                    pickerState.selectedProgram = program;
+                    pickerState.selectedExerciseId = '';
+                    renderPicker();
+                });
+                list.append(item);
+            });
+        }
+
+        const controls = renderCycleControls();
+        body.append(list);
+        overlay.append(topbar, controls, body);
+        bindExerciseLibraryStuckBorder(body, controls, list, 'exercise-library-controls-stuck-border');
+    }
+
+    function renderCycleControls() {
+        const controls = createElement('div', 'exercise-library-controls');
+        const label = createElement('div', 'exercise-library-controls__label', 'Цикл');
+        const wrap = createElement('div', 'exercise-library-cycle-select');
+        const trigger = createElement('button', 'exercise-library-cycle-trigger');
+        trigger.type = 'button';
+        trigger.innerHTML = `
+            <span>${getExerciseLibraryCycleName(pickerState.selectedCycleId)}</span>
+            <span class="exercise-library-cycle-trigger__arrow">${createCycleLabelArrow().innerHTML}</span>
+        `;
+        trigger.classList.toggle('open', pickerState.cycleDropdownOpen);
+        trigger.addEventListener('click', () => {
+            pickerState.cycleDropdownOpen = !pickerState.cycleDropdownOpen;
+            renderPicker();
+        });
+
+        const dropdown = createElement('div', `exercise-library-cycle-dropdown ${pickerState.cycleDropdownOpen ? 'open' : ''}`);
+        (state.cycles || []).forEach((cycle) => {
+            const item = createElement('button', `exercise-library-cycle-option ${cycle.id === pickerState.selectedCycleId ? 'active' : ''}`, cycle.name || 'Без названия');
+            item.type = 'button';
+            item.addEventListener('click', () => {
+                void loadPrograms(cycle.id);
+            });
+            dropdown.append(item);
+        });
+
+        wrap.append(trigger, dropdown);
+        controls.append(label, wrap);
+        return controls;
+    }
+
+    function createExerciseLibraryMetaRow(labelText, valueText, valueClassName) {
+        const row = createElement('div', 'exercise-library-meta__row');
+        row.append(document.createTextNode(`${labelText}: `));
+        row.append(createElement('span', `exercise-library-meta__value ${valueClassName}`, valueText));
+        return row;
+    }
+
+    function renderExercisesView() {
+        const sourceProgram = pickerState.selectedProgram;
+        overlay.innerHTML = '';
+        const topbar = createExerciseLibraryTopbar({
+            showTitle: false,
+            title: 'Выбор упражнения',
+            actionText: 'Добавить',
+            actionDisabled: !pickerState.selectedExerciseId,
+            onBack: () => {
+                pickerState.view = 'programs';
+                pickerState.selectedExerciseId = '';
+                renderPicker();
+            },
+            onAction: addSelectedExercise
+        });
+
+        const body = createElement('div', 'exercise-library-body exercise-library-body--exercises');
+        const meta = createElement('div', 'exercise-library-meta');
+        meta.append(
+            createExerciseLibraryMetaRow(
+                'Цикл',
+                getExerciseLibraryCycleName(pickerState.selectedCycleId),
+                'exercise-library-meta__value--cycle'
+            ),
+            createExerciseLibraryMetaRow(
+                'Программа',
+                sourceProgram?.name || 'Без названия',
+                'exercise-library-meta__value--program'
+            )
+        );
+        const exercises = Array.isArray(sourceProgram?.exercises) ? sourceProgram.exercises : [];
+        const list = createElement('div', 'exercise-library-exercise-list');
+
+        if (!exercises.length) {
+            list.append(createExerciseLibraryEmpty('В этой программе нет упражнений'));
+        } else {
+            exercises.forEach((exercise, index) => {
+                const item = createElement('button', `exercise-library-exercise-item ${exercise.id === pickerState.selectedExerciseId ? 'active' : ''}`);
+                item.type = 'button';
+                item.dataset.exerciseId = exercise.id;
+
+                const title = createElement('div', 'exercise-library-exercise-item__title');
+                title.append(
+                    createElement('span', 'exercise-library-exercise-item__number', `${index + 1}.`),
+                    createElement('span', 'exercise-library-exercise-item__name', exercise.name || 'Упражнение')
+                );
+                const description = String(exercise.description || '').trim();
+                item.append(title);
+                if (description) {
+                    item.append(createElement('div', 'exercise-library-exercise-item__description', description));
+                }
+                item.addEventListener('click', () => {
+                    pickerState.selectedExerciseId = exercise.id;
+                    renderPicker();
+                });
+                list.append(item);
+            });
+        }
+
+        body.append(list);
+        overlay.append(topbar, meta, body);
+        bindExerciseLibraryStuckBorder(body, meta, list, 'exercise-library-meta-stuck-border');
+    }
+
+    function renderPicker() {
+        if (pickerState.view === 'exercises') {
+            renderExercisesView();
+        } else {
+            renderProgramsView();
+        }
+    }
+
+    document.body.append(overlay);
+    document.body?.classList.add('exercise-library-overlay-active');
+    setMealBottomNavSuppressed(true);
+    renderPicker();
+    void loadPrograms(pickerState.selectedCycleId);
 }
 
 
