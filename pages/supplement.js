@@ -17,7 +17,7 @@ import { requestAppChromeSync } from '../script.js';
 import { attachMonthCarouselSwipe } from '../calendar-month-carousel.js';
 import {
     clearMealBottomNavOverlayMode,
-    setMealBottomNavOverlayMode,
+    setMealBottomNavSuppressed,
     syncSupplementsBottomNavBadge
 } from '../nav/bottom-nav.js';
 import {
@@ -992,7 +992,7 @@ export async function renderSupplementsPage() {
     supplementTableVirtualState = null;
     cleanupSupplementTransientUi();
     if (!ensureCycleSelected(render)) return;
-    const isDayDetailsPage = Boolean(state.supplementCalendarDetailDate);
+    let isDayDetailsPage = Boolean(state.supplementCalendarDetailDate);
 
     const currentCycle = state.cycles?.find(c => c.id === state.selectedCycleId);
     root.innerHTML = '';
@@ -1005,11 +1005,12 @@ export async function renderSupplementsPage() {
         supplementCalendarMonthDate = null;
         supplementCalendarSelectedDate = null;
         state.supplementCalendarDetailDate = null;
+        isDayDetailsPage = false;
     }
 
-    if (!isDayDetailsPage) {
-        renderTopBar();
-    }
+    root.classList.toggle('root-supplement-day-contained-scroll', isDayDetailsPage);
+
+    renderTopBar();
 
     const contentContainer = document.createElement('div');
     contentContainer.id = 'supplements-content';
@@ -1070,6 +1071,7 @@ export async function renderSupplementsPage() {
     }
 
     clearMealBottomNavOverlayMode();
+    setMealBottomNavSuppressed(false);
 
     if (supplementViewMode === 'calendar') {
         renderSupplementsCalendarView(contentContainer, activePlanData);
@@ -4491,6 +4493,8 @@ function syncSupplementCalendarViewportHeight(viewport, track) {
 
 function renderSupplementCalendarDayDetailsPage(contentContainer, planData, dateStr) {
     contentContainer.classList.add('supplements-page--day-details');
+    clearMealBottomNavOverlayMode();
+    setMealBottomNavSuppressed(true);
 
     const screen = createElement('div', 'supplement-day-details-screen');
     const panel = createElement('div', 'supplement-calendar-day-panel supplement-calendar-day-panel--screen');
@@ -4502,25 +4506,14 @@ function renderSupplementCalendarDayDetailsPage(contentContainer, planData, date
 
     screen.append(panel);
     contentContainer.append(screen);
-
-    syncSupplementDayDetailsBottomNav();
 }
 
-function closeSupplementDayDetailsPage() {
+export function closeSupplementDayDetailsPage() {
     state.supplementCalendarDetailDate = null;
     setSupplementsViewMode('calendar');
     clearMealBottomNavOverlayMode();
-    renderSupplementsPage();
-}
-
-function syncSupplementDayDetailsBottomNav() {
-    setMealBottomNavOverlayMode({
-        visible: true,
-        backLabel: 'Назад к календарю',
-        onBack: closeSupplementDayDetailsPage,
-        actionVisible: false,
-        secondaryActionVisible: false
-    });
+    setMealBottomNavSuppressed(false);
+    render();
 }
 
 function attachSupplementDayDetailsSwipe(screen, planData, dateStr) {

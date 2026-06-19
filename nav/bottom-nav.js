@@ -503,6 +503,10 @@ export function syncBottomNavAfterRender(currentPage) {
     const hideNav =
         currentPage === 'cycleReport' ||
         currentPage === 'mealsReport' ||
+        currentPage === 'profile' ||
+        currentPage === 'support' ||
+        currentPage === 'accountSecurity' ||
+        (currentPage === 'supplements' && Boolean(window.state?.supplementCalendarDetailDate)) ||
         currentPage === 'modeSelect' ||
         currentPage === 'auth';
 

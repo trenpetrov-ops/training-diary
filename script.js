@@ -6,9 +6,12 @@ import "@fontsource/inter/700.css";
 import { renderMealPage } from './pages/meal.js';
 import { renderReportsPage } from './pages/reports.js';
 import { renderProfilePage } from './pages/profile.js';
+import { renderSupportPage } from './pages/support.js';
+import { renderAccountSecurityPage } from './pages/account-security.js';
 import { renderSupplementsPage } from './pages/supplement.js';
 import { cleanupSupplementTransientUi } from './pages/supplement.js';
 import { openPdfDateModal } from './pages/supplement.js';
+import { closeSupplementDayDetailsPage } from './pages/supplement.js';
 import { isSupplementsTableViewActive } from './pages/supplement.js';
 
 import { openMealsPdfModal } from './pages/meal.js';
@@ -41,9 +44,13 @@ import {
     beforeAuthStateChanged,
     onAuthStateChanged,
     createUserWithEmailAndPassword,
+    EmailAuthProvider,
+    reauthenticateWithCredential,
+    sendPasswordResetEmail,
     signInWithEmailAndPassword,
     signInWithCustomToken,
-    signOut
+    signOut,
+    updatePassword
 } from "firebase/auth";
 import {
     initializeFirestore,
@@ -101,6 +108,7 @@ import {
 } from './offline/repositories/programs-repository.js';
 import { createClient, deleteClient, updateClient } from './offline/repositories/clients-repository.js';
 import { createCycle, deleteCycle, updateCycle } from './offline/repositories/cycles-repository.js';
+import { createSupportTicket } from './offline/repositories/support-repository.js';
 import {
     createJournalRecord,
     deleteJournalRecord,
@@ -345,6 +353,8 @@ let state = {
     localBuildTrial: null,
     profileCabinetEditing: false,
     profileOriginPage: null,
+    supportOriginPage: null,
+    accountSecurityOriginPage: null,
     networkStatus: getNetworkStatusSnapshot(),
     syncStatus: getSyncStatusSnapshot(),
     appleHealthSyncReturn: initialAppleHealthSyncReturn,
@@ -1281,6 +1291,170 @@ export function getReportsCollection() {
         return collection(db, `artifacts/${appId}/users/${userId}/clients/${state.selectedClientId}/cycles/${state.selectedCycleId}/reports`);
     }
     return null;
+}
+
+export function getSupportTicketsCollection() {
+    if (!userId) return null;
+    return collection(db, `artifacts/${appId}/users/${userId}/supportTickets`);
+}
+
+function getSupportModeLabel(mode = state.currentMode) {
+    if (mode === 'own') return 'Свой дневник';
+    if (mode === 'personal') return 'Тренер';
+    return 'Не выбран';
+}
+
+function getSupportPageLabel(page = state.currentPage) {
+    const labels = {
+        programs: 'Циклы',
+        programsInCycle: 'Программы',
+        programDetails: 'Тренировка',
+        journal: 'Журнал',
+        supplements: 'БАДы',
+        meal: 'Питание',
+        reports: 'Отчеты',
+        profile: 'Личный кабинет',
+        support: 'Поддержка'
+    };
+    return labels[page] || page || 'Не выбрана';
+}
+
+function getSupportSelectedClientName() {
+    const client = (state.clients || []).find((item) => item.id === state.selectedClientId);
+    if (!client) return '';
+    return client.name
+        || client.fullName
+        || [client.lastName, client.firstName, client.patronymic].filter(Boolean).join(' ')
+        || client.publicCode
+        || client.id
+        || '';
+}
+
+export function getSupportContextSnapshot() {
+    const originPage = state.supportOriginPage || state.currentPage;
+    const selectedCycle = (state.cycles || []).find((item) => item.id === state.selectedCycleId);
+    const selectedProgram = (state.programs || []).find((item) => item.id === state.selectedProgramIdForDetails);
+    const profile = state.userProfile || {};
+    const network = getAppNetworkStatus();
+    const sync = getAppSyncStatus();
+
+    return {
+        user: {
+            uid: userId || getCurrentAuthUid() || '',
+            email: auth.currentUser?.email || '',
+            publicCode: profile.publicCode || '',
+            name: [profile.lastName, profile.firstName, profile.patronymic].filter(Boolean).join(' ')
+        },
+        app: {
+            appId,
+            mode: state.currentMode || '',
+            modeLabel: getSupportModeLabel(),
+            page: originPage || '',
+            pageLabel: getSupportPageLabel(originPage),
+            currentPage: state.currentPage || '',
+            platform: window.Capacitor?.getPlatform?.() || 'web',
+            userAgent: navigator.userAgent || ''
+        },
+        selection: {
+            selectedClientId: state.selectedClientId || '',
+            clientName: getSupportSelectedClientName(),
+            selectedCycleId: state.selectedCycleId || '',
+            cycleName: selectedCycle?.name || '',
+            selectedProgramId: state.selectedProgramIdForDetails || '',
+            programName: selectedProgram?.name || ''
+        },
+        diagnostics: {
+            online: network.online !== false,
+            offlineMode: isOfflineModeActive(),
+            syncStatus: sync.status || '',
+            hasPendingWrites: Boolean(sync.hasPendingWrites),
+            pendingWritesCount: Number(sync.pendingWritesCount || 0),
+            localBuildTrial: state.localBuildTrial || null,
+            timestampMs: Date.now()
+        }
+    };
+}
+
+export function submitSupportTicket(data) {
+    return createSupportTicket(getSupportTicketsCollection(), data);
+}
+
+let supportPageBeforeCloseHandler = null;
+
+export function setSupportPageBeforeCloseHandler(handler) {
+    supportPageBeforeCloseHandler = typeof handler === 'function' ? handler : null;
+}
+
+export function closeSupportPage() {
+    const beforeClose = supportPageBeforeCloseHandler;
+    supportPageBeforeCloseHandler = null;
+    if (beforeClose) {
+        void Promise.resolve(beforeClose()).catch((error) => {
+            console.warn('[support] before close cleanup failed:', error);
+        });
+    }
+    state.currentPage = state.supportOriginPage || 'profile';
+    state.supportOriginPage = null;
+    render();
+}
+
+function normalizeAuthEmail(email) {
+    return String(email || '').trim().toLowerCase();
+}
+
+export function getCurrentUserEmail() {
+    return auth.currentUser?.email || '';
+}
+
+export function getAuthActionErrorMessage(error, fallback = 'Не удалось выполнить действие') {
+    const code = String(error?.code || '').trim();
+    if (code === 'auth/invalid-email') return 'Проверьте email';
+    if (code === 'auth/missing-email') return 'Укажите email';
+    if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') return 'Текущий пароль указан неверно';
+    if (code === 'auth/weak-password') return 'Новый пароль слишком простой';
+    if (code === 'auth/requires-recent-login') return 'Нужно войти заново и повторить действие';
+    if (code === 'auth/too-many-requests') return 'Слишком много попыток. Попробуйте позже';
+    if (code === 'auth/network-request-failed' || isOfflineModeActive()) return 'Нужен интернет';
+    return fallback;
+}
+
+export async function sendPasswordResetLink(email) {
+    const normalizedEmail = normalizeAuthEmail(email);
+    if (!normalizedEmail) {
+        const error = new Error('missing_email');
+        error.code = 'auth/missing-email';
+        throw error;
+    }
+    if (isOfflineModeActive()) {
+        const error = new Error('network_required');
+        error.code = 'auth/network-request-failed';
+        throw error;
+    }
+    await sendPasswordResetEmail(auth, normalizedEmail);
+}
+
+export async function changeCurrentUserPassword(currentPassword, nextPassword) {
+    const user = auth.currentUser;
+    if (!user?.email) {
+        const error = new Error('auth_user_missing');
+        error.code = 'auth/user-missing';
+        throw error;
+    }
+    if (isOfflineModeActive()) {
+        const error = new Error('network_required');
+        error.code = 'auth/network-request-failed';
+        throw error;
+    }
+
+    const credential = EmailAuthProvider.credential(user.email, currentPassword);
+    await reauthenticateWithCredential(user, credential);
+    await updatePassword(user, nextPassword);
+}
+
+export function closeAccountSecurityPage() {
+    state.currentPage = state.accountSecurityOriginPage || 'profile';
+    state.accountSecurityOriginPage = null;
+    render();
 }
 
 
@@ -3153,7 +3327,9 @@ export function syncAuthRegisterFieldsVisibility(isLoginMode) {
     extra.hidden = !!isLoginMode;
     const screen = document.getElementById('auth-screen');
     const lede = document.getElementById('auth-lede');
+    const forgotBtn = document.getElementById('auth-forgot-password-btn');
     if (screen) screen.classList.toggle('auth-screen--register', !isLoginMode);
+    if (forgotBtn) forgotBtn.hidden = !isLoginMode;
     if (lede) {
         lede.textContent = isLoginMode
             ? 'Войдите под своей учётной записью.'
@@ -3883,6 +4059,33 @@ function openAddCycleModal(onConfirm) {
 // =================================================================
 // 🔥 ФУНКЦИЯ: Отображение программ внутри выбранного цикла
 // =================================================================
+function bindProgramsListStuckBorder(programsList) {
+    if (!programsList) return;
+
+    let ticking = false;
+    let isBorderVisible = false;
+    const className = 'programs-list-stuck-border';
+
+    const updateBorderState = () => {
+        ticking = false;
+        const shouldShowBorder = programsList.scrollTop > 0.5;
+        if (shouldShowBorder === isBorderVisible) return;
+        isBorderVisible = shouldShowBorder;
+        programsList.classList.toggle(className, shouldShowBorder);
+    };
+
+    const scheduleUpdate = () => {
+        if (ticking) return;
+        ticking = true;
+        requestAnimationFrame(updateBorderState);
+    };
+
+    updateBorderState();
+    requestAnimationFrame(updateBorderState);
+    programsList.addEventListener('scroll', scheduleUpdate, { passive: true });
+    programsList.addEventListener('touchend', scheduleUpdate, { passive: true });
+}
+
 function renderProgramsInCyclePage() {
     state.lastProgramsPage = 'programsInCycle';
 
@@ -3994,6 +4197,7 @@ function renderProgramsInCyclePage() {
 
     contentContainer.append(programsList);
     root.append(contentContainer);
+    bindProgramsListStuckBorder(programsList);
 }
 
 // =================================================================
@@ -4654,7 +4858,19 @@ function openCommentModal(exerciseId, currentNote, titleText, onSave) {
             }
         }
     }
-    renderMediaPreview(mediaContainer, media);
+    const addedCommentPendingUrls = new Set();
+    const removedCommentMediaUrls = new Set();
+    const removeCommentMedia = async (targetFile, targetIndex = -1) => {
+        const index = media.indexOf(targetFile) !== -1
+            ? media.indexOf(targetFile)
+            : targetIndex;
+        if (index < 0 || index >= media.length) return;
+
+        const [removed] = media.splice(index, 1);
+        const removedUrl = String(removed?.url || '').trim();
+        if (removedUrl) removedCommentMediaUrls.add(removedUrl);
+        syncCommentMediaContainer();
+    };
 
 
 
@@ -4683,13 +4899,17 @@ function openCommentModal(exerciseId, currentNote, titleText, onSave) {
      mediaContainer.prepend(addMediaBtn);
    };
    const syncCommentMediaContainer = () => {
-     renderMediaPreview(mediaContainer, media);
+     renderMediaPreview(mediaContainer, media, {
+       canDelete: true,
+       deleteMessage: 'Удалить фото?',
+       onDelete: removeCommentMedia
+     });
    };
    syncCommentMediaContainer();
 fileInput.addEventListener('change', async (e) => {
   const file = e.target.files[0];
   if (!file) return;
-  if (!String(file.type || '').toLowerCase().startsWith('image/')) {
+  if (!isSupportedUploadImageFile(file)) {
     showToast('В комментарии можно добавлять только фото');
     fileInput.value = '';
     return;
@@ -4698,6 +4918,7 @@ fileInput.addEventListener('change', async (e) => {
   // === Создаём прогресс-бар ===
   const progressWrap = document.createElement('div');
   progressWrap.className = 'upload-progress-wrap';
+  progressWrap.dataset.progress = '0%';
   const progressBar = document.createElement('div');
   progressBar.className = 'upload-progress-bar';
   progressWrap.append(progressBar);
@@ -4706,12 +4927,14 @@ fileInput.addEventListener('change', async (e) => {
   try {
     const url = await uploadUserMediaFileOrQueueWithProgress(file, 'training-media', (percent) => {
       progressBar.style.width = percent + '%';
+      progressWrap.dataset.progress = percent + '%';
       progressBar.textContent = percent + '%'; // можно убрать, если не хочешь текст
       console.log('🟢 Реальный прогресс:', percent);
     });
 
     // === Добавляем медиа ===
     media.push({ url, type: 'photo' });
+    if (isPendingMediaUrl(url)) addedCommentPendingUrls.add(url);
     syncCommentMediaContainer();
 
     // === Показываем уведомление ===
@@ -4751,7 +4974,7 @@ controls.append(cancelBtn, saveBtn);
 let commentModalSaved = false;
 const closeCommentModal = async () => {
     if (!commentModalSaved) {
-        await purgePendingMediaUrls(media.map((item) => item?.url));
+        await purgePendingMediaUrls(Array.from(addedCommentPendingUrls));
     }
     overlay.remove();
 };
@@ -4768,7 +4991,16 @@ cancelBtn.addEventListener('click', () => {
 // ✅ Сохранение данных
 saveBtn.addEventListener('click', () => {
     commentModalSaved = true;
-    onSave(textarea.value.trim(), media);
+    const saveResult = onSave(textarea.value.trim(), media);
+    void Promise.resolve(saveResult)
+        .then(() => Promise.allSettled(
+            Array.from(removedCommentMediaUrls)
+                .filter((url) => !media.some((item) => item?.url === url))
+                .map((url) => deleteUserFirebaseStorageFileByDownloadUrl(url))
+        ))
+        .catch((error) => {
+            console.warn('[comment-media] cleanup removed media failed:', error);
+        });
     overlay.remove();
 });
     modal.append(title, textarea, mediaContainer, fileInput, controls);
@@ -4785,6 +5017,17 @@ const MEDIA_UPLOAD_MAX_IMAGE_EDGE = 2048;
 const MEDIA_UPLOAD_IMAGE_QUALITY = 0.82;
 const MEDIA_UPLOAD_REENCODE_BYTES_THRESHOLD = 1_400_000;
 const MEDIA_UPLOAD_SKIP_IMAGE_TYPES = new Set(['image/gif', 'image/svg+xml']);
+const MEDIA_UPLOAD_IMAGE_EXTENSIONS = /\.(jpe?g|png|webp|gif|heic|heif|bmp)$/i;
+
+function isSupportedUploadImageFile(file) {
+    if (!file) return false;
+    const mimeType = String(file.type || '').trim().toLowerCase();
+    if (mimeType.startsWith('image/')) return true;
+    if (mimeType) return false;
+
+    const fileName = String(file.name || '').trim();
+    return !fileName || MEDIA_UPLOAD_IMAGE_EXTENSIONS.test(fileName);
+}
 
 function isCompressibleUploadImage(file) {
     if (!file) return false;
@@ -4973,9 +5216,22 @@ function isRecoverableOfflineUploadError(error) {
     if (getAppNetworkStatus().online === false) return true;
     const code = String(error?.code || '').trim().toLowerCase();
     const message = String(error?.message || error || '').trim().toLowerCase();
+    if (
+        code.includes('unauthorized')
+        || code.includes('unauthenticated')
+        || code.includes('canceled')
+        || code.includes('quota-exceeded')
+    ) {
+        return false;
+    }
     return code.includes('network')
+        || code.includes('unknown')
+        || code.includes('unavailable')
+        || code.includes('timeout')
         || code.includes('retry-limit-exceeded')
         || message.includes('network')
+        || message.includes('failed to fetch')
+        || message.includes('timeout')
         || message.includes('offline');
 }
 
@@ -5194,6 +5450,72 @@ function replaceReportPhotoPendingUrl(items = [], pendingUrl, remoteUrl) {
     return { changed, nextItems };
 }
 
+function replaceSupportAttachmentPendingUrl(items = [], pendingUrl, remoteUrl) {
+    let changed = false;
+    const nextItems = (Array.isArray(items) ? items : []).map((item) => {
+        if (!item || typeof item !== 'object') return item;
+        if (String(item.url || '').trim() !== pendingUrl) return item;
+        changed = true;
+        return { ...item, url: remoteUrl };
+    });
+    return { changed, nextItems };
+}
+
+function replaceJournalRecordMediaPendingUrl(recordData = {}, pendingUrl, remoteUrl) {
+    let changed = false;
+    const nextTrainingMedia = (Array.isArray(recordData.trainingMedia) ? recordData.trainingMedia : []).map((item) => {
+        if (!item || typeof item !== 'object') return item;
+        if (String(item.url || '').trim() !== pendingUrl) return item;
+        changed = true;
+        return { ...item, url: remoteUrl };
+    });
+    const nextExercises = JSON.parse(JSON.stringify(Array.isArray(recordData.exercises) ? recordData.exercises : []));
+
+    nextExercises.forEach((exercise) => {
+        const currentPhoto = normalizeExercisePhoto(exercise.photo || exercise.photoUrl);
+        if (currentPhoto && String(currentPhoto.url || '').trim() === pendingUrl) {
+            changed = true;
+            exercise.photo = {
+                ...currentPhoto,
+                url: remoteUrl,
+                type: 'photo'
+            };
+            delete exercise.photoUrl;
+        }
+
+        if (!Array.isArray(exercise.media)) return;
+        exercise.media = exercise.media.map((item) => {
+            if (!item || typeof item !== 'object') return item;
+            if (String(item.url || '').trim() !== pendingUrl) return item;
+            changed = true;
+            return { ...item, url: remoteUrl };
+        });
+    });
+
+    return {
+        changed,
+        patch: {
+            trainingMedia: nextTrainingMedia,
+            exercises: nextExercises
+        }
+    };
+}
+
+function collectJournalRecordPendingMediaUrls(recordData = {}) {
+    const urls = [];
+    (Array.isArray(recordData.trainingMedia) ? recordData.trainingMedia : []).forEach((item) => {
+        urls.push(item?.url);
+    });
+    (Array.isArray(recordData.exercises) ? recordData.exercises : []).forEach((exercise) => {
+        const exercisePhoto = normalizeExercisePhoto(exercise?.photo || exercise?.photoUrl);
+        urls.push(exercisePhoto?.url);
+        (Array.isArray(exercise?.media) ? exercise.media : []).forEach((item) => {
+            urls.push(item?.url);
+        });
+    });
+    return normalizePendingMediaUrls(urls);
+}
+
 async function buildPendingMediaTargetUpdate(target, pendingUrl, remoteUrl) {
     const docPath = String(target?.docPath || '').trim();
     if (!docPath) return { ok: false, skipped: 'missing-doc-path' };
@@ -5233,6 +5555,16 @@ async function buildPendingMediaTargetUpdate(target, pendingUrl, remoteUrl) {
             const { changed, nextItems } = replaceReportPhotoPendingUrl(data.photos, pendingUrl, remoteUrl);
             if (!changed) return { ok: false, skipped: 'missing-placeholder' };
             return { ok: true, ref: refToUpdate, patch: { photos: nextItems } };
+        }
+        case 'support-ticket-attachment': {
+            const { changed, nextItems } = replaceSupportAttachmentPendingUrl(data.attachments, pendingUrl, remoteUrl);
+            if (!changed) return { ok: false, skipped: 'missing-placeholder' };
+            return { ok: true, ref: refToUpdate, patch: { attachments: nextItems } };
+        }
+        case 'journal-record-media': {
+            const { changed, patch } = replaceJournalRecordMediaPendingUrl(data, pendingUrl, remoteUrl);
+            if (!changed) return { ok: false, skipped: 'missing-placeholder' };
+            return { ok: true, ref: refToUpdate, patch };
         }
         default:
             return { ok: false, skipped: 'unsupported-target-type' };
@@ -5630,7 +5962,82 @@ function openDuplicateSetModal(message, onYes, onNo) {
 // =================================================================
 // ✅ Вспомогательная функция предпросмотра медиа с превью фото и видео
 // =================================================================
-function renderMediaPreview(container, media, afterRender = null) {
+const MEDIA_LONG_PRESS_DELETE_DELAY_MS = 520;
+
+function requestMediaDeleteConfirmation(message, onDelete) {
+    openConfirmModal(message || 'Удалить фото?', async () => {
+        await onDelete?.();
+    });
+}
+
+function attachMediaLongPressDelete(target, onDelete, options = {}) {
+    if (!(target instanceof HTMLElement) || typeof onDelete !== 'function') return;
+
+    let pressTimer = 0;
+    let startX = 0;
+    let startY = 0;
+    let suppressNextClick = false;
+    const delayMs = Number(options.delayMs) || MEDIA_LONG_PRESS_DELETE_DELAY_MS;
+    const moveThreshold = Number(options.moveThreshold) || 10;
+    const message = options.message || 'Удалить фото?';
+
+    const clearTimer = () => {
+        if (!pressTimer) return;
+        clearTimeout(pressTimer);
+        pressTimer = 0;
+    };
+
+    const triggerDelete = () => {
+        pressTimer = 0;
+        suppressNextClick = true;
+        target.classList.add('media-longpress-delete-active');
+        window.setTimeout(() => {
+            target.classList.remove('media-longpress-delete-active');
+        }, 180);
+        requestMediaDeleteConfirmation(message, async () => {
+            await onDelete();
+        });
+    };
+
+    target.addEventListener('pointerdown', (event) => {
+        if (event.button !== undefined && event.button !== 0) return;
+        clearTimer();
+        startX = event.clientX;
+        startY = event.clientY;
+        pressTimer = window.setTimeout(triggerDelete, delayMs);
+    }, { passive: true });
+
+    target.addEventListener('pointermove', (event) => {
+        if (!pressTimer) return;
+        if (Math.abs(event.clientX - startX) > moveThreshold || Math.abs(event.clientY - startY) > moveThreshold) {
+            clearTimer();
+        }
+    }, { passive: true });
+
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach((eventName) => {
+        target.addEventListener(eventName, clearTimer, { passive: true });
+    });
+
+    target.addEventListener('click', (event) => {
+        if (!suppressNextClick) return;
+        suppressNextClick = false;
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation?.();
+    }, true);
+}
+
+function renderMediaPreview(container, media, options = {}) {
+    const canDelete = options.canDelete !== false && typeof options.onDelete === 'function';
+    const deleteMessage = options.deleteMessage || 'Удалить фото?';
+
+    const openPreview = (file, index) => {
+        openMediaFullScreen(file.url, file.type || 'photo', {
+            canDelete,
+            deleteMessage,
+            onDelete: canDelete ? () => options.onDelete(file, index) : null
+        });
+    };
     container.innerHTML = ''; // Очистить контейнер
 
     media.forEach((file, index) => {
@@ -5648,7 +6055,15 @@ function renderMediaPreview(container, media, afterRender = null) {
             img.style.objectFit = 'cover';
             img.style.borderRadius = '6px';
             img.style.cursor = 'pointer';
-            img.onclick = () => openMediaFullScreen(file.url, 'photo');
+            img.addEventListener('click', (event) => {
+                event.stopPropagation();
+                openPreview(file, index);
+            });
+            if (canDelete) {
+                attachMediaLongPressDelete(img, () => options.onDelete(file, index), {
+                    message: deleteMessage
+                });
+            }
             mediaItem.append(img);
         }
 
@@ -5664,7 +6079,15 @@ function renderMediaPreview(container, media, afterRender = null) {
             video.style.objectFit = 'cover';
             video.style.borderRadius = '6px';
             video.style.cursor = 'pointer';
-            video.onclick = () => openMediaFullScreen(file.url, 'video');
+            video.addEventListener('click', (event) => {
+                event.stopPropagation();
+                openPreview(file, index);
+            });
+            if (canDelete) {
+                attachMediaLongPressDelete(video, () => options.onDelete(file, index), {
+                    message: deleteMessage
+                });
+            }
             mediaItem.append(video);
         }
 
@@ -5684,7 +6107,7 @@ function renderMediaPreview(container, media, afterRender = null) {
             renderMediaPreview(container, media); // Перерисовываем
         });
 
-        mediaItem.append(delBtn);
+        if (options.showInlineDeleteButton) mediaItem.append(delBtn);
         container.append(mediaItem);
     });
     if (typeof container.__afterRender === 'function') {
@@ -5744,6 +6167,7 @@ function createExercisePhotoPicker(initialPhoto = null) {
     const initialUrl = String(currentPhoto?.url || '').trim();
     const draftPendingUrls = new Set();
     const removedPendingUrls = new Set();
+    let activeUploadPromise = null;
 
     const render = () => {
         root.replaceChildren();
@@ -5752,10 +6176,24 @@ function createExercisePhotoPicker(initialPhoto = null) {
             const item = createElement('div', 'exercise-photo-picker__preview media-item');
             const img = createElement('img', 'media-thumb exercise-photo-picker__thumb');
             applyOfflineMediaSource(img, currentPhoto.url, 'photo');
+            const removeCurrentPhoto = async () => {
+                if (currentPhoto?.url && isPendingMediaUrl(currentPhoto.url)) {
+                    removedPendingUrls.add(currentPhoto.url);
+                }
+                currentPhoto = null;
+                render();
+            };
             img.alt = 'Фото упражнения';
             img.addEventListener('click', (event) => {
                 event.stopPropagation();
-                openMediaFullScreen(currentPhoto.url, 'photo');
+                openMediaFullScreen(currentPhoto.url, 'photo', {
+                    canDelete: true,
+                    deleteMessage: 'Удалить фото упражнения?',
+                    onDelete: removeCurrentPhoto
+                });
+            });
+            attachMediaLongPressDelete(img, removeCurrentPhoto, {
+                message: 'Удалить фото упражнения?'
             });
 
             const deleteBtn = createElement('button', 'btn delete-media-btn exercise-photo-picker__delete');
@@ -5763,14 +6201,10 @@ function createExercisePhotoPicker(initialPhoto = null) {
             deleteBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><title>Close SVG Icon</title><path fill="currentColor" d="M18.3 5.71a1 1 0 0 0-1.41 0L12 10.59L7.11 5.7A1 1 0 1 0 5.7 7.11L10.59 12L5.7 16.89a1 1 0 1 0 1.41 1.41L12 13.41l4.89 4.89a1 1 0 0 0 1.41-1.41L13.41 12l4.89-4.89a1 1 0 0 0 0-1.4z"/></svg>`;
             deleteBtn.addEventListener('click', (event) => {
                 event.stopPropagation();
-                if (isPendingMediaUrl(currentPhoto.url)) {
-                    removedPendingUrls.add(currentPhoto.url);
-                }
-                currentPhoto = null;
-                render();
+                requestMediaDeleteConfirmation('Удалить фото упражнения?', removeCurrentPhoto);
             });
 
-            item.append(img, deleteBtn);
+            item.append(img);
             root.append(item, input);
             return;
         }
@@ -5787,38 +6221,48 @@ function createExercisePhotoPicker(initialPhoto = null) {
         const file = input.files?.[0];
         if (!file) return;
 
-        if (!String(file.type || '').toLowerCase().startsWith('image/')) {
+        if (!isSupportedUploadImageFile(file)) {
             showToast('Можно добавить только фото');
             input.value = '';
             return;
         }
 
         const progressWrap = createElement('div', 'upload-progress-wrap exercise-photo-picker__progress');
+        progressWrap.dataset.progress = '0%';
         const progressBar = createElement('div', 'upload-progress-bar');
         progressWrap.append(progressBar);
         root.append(progressWrap);
 
-        try {
-            const url = await uploadUserMediaFileOrQueueWithProgress(file, 'training-media', (percent) => {
-                progressBar.style.width = `${percent}%`;
-                progressBar.textContent = `${percent}%`;
-            });
-            currentPhoto = {
-                url,
-                type: 'photo',
-                addedAt: Date.now()
-            };
-            if (isPendingMediaUrl(url) && url !== initialUrl) {
-                draftPendingUrls.add(url);
+        const uploadPromise = (async () => {
+            try {
+                const url = await uploadUserMediaFileOrQueueWithProgress(file, 'training-media', (percent) => {
+                    progressBar.style.width = `${percent}%`;
+                    progressWrap.dataset.progress = `${percent}%`;
+                    progressBar.textContent = `${percent}%`;
+                });
+                currentPhoto = {
+                    url,
+                    type: 'photo',
+                    addedAt: Date.now()
+                };
+                if (isPendingMediaUrl(url) && url !== initialUrl) {
+                    draftPendingUrls.add(url);
+                }
+                showToast(isPendingMediaUrl(url) ? getOfflineMediaQueuedMessage() : 'Фото добавлено');
+                render();
+            } catch (error) {
+                console.error('[exercise-photo] upload failed:', error);
+                showToast('Не удалось сохранить фото', 'error');
+                progressWrap.remove();
+            } finally {
+                input.value = '';
             }
-            showToast(isPendingMediaUrl(url) ? getOfflineMediaQueuedMessage() : 'Фото добавлено');
-            render();
-        } catch (error) {
-            console.error('[exercise-photo] upload failed:', error);
-            showToast('Не удалось сохранить фото', 'error');
-            progressWrap.remove();
-        } finally {
-            input.value = '';
+        })();
+
+        activeUploadPromise = uploadPromise;
+        await uploadPromise;
+        if (activeUploadPromise === uploadPromise) {
+            activeUploadPromise = null;
         }
     });
 
@@ -5827,6 +6271,12 @@ function createExercisePhotoPicker(initialPhoto = null) {
     return {
         element: root,
         getPhoto: () => normalizeExercisePhoto(currentPhoto),
+        waitForIdle: async () => {
+            if (activeUploadPromise) {
+                await activeUploadPromise;
+            }
+            return normalizeExercisePhoto(currentPhoto);
+        },
         markSaved: () => {
             draftPendingUrls.clear();
         },
@@ -6989,6 +7439,7 @@ function attachProgramReorderLongPress({ itemEl, parentEl }) {
 function __closeSwipe(swipeRoot) {
   if (!swipeRoot) return;
   setExerciseSwipeShadowSuppressed(swipeRoot, false);
+  setExerciseSwipeActiveVisual(swipeRoot, false);
   closeSwipeRowVisual(swipeRoot, () => {});
   swipeRoot.classList.remove('open-left', 'open-right');
 
@@ -7008,6 +7459,11 @@ function setExerciseSwipeShadowSuppressed(swipeRoot, suppressed) {
   const exerciseItem = getExerciseItemForSwipe(swipeRoot);
   if (!exerciseItem) return;
   exerciseItem.style.boxShadow = suppressed ? 'none' : '';
+}
+
+function setExerciseSwipeActiveVisual(swipeRoot, active) {
+  if (!swipeRoot || !swipeRoot.classList) return;
+  swipeRoot.classList.toggle('exercise-swipe--active', Boolean(active));
 }
 
 // Закрываем свайпы при любом клике вне
@@ -7032,6 +7488,7 @@ function attachSwipeActions(swipeRoot, selectedProgram, exercise) {
   swipeRoot.querySelector('.action-edit')?.addEventListener('click', (e) => {
     e.stopPropagation();
     setExerciseSwipeShadowSuppressed(swipeRoot, false);
+    setExerciseSwipeActiveVisual(swipeRoot, false);
     closeSwipeRowVisual(swipeRoot, () => {});
     openEditExerciseModal(selectedProgram, exercise);
   });
@@ -7039,6 +7496,7 @@ function attachSwipeActions(swipeRoot, selectedProgram, exercise) {
   swipeRoot.querySelector('.action-delete')?.addEventListener('click', (e) => {
     e.stopPropagation();
     setExerciseSwipeShadowSuppressed(swipeRoot, false);
+    setExerciseSwipeActiveVisual(swipeRoot, false);
     closeSwipeRowVisual(swipeRoot, () => {});
     openConfirmModal('Удалить упражнение?', async () => {
       const progRef = doc(getUserProgramsCollection(), selectedProgram.id);
@@ -7059,9 +7517,11 @@ function attachSwipeActions(swipeRoot, selectedProgram, exercise) {
     rootSelectorForSameType: '.exercise-swipe',
     onSwipeActiveVisual: (root) => {
       setExerciseSwipeShadowSuppressed(root, true);
+      setExerciseSwipeActiveVisual(root, true);
     },
     onSwipeClosedVisual: (root) => {
       setExerciseSwipeShadowSuppressed(root, false);
+      setExerciseSwipeActiveVisual(root, false);
     },
     onBeforeOpen: null,
     addDocumentClickOutside: true,
@@ -7484,7 +7944,114 @@ function attachExerciseReorderLongPress({ headerEl, itemEl, swipeRoot, selectedP
 // ===============================
 
 
-function enableSwipeDone(setRow, setsArg) {
+const SET_ROW_CONFIRM_STATIC_SVG = `
+    <svg class="set-row-confirm-icon set-row-confirm-icon--static" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true">
+        <title>Confirm Circle SVG Icon</title>
+        <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2">
+            <path d="M3 12c0 -4.97 4.03 -9 9 -9c4.97 0 9 4.03 9 9c0 4.97 -4.03 9 -9 9c-4.97 0 -9 -4.03 -9 -9Z"></path>
+            <path d="M8 12l3 3l5 -5"></path>
+        </g>
+    </svg>`;
+
+const SET_ROW_CONFIRM_ANIMATED_SVG = `
+    <svg class="set-row-confirm-icon set-row-confirm-icon--animated" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true">
+        <title>Confirm Circle SVG Icon</title>
+        <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2">
+            <path stroke-dasharray="60" stroke-dashoffset="60" d="M3 12c0 -4.97 4.03 -9 9 -9c4.97 0 9 4.03 9 9c0 4.97 -4.03 9 -9 9c-4.97 0 -9 -4.03 -9 -9Z">
+                <animate fill="freeze" attributeName="stroke-dashoffset" dur="0.6s" values="60;0"></animate>
+            </path>
+            <path stroke-dasharray="14" stroke-dashoffset="14" d="M8 12l3 3l5 -5">
+                <animate fill="freeze" attributeName="stroke-dashoffset" begin="0.6s" dur="0.2s" to="0"></animate>
+            </path>
+        </g>
+    </svg>`;
+
+function renderSetRowConfirmIcon(confirmBlock, animated = false) {
+    if (!(confirmBlock instanceof HTMLElement)) return;
+    confirmBlock.classList.toggle('set-row-confirm--animated', Boolean(animated));
+    confirmBlock.classList.toggle('set-row-confirm--static', !animated);
+    confirmBlock.innerHTML = animated ? SET_ROW_CONFIRM_ANIMATED_SVG : SET_ROW_CONFIRM_STATIC_SVG;
+    if (animated) {
+        requestAnimationFrame(() => restartSetRowConfirmAnimation(confirmBlock));
+    }
+}
+
+function getSvgAnimationDelayMs(animationEl) {
+    const raw = String(animationEl?.getAttribute('begin') || '').trim();
+    if (!raw) return 0;
+    if (raw.endsWith('ms')) return Math.max(0, Number.parseFloat(raw) || 0);
+    if (raw.endsWith('s')) return Math.max(0, (Number.parseFloat(raw) || 0) * 1000);
+    return Math.max(0, Number.parseFloat(raw) || 0);
+}
+
+function restartSetRowConfirmAnimation(confirmBlock) {
+    const svg = confirmBlock?.querySelector?.('.set-row-confirm-icon--animated');
+    if (!svg) return;
+
+    try {
+        svg.pauseAnimations?.();
+        svg.setCurrentTime?.(0);
+        svg.unpauseAnimations?.();
+    } catch (_) {}
+
+    svg.querySelectorAll('animate').forEach((animationEl) => {
+        const delayMs = getSvgAnimationDelayMs(animationEl);
+        window.setTimeout(() => {
+            if (!animationEl.isConnected || typeof animationEl.beginElement !== 'function') return;
+            try {
+                animationEl.beginElement();
+            } catch (_) {}
+        }, delayMs);
+    });
+}
+
+function syncSetRowConfirmIcon(setRow, animated = false) {
+    if (!(setRow instanceof HTMLElement)) return;
+    renderSetRowConfirmIcon(setRow.querySelector('.set-row-confirm'), animated);
+}
+
+function cloneExercisesWithoutSetDoneFlags(exercises = []) {
+    const snapshot = JSON.parse(JSON.stringify(Array.isArray(exercises) ? exercises : []));
+    snapshot.forEach((exercise) => {
+        if (!Array.isArray(exercise?.sets)) return;
+        exercise.sets.forEach((set) => {
+            if (set && typeof set === 'object') {
+                delete set.done;
+            }
+        });
+    });
+    return snapshot;
+}
+
+function clearSetDoneFlagsFromExercises(exercises = []) {
+    let changed = false;
+    (Array.isArray(exercises) ? exercises : []).forEach((exercise) => {
+        if (!Array.isArray(exercise?.sets)) return;
+        exercise.sets.forEach((set) => {
+            if (set && typeof set === 'object' && Object.prototype.hasOwnProperty.call(set, 'done')) {
+                delete set.done;
+                changed = true;
+            }
+        });
+    });
+    return changed;
+}
+
+function queueProgramSetDoneStateSave(programId, exercises) {
+    if (!programId || !Array.isArray(exercises)) return;
+    queueProgramExercisesSave(programId, exercises, {
+        delayMs: 0,
+        errorMessage: 'Не удалось сохранить отметку подхода'
+    });
+}
+
+function createSetRowArrow() {
+    const setArrow = createElement('span', 'set-row-arrow');
+    setArrow.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" style="transform: rotate(180deg);"><title>Arrow-drop-right-line SVG Icon</title><path fill="currentColor" d="M12.172 12L9.343 9.173l1.415-1.414L15 12l-4.242 4.242l-1.415-1.414z"></path></svg>';
+    return setArrow;
+}
+
+function enableSwipeDone(setRow, setsArg, options = {}) {
     const syncSets = Array.isArray(setsArg) ? setsArg : [setsArg];
     let startX = 0;
     let startY = 0;
@@ -7552,6 +8119,8 @@ function enableSwipeDone(setRow, setsArg) {
             const newDone = !syncSets[0].done;
             syncSets.forEach((s) => { s.done = newDone; });
             setRow.classList.toggle("done", newDone);
+            syncSetRowConfirmIcon(setRow, newDone);
+            queueProgramSetDoneStateSave(options.programId, options.exercises);
         }
 
         setRow.style.transform = "translateX(0)";
@@ -7644,6 +8213,17 @@ exerciseHeader.addEventListener('click', () => {
                 photoBtn.addEventListener('click', (event) => {
                     event.stopPropagation();
                     openMediaFullScreen(exercisePhoto.url, 'photo');
+                });
+                attachMediaLongPressDelete(photoBtn, async () => {
+                    delete exercise.photo;
+                    delete exercise.photoUrl;
+                    queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, {
+                        errorMessage: 'Не удалось сохранить удаление фото упражнения'
+                    });
+                    await deleteUserFirebaseStorageFileByDownloadUrl(exercisePhoto.url);
+                    render();
+                }, {
+                    message: 'Удалить фото упражнения?'
                 });
                 exerciseTitleParts.push(photoBtn);
             }
@@ -7785,7 +8365,10 @@ exerciseHeader.addEventListener('click', () => {
                     if (groupSets.some((s) => s.done)) {
                         setRow.classList.add('done');
                     }
-                    enableSwipeDone(setRow, groupSets);
+                    enableSwipeDone(setRow, groupSets, {
+                        programId: selectedProgram.id,
+                        exercises: selectedProgram.exercises
+                    });
                     attachSetReorderLongPress({
                         setRow,
                         selectedProgram,
@@ -7818,14 +8401,14 @@ exerciseHeader.addEventListener('click', () => {
                             line.append(treeCell, ordSpan, text);
                             stack.append(line);
                         });
-                        setRow.append(stack);
+                        setRow.append(createSetRowArrow(), stack);
                     } else {
                         const ordLabel = createElement('span', 'set-label', `${approachOrd}.`);
                         const setText = createElement('span', 'set-display');
                         const displayWeight = headSet.weight || '...';
                         const displayReps = headSet.reps || '...';
                         setText.innerHTML = __formatSetDisplayKgReps(displayWeight, displayReps);
-                        setRow.append(ordLabel, setText);
+                        setRow.append(createSetRowArrow(), ordLabel, setText);
                     }
 
                     setRow.addEventListener('click', (e) => {
@@ -7861,7 +8444,9 @@ exerciseHeader.addEventListener('click', () => {
                             render();
                         });
                     });
-                    setRow.append(deleteSetBtn);
+                    const confirmSetBlock = createElement('div', 'set-row-confirm');
+                    renderSetRowConfirmIcon(confirmSetBlock, false);
+                    setRow.append(deleteSetBtn, confirmSetBlock);
 
                     setsContainer.append(setRow);
                     setIndex = gEnd + 1;
@@ -7951,8 +8536,18 @@ exerciseHeader.addEventListener('click', () => {
                             img.style.borderRadius = '5px';
                             img.style.marginRight = '7px';
                             img.style.cursor = 'pointer';
-                            img.onclick = () => openPhotoFullScreen(file.url);
-                            img.addEventListener("click", (e) => e.stopPropagation());
+                            img.addEventListener('click', (e) => {
+                                e.stopPropagation();
+                                openMediaFullScreen(file.url, 'photo');
+                            });
+                            attachMediaLongPressDelete(img, async () => {
+                                const nextMedia = (exercise.media || []).filter((item) => item !== file);
+                                await saveExerciseNote(selectedProgram.id, exercise.id, exercise.note || '', nextMedia);
+                                await deleteUserFirebaseStorageFileByDownloadUrl(file.url);
+                                render();
+                            }, {
+                                message: 'Удалить фото из комментария?'
+                            });
                             mediaContainer.append(img);
                         }
                         if (file.type === 'video') {
@@ -8124,7 +8719,18 @@ if (hasTrainingNote) {
           borderRadius: '5px',
           cursor: 'pointer',
         });
-        img.onclick = () => openPhotoFullScreen(file.url);
+        img.addEventListener('click', (event) => {
+          event.stopPropagation();
+          openMediaFullScreen(file.url, 'photo');
+        });
+        attachMediaLongPressDelete(img, async () => {
+          const nextMedia = (selectedProgram.trainingMedia || []).filter((item) => item !== file);
+          await saveTrainingNote(selectedProgram.id, selectedProgram.trainingNote || '', nextMedia);
+          await deleteUserFirebaseStorageFileByDownloadUrl(file.url);
+          render();
+        }, {
+          message: 'Удалить фото из комментария тренировки?'
+        });
         mediaContainer.append(img);
       } else if (file.type === 'video') {
         const videoThumb = createElement('video');
@@ -8161,15 +8767,15 @@ contentContainer.append(commentWrapper);
   completeTrainingBtn.addEventListener('click', () => {
     openConfirmModal('Завершить и сохранить тренировку в дневник?', async () => {
 
-            // 🔥🔥🔥 ДОБАВЛЯЕМ ОЧИСТКУ DONE ПРЯМО ЗДЕСЬ
-            document.querySelectorAll(".set-row.done").forEach(row => {
-                row.classList.remove("done");
-            });
-            // ?????? END
-
-
-      const exercisesToSave = (selectedProgram.exercises || [])
-        .filter(ex => ex.note || (ex.sets && ex.sets.some(set => set.weight || set.reps)))
+      const exercisesForJournal = cloneExercisesWithoutSetDoneFlags(selectedProgram.exercises || []);
+      const exercisesToSave = exercisesForJournal
+        .filter(ex => {
+          const hasSets = ex.sets && ex.sets.some(set => set.weight || set.reps);
+          const hasDescription = String(ex.description || '').trim() !== '';
+          const hasPhoto = Boolean(normalizeExercisePhoto(ex.photo || ex.photoUrl));
+          const hasMedia = Array.isArray(ex.media) && ex.media.length > 0;
+          return ex.note || hasSets || hasDescription || hasPhoto || hasMedia;
+        })
         .map(ex => ({ ...ex }));
 
       if (exercisesToSave.length === 0 && !selectedProgram.trainingNote) {
@@ -8185,6 +8791,7 @@ contentContainer.append(commentWrapper);
         category: currentCycle ? currentCycle.name : selectedProgram.name,
         cycleName: currentCycle ? currentCycle.name : 'Без цикла',
         comment: selectedProgram.trainingNote || '',
+        trainingMedia: Array.isArray(selectedProgram.trainingMedia) ? selectedProgram.trainingMedia.map((item) => ({ ...item })) : [],
         exercises: exercisesToSave
       };
 
@@ -8199,9 +8806,23 @@ contentContainer.append(commentWrapper);
             })
             .map((record) => record.id)
             .filter(Boolean);
-        replacePlannedTrainingWithCompleted(db, journalCollection, todayStr, trainingRecord, {
+        const completedRecordRef = replacePlannedTrainingWithCompleted(db, journalCollection, todayStr, trainingRecord, {
             plannedRecordIds
         });
+        void attachPendingMediaTargetsByUrls(collectJournalRecordPendingMediaUrls(trainingRecord), {
+            type: 'journal-record-media',
+            docPath: completedRecordRef.path
+        }).then(() => {
+            void schedulePendingMediaUploadFlush();
+        }).catch((error) => {
+            console.warn('[journal-complete-training] pending media target bind failed:', error);
+        });
+        if (clearSetDoneFlagsFromExercises(selectedProgram.exercises)) {
+            queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, {
+                delayMs: 0,
+                errorMessage: 'Не удалось сбросить отметки подходов'
+            });
+        }
         showToast('Тренировка сохранена в дневнике!');
         const legacyOrigin = state.programDetailsOrigin;
         state.programDetailsOrigin = null;
@@ -8236,7 +8857,7 @@ contentContainer.append(commentWrapper);
 
 
 // ✅ Универсальная функция full-screen медиа (фото или видео)
-export function openMediaFullScreen(url, type = 'photo') {
+export function openMediaFullScreen(url, type = 'photo', options = {}) {
     const overlay = document.createElement('div');
     overlay.className = 'media-fullscreen-overlay';
     overlay.style.position = 'fixed';
@@ -8249,6 +8870,20 @@ export function openMediaFullScreen(url, type = 'photo') {
     overlay.style.justifyContent = 'center';
     overlay.style.alignItems = 'center';
     overlay.style.zIndex = '9999';
+
+    const canDelete = Boolean(options.canDelete && typeof options.onDelete === 'function');
+    if (canDelete) {
+        const deleteBtn = document.createElement('button');
+        deleteBtn.type = 'button';
+        deleteBtn.className = 'media-fullscreen-delete-btn';
+        deleteBtn.textContent = options.deleteLabel || 'Удалить';
+        deleteBtn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            overlay.remove();
+            requestMediaDeleteConfirmation(options.deleteMessage || 'Удалить фото?', options.onDelete);
+        });
+        overlay.appendChild(deleteBtn);
+    }
 
     // Если фото
     if (type === 'photo') {
@@ -8309,6 +8944,7 @@ function openAddExerciseModal(program) {
     descriptionInput.placeholder = 'Уточнение';
     const photoPicker = createExercisePhotoPicker();
     let isAddExerciseSaved = false;
+    let isAddExerciseSaving = false;
 
     const closeAddExerciseModal = async () => {
         if (!isAddExerciseSaved) {
@@ -8333,11 +8969,14 @@ function openAddExerciseModal(program) {
     });
 
     saveBtn.addEventListener('click', async () => {
+        if (isAddExerciseSaving) return;
         const name = input.value.trim();
         if (!name) return showToast('Введите название упражнения!');
 
+        isAddExerciseSaving = true;
+        saveBtn.disabled = true;
         const description = descriptionInput.value.trim();
-        const exercisePhoto = photoPicker.getPhoto();
+        const exercisePhoto = await photoPicker.waitForIdle();
         const newExercise = {
             id: Date.now().toString(),
             name,
@@ -8446,6 +9085,7 @@ function openExerciseMenuModal(program, exercise) {
       const overlay = createElement('div', 'modal-overlay');
       const photoPicker = createExercisePhotoPicker(exercise.photo || exercise.photoUrl);
       let isEditExerciseSaved = false;
+      let isEditExerciseSaving = false;
       const closeEditExerciseModal = async () => {
           if (!isEditExerciseSaved) {
               await photoPicker.discardDrafts();
@@ -8484,15 +9124,18 @@ function openExerciseMenuModal(program, exercise) {
       });
 
       save.addEventListener('click', async () => {
+          if (isEditExerciseSaving) return;
           const nextName = nameInput.value.trim();
           if (!nextName) {
               showToast('Введите название');
               return;
           }
 
+          isEditExerciseSaving = true;
+          save.disabled = true;
           exercise.name = nextName;
           exercise.description = descriptionInput.value.trim();
-          const exercisePhoto = photoPicker.getPhoto();
+          const exercisePhoto = await photoPicker.waitForIdle();
           if (exercisePhoto) {
               exercise.photo = exercisePhoto;
           } else {
@@ -8701,6 +9344,7 @@ let dragDX = 0;
 let dragDY = 0;
 let cleanupProgramDetailsTopBarTitleSync = null;
 let cleanupJournalRecordDetailsTopBarTitleSync = null;
+let cleanupProfileCabinetTopBarTitleSync = null;
 
 function cleanupFloatingTimer() {
     if (timerObserver) {
@@ -8721,6 +9365,13 @@ function teardownJournalRecordDetailsTopBarTitleSync() {
         try { cleanupJournalRecordDetailsTopBarTitleSync(); } catch (_) {}
     }
     cleanupJournalRecordDetailsTopBarTitleSync = null;
+}
+
+function teardownProfileCabinetTopBarTitleSync() {
+    if (typeof cleanupProfileCabinetTopBarTitleSync === 'function') {
+        try { cleanupProfileCabinetTopBarTitleSync(); } catch (_) {}
+    }
+    cleanupProfileCabinetTopBarTitleSync = null;
 }
 
 function setupProgramDetailsTopBarTitleSync() {
@@ -10961,7 +11612,7 @@ editBtn.addEventListener('click', () => {
                 if (file.type === 'photo') {
                     const img = createElement('img', 'media-thumb');
                     applyOfflineMediaSource(img, file.url, 'photo');
-                    img.onclick = () => openPhotoFullScreen(file.url);
+                    img.onclick = () => openMediaFullScreen(file.url, 'photo');
                     mediaWrap.append(img);
                 } else {
                     const video = createElement('video', 'media-thumb');
@@ -10979,8 +11630,39 @@ editBtn.addEventListener('click', () => {
     // 🔹 Упражнения
     record.exercises.forEach((exercise, index) => {
         const block = createElement('div', 'exercise-block');
-        const exTitle = createElement('h4', null, `${index + 1}. ${exercise.name}`);
+        const exTitle = createElement('h4', 'journal-exercise-title');
+        exTitle.append(createElement('span', 'journal-exercise-title__number', `${index + 1}.`));
+
+        const exercisePhoto = normalizeExercisePhoto(exercise.photo || exercise.photoUrl);
+        if (exercisePhoto?.url) {
+            const photoBtn = createElement('button', 'journal-exercise-title__photo');
+            photoBtn.type = 'button';
+            const photoImg = createElement('img', 'journal-exercise-title__photo-img');
+            applyOfflineMediaSource(photoImg, exercisePhoto.url, 'photo');
+            photoImg.alt = 'Фото упражнения';
+            photoBtn.append(photoImg);
+            photoBtn.addEventListener('click', (event) => {
+                event.stopPropagation();
+                openMediaFullScreen(exercisePhoto.url, 'photo');
+            });
+            exTitle.append(photoBtn);
+        }
+
+        exTitle.append(createElement('span', 'journal-exercise-title__name', exercise.name || 'Упражнение'));
         block.append(exTitle);
+
+        const exerciseDescription = String(exercise.description || '').trim();
+        if (exerciseDescription) {
+            const titleTextWrap = createElement('span', 'journal-exercise-title__text');
+            const titleName = exTitle.querySelector('.journal-exercise-title__name');
+            if (titleName) {
+                titleName.replaceWith(titleTextWrap);
+                titleTextWrap.append(titleName);
+            } else {
+                exTitle.append(titleTextWrap);
+            }
+            titleTextWrap.append(createElement('span', 'journal-exercise-description', exerciseDescription));
+        }
 
         const sets = createElement('div', 'sets-line');
         const blockRegular = createElement('div', 'sets-line-block sets-line-block--regular');
@@ -11062,7 +11744,7 @@ editBtn.addEventListener('click', () => {
                 if (file.type === 'photo') {
                     const img = createElement('img', 'media-thumb');
                     applyOfflineMediaSource(img, file.url, 'photo');
-                    img.onclick = () => openPhotoFullScreen(file.url);
+                    img.onclick = () => openMediaFullScreen(file.url, 'photo');
                     mediaWrap.append(img);
                 } else {
                     const video = createElement('video', 'media-thumb');
@@ -11247,6 +11929,64 @@ function openFullScreenPhoto(url, name = '') {
     overlay.addEventListener('click', () => overlay.remove());
 
     document.body.appendChild(overlay);
+}
+
+function setupProfileCabinetTopBarTitleSync() {
+    teardownProfileCabinetTopBarTitleSync();
+
+    if (state.currentPage !== 'profile') return;
+
+    const rootScroll = document.getElementById('root');
+    const topBar = document.querySelector('.top-bar.top-bar--profile');
+    const barTitle = topBar?.querySelector('.top-bar-profile-title');
+    const pageTitle = document.querySelector('.profile-cabinet-page > .profile-cabinet-title');
+    if (!rootScroll || !topBar || !barTitle || !pageTitle) return;
+
+    let frameId = 0;
+    const HIDDEN_RATIO_THRESHOLD = 0.3;
+    const EPS = 0.5;
+
+    const update = () => {
+        frameId = 0;
+
+        const topBarRect = topBar.getBoundingClientRect();
+        const titleRect = pageTitle.getBoundingClientRect();
+        const titleHeight = Math.max(1, titleRect.height || 1);
+        const hiddenPx = Math.max(0, topBarRect.bottom - titleRect.top);
+        const hiddenRatio = Math.min(1, hiddenPx / titleHeight);
+        const shouldSwapTitles = hiddenRatio >= HIDDEN_RATIO_THRESHOLD;
+        const shouldShowBorder = hiddenPx > EPS;
+
+        barTitle.style.opacity = shouldSwapTitles ? '1' : '0';
+        pageTitle.style.opacity = shouldSwapTitles ? '0' : '1';
+        topBar.classList.toggle('top-bar-stuck-border', shouldShowBorder);
+    };
+
+    const requestUpdate = () => {
+        if (frameId) return;
+        frameId = window.requestAnimationFrame(update);
+    };
+
+    barTitle.style.opacity = '0';
+    pageTitle.style.opacity = '1';
+    topBar.classList.remove('top-bar-stuck-border');
+
+    rootScroll.addEventListener('scroll', requestUpdate, { passive: true });
+    window.addEventListener('resize', requestUpdate);
+
+    requestUpdate();
+
+    cleanupProfileCabinetTopBarTitleSync = () => {
+        if (frameId) {
+            window.cancelAnimationFrame(frameId);
+            frameId = 0;
+        }
+        rootScroll.removeEventListener('scroll', requestUpdate);
+        window.removeEventListener('resize', requestUpdate);
+        barTitle.style.opacity = '0';
+        pageTitle.style.opacity = '1';
+        topBar.classList.remove('top-bar-stuck-border');
+    };
 }
 
 function sortProgramsForExerciseLibrary(programs = []) {
@@ -11614,7 +12354,7 @@ function openExerciseLibraryPicker(targetProgram) {
                     item.append(createElement('div', 'exercise-library-exercise-item__description', description));
                 }
                 item.addEventListener('click', () => {
-                    pickerState.selectedExerciseId = exercise.id;
+                    pickerState.selectedExerciseId = pickerState.selectedExerciseId === exercise.id ? '' : exercise.id;
                     renderPicker();
                 });
                 list.append(item);
@@ -11985,6 +12725,7 @@ export function renderTopBar() {
     const root = document.getElementById('root');
     teardownProgramDetailsTopBarTitleSync();
     teardownJournalRecordDetailsTopBarTitleSync();
+    teardownProfileCabinetTopBarTitleSync();
     if (oldBar) oldBar.remove();
 
 
@@ -12002,12 +12743,27 @@ export function renderTopBar() {
     if (state.currentPage === 'programDetails') {
         topBar.classList.add('top-bar--program-details');
     }
+    if (state.currentPage === 'profile') {
+        topBar.classList.add('top-bar--profile');
+    }
     if (state.currentPage === 'journal' && state.selectedJournalRecord) {
         topBar.classList.add('top-bar--journal-record-details');
     }
+    if (isSupplementsDetailSubpageActive()) {
+        topBar.classList.add('top-bar--supplements-day-details');
+    }
+    if (state.currentPage === 'support') {
+        topBar.classList.add('top-bar--support');
+    }
+    if (state.currentPage === 'accountSecurity') {
+        topBar.classList.add('top-bar--account-security');
+    }
+    if (state.currentPage === 'reports') {
+        topBar.classList.add('top-bar--reports');
+    }
 
 
- if (state.currentPage === 'supplements' || state.currentPage === 'meal') {
+ if (state.currentPage === 'meal' || (state.currentPage === 'supplements' && !isSupplementsDetailSubpageActive())) {
 
      const wrap = document.createElement('div');
      wrap.className = 'topbar-cycle-btns';
@@ -12087,6 +12843,36 @@ export function renderTopBar() {
 
 
     // ------- СТРЕЛКА НАЗАД (с текстом) -------
+    if (state.currentPage === 'reports') {
+        const wrap = document.createElement('div');
+        wrap.className = 'topbar-cycle-btns reports-topbar-actions';
+
+        const summaryBtn = document.createElement('button');
+        summaryBtn.type = 'button';
+        summaryBtn.className = 'reports-topbar-action reports-topbar-action--summary';
+        summaryBtn.setAttribute('aria-label', 'Сводный отчет');
+        summaryBtn.innerHTML = `
+            <svg xmlns="http://www.w3.org/2000/svg" width="23" height="23" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="currentColor" d="M5 21q-.825 0-1.412-.587T3 19V5q0-.825.588-1.412T5 3h9l5 5v11q0 .825-.587 1.413T17 21zm8-12V5H5v14h12V9zm-6 8h2v-5H7zm4 0h2V7h-2zm4 0h2v-3h-2z"/>
+            </svg>
+        `;
+        summaryBtn.onclick = () => window.openReportsSummaryModal?.();
+
+        const compareBtn = document.createElement('button');
+        compareBtn.type = 'button';
+        compareBtn.className = 'reports-topbar-action reports-topbar-action--compare';
+        compareBtn.setAttribute('aria-label', 'Сравнить отчеты');
+        compareBtn.innerHTML = `
+            <svg xmlns="http://www.w3.org/2000/svg" width="23" height="23" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="currentColor" d="M7 3h2v18H7zm8 0h2v18h-2zM3 7h2v10H3zm16 3h2v4h-2zm-8-4h2v12h-2z"/>
+            </svg>
+        `;
+        compareBtn.onclick = () => window.openReportsCompareModal?.();
+
+        wrap.append(summaryBtn, compareBtn);
+        topBar.appendChild(wrap);
+    }
+
     let showBack = false;
     const backBtn = document.createElement('button');
     backBtn.className = 'top-back-btn';
@@ -12111,6 +12897,18 @@ export function renderTopBar() {
             state.profileOriginPage = null;
             render();
         };
+        showBack = true;
+    }
+
+    if (state.currentPage === 'support') {
+        backBtn.innerHTML = TOPBAR_BACK_ARROW_MARKUP;
+        backBtn.onclick = closeSupportPage;
+        showBack = true;
+    }
+
+    if (state.currentPage === 'accountSecurity') {
+        backBtn.innerHTML = TOPBAR_BACK_ARROW_MARKUP;
+        backBtn.onclick = closeAccountSecurityPage;
         showBack = true;
     }
 
@@ -12144,7 +12942,54 @@ export function renderTopBar() {
         showBack = true;
     }
 
+    if (isSupplementsDetailSubpageActive()) {
+        backBtn.innerHTML = TOPBAR_BACK_ARROW_MARKUP;
+        backBtn.onclick = closeSupplementDayDetailsPage;
+        showBack = true;
+    }
+
     if (showBack) topBar.appendChild(backBtn);
+
+    if (state.currentPage === 'profile') {
+        const barTitle = document.createElement('div');
+        barTitle.className = 'top-bar-profile-title top-bar-program-title';
+        barTitle.textContent = 'Личный кабинет';
+        topBar.appendChild(barTitle);
+
+        const settingsBtn = document.createElement('button');
+        settingsBtn.type = 'button';
+        settingsBtn.className = 'top-profile-settings-btn';
+        settingsBtn.setAttribute('aria-label', 'Настройки');
+        settingsBtn.innerHTML = `
+            <svg xmlns="http://www.w3.org/2000/svg" width="23" height="23" viewBox="0 0 24 24"><title>Settings SVG Icon</title><path fill="currentColor" d="M19.43 12.98q.04-.32.04-.68t-.04-.68l2.11-1.65q.19-.15.24-.38t-.07-.44l-2-3.46q-.12-.22-.345-.31t-.455-.01l-2.49 1q-.55-.42-1.18-.69L14.86 3q-.04-.24-.22-.38T14.22 2h-4q-.24 0-.42.14T9.58 3L9.2 5.68q-.63.27-1.18.69l-2.49-1q-.23-.08-.455.01t-.345.31l-2 3.46q-.12.21-.07.44t.24.38l2.11 1.65q-.04.32-.04.68t.04.68L2.9 14.63q-.19.15-.24.38t.07.44l2 3.46q.12.22.345.31t.455.01l2.49-1q.55.42 1.18.69l.38 2.68q.04.24.22.38t.42.14h4q.24 0 .42-.14t.22-.38l.38-2.68q.63-.27 1.18-.69l2.49 1q.23.08.455-.01t.345-.31l2-3.46q.12-.21.07-.44t-.24-.38zM12.22 15.5q-1.45 0-2.475-1.025T8.72 12t1.025-2.475T12.22 8.5t2.475 1.025T15.72 12t-1.025 2.475T12.22 15.5"/></svg>
+        `;
+        settingsBtn.onclick = openProfileSettingsModal;
+        topBar.appendChild(settingsBtn);
+
+        root.prepend(topBar);
+        setupFloatingTimer(topBar);
+        return;
+    }
+
+    if (state.currentPage === 'support') {
+        const barTitle = document.createElement('div');
+        barTitle.className = 'top-bar-support-title';
+        barTitle.textContent = 'Поддержка';
+        topBar.appendChild(barTitle);
+        root.prepend(topBar);
+        setupFloatingTimer(topBar);
+        return;
+    }
+
+    if (state.currentPage === 'accountSecurity') {
+        const barTitle = document.createElement('div');
+        barTitle.className = 'top-bar-account-security-title top-bar-support-title';
+        barTitle.textContent = 'Безопасность';
+        topBar.appendChild(barTitle);
+        root.prepend(topBar);
+        setupFloatingTimer(topBar);
+        return;
+    }
 
     // ------- ГАМБУРГЕР (ВСЕГДА СПРАВА) -------
     if (state.currentPage === 'programDetails' || (state.currentPage === 'journal' && state.selectedJournalRecord)) {
@@ -12174,6 +13019,12 @@ export function renderTopBar() {
         return;
     }
 
+    if (isSupplementsDetailSubpageActive()) {
+        root.prepend(topBar);
+        setupFloatingTimer(topBar);
+        return;
+    }
+
     const burger = document.createElement('button');
     burger.className = 'top-menu-btn';
     burger.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 15 15"><title>Hamburger-menu SVG Icon</title><path fill="currentColor" fill-rule="evenodd" d="M1.5 3a.5.5 0 0 0 0 1h12a.5.5 0 0 0 0-1zM1 7.5a.5.5 0 0 1 .5-.5h12a.5.5 0 0 1 0 1h-12a.5.5 0 0 1-.5-.5m0 4a.5.5 0 0 1 .5-.5h12a.5.5 0 0 1 0 1h-12a.5.5 0 0 1-.5-.5" clip-rule="evenodd"></path></svg>';
@@ -12189,6 +13040,57 @@ export function renderTopBar() {
 
 // Открытие меню
 // ✅ МЕНЮ ПРИ НАЖАТИИ НА ГАМБУРГЕР
+function openProfileSettingsModal() {
+    const old = document.querySelector('.profile-settings-overlay');
+    if (old) old.remove();
+
+    const overlay = document.createElement('div');
+    overlay.className = 'menu-overlay profile-settings-overlay';
+
+    const modal = document.createElement('div');
+    modal.className = 'menu-modal profile-settings-modal';
+
+    const securityBtn = document.createElement('button');
+    securityBtn.type = 'button';
+    securityBtn.className = 'menu-icon-btn profile-settings-action-btn';
+    securityBtn.title = 'Смена пароля';
+    securityBtn.setAttribute('aria-label', 'Смена пароля');
+    attachPressedClassEffect(securityBtn, 'icon-tile-pressed');
+    securityBtn.innerHTML = `
+        <svg xmlns="http://www.w3.org/2000/svg" width="38" height="38" viewBox="0 0 24 24"><title>Key SVG Icon</title><path fill="currentColor" d="M7 14q-.825 0-1.412-.587T5 12t.588-1.412T7 10t1.413.588T9 12t-.587 1.413T7 14m0 4q-2.5 0-4.25-1.75T1 12t1.75-4.25T7 6q1.675 0 3.038.825T12.2 9H21l3 3l-4.5 4.5l-2-1.5l-2 1.5l-2.125-1.5H12.2q-.8 1.35-2.162 2.175T7 18m0-2q1.4 0 2.463-.85T10.875 13H14l1.45 1.025L17.5 12.5l1.775 1.375L21.15 12l-1-1H10.875q-.35-1.3-1.412-2.15T7 8q-1.65 0-2.825 1.175T3 12t1.175 2.825T7 16"/></svg>
+    `;
+    securityBtn.onclick = () => {
+        overlay.remove();
+        state.accountSecurityOriginPage = 'profile';
+        state.currentPage = 'accountSecurity';
+        render();
+    };
+
+    const supportBtn = document.createElement('button');
+    supportBtn.type = 'button';
+    supportBtn.className = 'menu-icon-btn profile-settings-action-btn';
+    supportBtn.title = 'Написать в поддержку';
+    supportBtn.setAttribute('aria-label', 'Написать в поддержку');
+    attachPressedClassEffect(supportBtn, 'icon-tile-pressed');
+    supportBtn.innerHTML = `
+        <svg xmlns="http://www.w3.org/2000/svg" width="38" height="38" viewBox="0 0 24 24"><title>Mail SVG Icon</title><path fill="currentColor" d="M4 20q-.825 0-1.412-.587T2 18V6q0-.825.588-1.412T4 4h16q.825 0 1.413.588T22 6v12q0 .825-.587 1.413T20 20zm8-7l8-5V6l-8 5l-8-5v2z"/></svg>
+    `;
+    supportBtn.onclick = () => {
+        overlay.remove();
+        state.supportOriginPage = 'profile';
+        state.currentPage = 'support';
+        render();
+    };
+
+    modal.append(securityBtn, supportBtn);
+    overlay.append(modal);
+    document.body.append(overlay);
+
+    overlay.addEventListener('click', (event) => {
+        if (event.target === overlay) overlay.remove();
+    });
+}
+
 function openMenuModal() {
     // удаляем старую модалку если осталась
     const old = document.querySelector('.menu-overlay');
@@ -12356,11 +13258,15 @@ function isSupplementsDetailSubpageActive() {
     return state.currentPage === 'supplements' && Boolean(state.supplementCalendarDetailDate);
 }
 
+function isJournalRecordDetailsViewActive() {
+    return state.currentPage === 'journal' && Boolean(state.selectedJournalRecord);
+}
+
 function shouldShowNativeStatusBarForCurrentView() {
     if (!userId || state.currentMode === null) return false;
 
     if (state.currentPage === 'auth' || state.currentPage === 'modeSelect') return false;
-    if (state.currentPage === 'profile' || state.currentPage === 'journalRecordDetails') return false;
+    if (state.currentPage === 'profile' || state.currentPage === 'support' || state.currentPage === 'accountSecurity' || state.currentPage === 'journalRecordDetails' || isJournalRecordDetailsViewActive()) return false;
     if (state.currentPage === 'meal') {
         if (shouldHideNativeStatusBarForMealView()) return false;
         return !isMealOverlaySubpageActive();
@@ -12375,7 +13281,7 @@ function shouldShowNativeStatusBarForCurrentView() {
 
 function shouldApplyStandaloneTopGapForCurrentView() {
     if (state.currentPage === 'auth' || state.currentPage === 'modeSelect') return true;
-    if (state.currentPage === 'journalRecordDetails') return true;
+    if (state.currentPage === 'support' || state.currentPage === 'accountSecurity' || state.currentPage === 'journalRecordDetails' || isJournalRecordDetailsViewActive()) return true;
     if (shouldHideNativeStatusBarForMealView()) return true;
     if (isMealOverlaySubpageActive()) return true;
     if (isSupplementsTableViewActive()) return true;
@@ -13208,6 +14114,7 @@ export function render() {
 
     root.innerHTML = '';
     root.classList.remove('root-programs-list-contained-scroll');
+    root.classList.remove('root-supplement-day-contained-scroll');
 
     renderTopBar();
     syncTopBarSyncStatusIndicator();
@@ -13238,6 +14145,10 @@ export function render() {
         'root-programs-list-contained-scroll',
         state.currentPage === 'programs' || state.currentPage === 'programsInCycle'
     );
+    root.classList.toggle(
+        'root-supplement-day-contained-scroll',
+        state.currentPage === 'supplements' && isSupplementsDetailSubpageActive()
+    );
 
     if (state.currentPage === 'programs') {
         renderCyclesPage();
@@ -13255,6 +14166,11 @@ export function render() {
         renderMealPage();
     } else if (state.currentPage === 'profile') {
         renderProfilePage();
+        setupProfileCabinetTopBarTitleSync();
+    } else if (state.currentPage === 'support') {
+        renderSupportPage();
+    } else if (state.currentPage === 'accountSecurity') {
+        renderAccountSecurityPage();
     } else if (state.currentPage === 'reports') {
         renderReportsPage();
     } else if (state.currentPage === 'cycleReport') {
@@ -13336,6 +14252,7 @@ window.hideStatusBarEverywhere = hideStatusBarEverywhere;
 let isLoginMode = true;
 const authToggleBtn = document.getElementById('auth-toggle-btn');
 const authLoginBtn = document.getElementById('auth-login-btn');
+const authForgotPasswordBtn = document.getElementById('auth-forgot-password-btn');
 const authScreenEl = document.getElementById('auth-screen');
 const AUTH_LOGIN_FIELD_IDS = ['auth-email', 'auth-password'];
 const AUTH_REGISTER_FIELD_IDS = ['auth-first-name', 'auth-last-name', 'auth-patronymic', 'auth-birth-date', 'auth-email', 'auth-password'];
@@ -13362,6 +14279,10 @@ function setAuthSubmitPendingState(isPending) {
 
     if (authToggleBtn) {
         authToggleBtn.disabled = isAuthSubmitPending;
+    }
+
+    if (authForgotPasswordBtn) {
+        authForgotPasswordBtn.disabled = isAuthSubmitPending;
     }
 }
 
@@ -13407,6 +14328,92 @@ function updateAuthKeyboardHints() {
             field.setAttribute('spellcheck', 'false');
         }
     });
+}
+
+function openPasswordResetModal(initialEmail = '') {
+    const old = document.querySelector('.password-reset-overlay');
+    if (old) old.remove();
+
+    const overlay = createElement('div', 'modal-overlay-cicle modal-overlay-cicle--sheet password-reset-overlay');
+    const modal = createElement('div', 'modal-cicle password-reset-modal');
+    const title = createElement('h3', 'modal-cicle__title', 'Восстановление пароля');
+    const hint = createElement(
+        'p',
+        'modal-cicle__hint muted',
+        'Укажите email аккаунта. Если аккаунт существует, Firebase отправит письмо со ссылкой для смены пароля.'
+    );
+    const emailInput = createElement('input', 'modal-input password-reset-input');
+    emailInput.type = 'email';
+    emailInput.placeholder = 'you@example.com';
+    emailInput.autocomplete = 'email';
+    emailInput.value = normalizeAuthEmail(initialEmail);
+    emailInput.setAttribute('autocapitalize', 'none');
+    emailInput.setAttribute('autocorrect', 'off');
+    emailInput.setAttribute('spellcheck', 'false');
+
+    const controls = createElement('div', 'modal-controls password-reset-controls');
+    const cancelBtn = createElement('button', 'btn btn-outline modal-button-press-ready', 'Отмена');
+    const sendBtn = createElement('button', 'btn btn-primary modal-button-press-ready', 'Отправить письмо');
+    cancelBtn.type = 'button';
+    sendBtn.type = 'button';
+
+    const close = () => overlay.remove();
+    cancelBtn.addEventListener('click', close);
+    overlay.addEventListener('click', (event) => {
+        if (event.target === overlay) close();
+    });
+    modal.addEventListener('click', (event) => event.stopPropagation());
+
+    const setPending = (pending) => {
+        sendBtn.disabled = Boolean(pending);
+        cancelBtn.disabled = Boolean(pending);
+        sendBtn.textContent = pending ? 'Отправляю...' : 'Отправить письмо';
+        sendBtn.setAttribute('aria-busy', pending ? 'true' : 'false');
+    };
+
+    const submit = async () => {
+        const email = normalizeAuthEmail(emailInput.value);
+        if (!email) {
+            showToast('Укажите email');
+            emailInput.focus();
+            return;
+        }
+        if (isOfflineModeActive()) {
+            showToast('Для восстановления пароля нужен интернет');
+            return;
+        }
+
+        setPending(true);
+        try {
+            await sendPasswordResetLink(email);
+            showToast('Если аккаунт с таким email существует, письмо отправлено');
+            close();
+        } catch (error) {
+            console.error('[auth] password reset failed:', error);
+            if (error?.code === 'auth/user-not-found') {
+                showToast('Если аккаунт с таким email существует, письмо отправлено');
+                close();
+                return;
+            }
+            showToast(getAuthActionErrorMessage(error, 'Не удалось отправить письмо'));
+            setPending(false);
+        }
+    };
+
+    sendBtn.addEventListener('click', () => {
+        void submit();
+    });
+    emailInput.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter') return;
+        event.preventDefault();
+        void submit();
+    });
+
+    controls.append(cancelBtn, sendBtn);
+    modal.append(title, hint, emailInput, controls);
+    overlay.append(modal);
+    document.body.append(overlay);
+    setTimeout(() => emailInput.focus(), 60);
 }
 
 async function submitEmailPasswordLogin(email, password) {
@@ -13563,6 +14570,12 @@ if (authToggleBtn && authLoginBtn) {
         event.preventDefault();
         if (isAuthSubmitPending) return;
         void handleAuthSubmitWithPending();
+    });
+
+    authForgotPasswordBtn?.addEventListener('click', (event) => {
+        event.preventDefault();
+        if (isAuthSubmitPending) return;
+        openPasswordResetModal(document.getElementById('auth-email')?.value || '');
     });
 
     authScreenEl?.addEventListener('pointerdown', (event) => {

@@ -4,6 +4,10 @@ import {
     updateReport
 } from '../offline/repositories/reports-repository.js';
 import {
+    attachSwipeRow,
+    closeSwipeRowVisual
+} from '../swipe-engine.js';
+import {
     getTodayDateString,
     getReportsCollection,
     ensureCycleSelected,
@@ -46,10 +50,518 @@ function cleanupReportPhotoUrls(urls) {
         .forEach(cleanupReportPhotoUrl);
 }
 
+const REPORTS_WEEKDAY_SHORT_NAMES = ['Вс', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'];
+const REPORTS_MONTH_SHORT_NAMES = ['янв', 'фев', 'мар', 'апр', 'май', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
+const REPORTS_SWIPE_RIGHT = 164;
+
+let cleanupReportsTopBarBorder = null;
+
+function parseReportDate(dateStr) {
+    if (typeof dateStr !== 'string' || !dateStr.trim()) return new Date(0);
+    const value = dateStr.trim();
+
+    if (/^\d{2}\.\d{2}\.\d{4}$/.test(value)) {
+        const [day, month, year] = value.split('.').map(Number);
+        return new Date(year, month - 1, day);
+    }
+
+    if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+        const [year, month, day] = value.split('-').map(Number);
+        return new Date(year, month - 1, day);
+    }
+
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? new Date(0) : parsed;
+}
+
+function formatReportIsoDateFromDate(date) {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+}
+
+function formatReportIsoDate(dateStr) {
+    const date = parseReportDate(dateStr);
+    if (!Number.isFinite(date.getTime()) || date.getTime() === 0) {
+        return formatReportIsoDateFromDate(parseReportDate(getTodayDateString()));
+    }
+    return formatReportIsoDateFromDate(date);
+}
+
+function formatReportHumanDateFromIso(isoDate) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(isoDate || ''))) return getTodayDateString();
+    const [year, month, day] = isoDate.split('-');
+    return `${day}.${month}.${year}`;
+}
+
+function getSortedReports() {
+    return [...(Array.isArray(state.reports) ? state.reports : [])]
+        .sort((a, b) => parseReportDate(b?.date) - parseReportDate(a?.date));
+}
+
+function getReportDateParts(report) {
+    const date = parseReportDate(report?.date);
+    if (!Number.isFinite(date.getTime()) || date.getTime() === 0) {
+        return { day: '--', weekday: '', month: '' };
+    }
+
+    return {
+        day: String(date.getDate()).padStart(2, '0'),
+        weekday: REPORTS_WEEKDAY_SHORT_NAMES[date.getDay()],
+        month: REPORTS_MONTH_SHORT_NAMES[date.getMonth()]
+    };
+}
+
+function findReportWeightMetric(report) {
+    const metrics = Array.isArray(report?.metrics) ? report.metrics : [];
+    return metrics.find(metric => /вес|weight/i.test(String(metric?.name || ''))) || null;
+}
+
+function formatReportWeight(report) {
+    const weight = findReportWeightMetric(report);
+    if (!weight?.value) return '—';
+    return String(weight.value).trim();
+}
+
+function getReportMetricSummary(report) {
+    const metrics = Array.isArray(report?.metrics) ? report.metrics : [];
+    const weightMetric = findReportWeightMetric(report);
+    return metrics
+        .filter(metric => metric && metric !== weightMetric && metric.name && metric.value)
+        .slice(0, 3);
+}
+
+function createReportIconMarkup(type) {
+    if (type === 'summary') {
+        return `
+            <svg xmlns="http://www.w3.org/2000/svg" width="23" height="23" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="currentColor" d="M5 21q-.825 0-1.412-.587T3 19V5q0-.825.588-1.412T5 3h9l5 5v11q0 .825-.587 1.413T17 21zm8-12V5H5v14h12V9zm-6 8h2v-5H7zm4 0h2V7h-2zm4 0h2v-3h-2z"/>
+            </svg>
+        `;
+    }
+
+    if (type === 'compare') {
+        return `
+            <svg xmlns="http://www.w3.org/2000/svg" width="23" height="23" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="currentColor" d="M7 3h2v18H7zm8 0h2v18h-2zM3 7h2v10H3zm16 3h2v4h-2zm-8-4h2v12h-2z"/>
+            </svg>
+        `;
+    }
+
+    if (type === 'duplicate') {
+        return `
+            <svg xmlns="http://www.w3.org/2000/svg" width="23" height="23" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="currentColor" d="M7 7V5q0-.825.588-1.412T9 3h10q.825 0 1.413.588T21 5v10q0 .825-.587 1.413T19 17h-2v2q0 .825-.587 1.413T15 21H5q-.825 0-1.412-.587T3 19V9q0-.825.588-1.412T5 7zm2 0h6q.825 0 1.413.588T17 9v6h2V5H9zm-4 2v10h10V9z"/>
+            </svg>
+        `;
+    }
+
+    if (type === 'edit') {
+        return `
+            <svg xmlns="http://www.w3.org/2000/svg" width="23" height="23" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="currentColor" d="M5 19h1.4l9.625-9.625l-1.4-1.4L5 17.6zm-2 2v-4.25L16.025 3.75q.3-.275.663-.425T17.45 3t.775.15t.65.45l1.375 1.4q.3.275.438.65t.137.75q0 .4-.137.763t-.438.662L7.25 21zm12.3-12.3l-.675-.725l1.4 1.4z"/>
+            </svg>
+        `;
+    }
+
+    return `
+        <svg xmlns="http://www.w3.org/2000/svg" width="23" height="23" viewBox="0 0 24 24" aria-hidden="true">
+            <path fill="currentColor" d="M7 21q-.825 0-1.412-.587T5 19V6H4V4h5V3h6v1h5v2h-1v13q0 .825-.587 1.413T17 21zm2-4h2V8H9zm4 0h2V8h-2z"/>
+        </svg>
+    `;
+}
+
+function setupReportsTopBarBorder() {
+    if (typeof cleanupReportsTopBarBorder === 'function') {
+        cleanupReportsTopBarBorder();
+    }
+
+    const root = document.getElementById('root');
+    const topBar = document.querySelector('.top-bar');
+    if (!root || !topBar) return;
+
+    const update = () => {
+        if (state.currentPage !== 'reports') return;
+        topBar.classList.toggle('top-bar-stuck-border', root.scrollTop > 1);
+    };
+
+    root.addEventListener('scroll', update, { passive: true });
+    requestAnimationFrame(update);
+
+    cleanupReportsTopBarBorder = () => {
+        root.removeEventListener('scroll', update);
+        topBar.classList.remove('top-bar-stuck-border');
+    };
+}
+
+function createReportPhotoThumb(photo, index, options = {}) {
+    const btn = createElement('button', `report-photo-thumb${photo?.url ? '' : ' report-photo-thumb--empty'}`);
+    btn.type = 'button';
+    btn.setAttribute('aria-label', photo?.url ? `Фото ${index + 1}` : 'Нет фото');
+
+    if (photo?.url) {
+        const img = createElement('img');
+        applyOfflineMediaSource(img, photo.url, 'photo');
+        img.alt = photo.name || `Фото ${index + 1}`;
+        btn.append(img);
+        btn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            openReportPhotoViewer(photo.url, {
+                title: photo.name || `Фото ${index + 1}`,
+                canDelete: Boolean(options.canDelete),
+                onDelete: options.onDelete
+            });
+        });
+    } else {
+        btn.innerHTML = '<span></span>';
+    }
+
+    return btn;
+}
+
+function requestDeleteReport(report) {
+    openConfirmModal('Удалить этот отчет?', () => {
+        deleteReport(report.id);
+    });
+}
+
+function createReportCard(report) {
+    const swipeRoot = createElement('div', 'report-swipe');
+    swipeRoot.dataset.reportId = report.id || '';
+
+    const actions = createElement('div', 'report-swipe-actions swipe-actions right');
+
+    const duplicateSlot = createElement('div', 'report-swipe-action-slot report-swipe-action-slot--duplicate');
+    const duplicateBtn = createElement('button', 'action-btn action-plan report-action-duplicate');
+    duplicateBtn.type = 'button';
+    duplicateBtn.setAttribute('aria-label', 'Дублировать отчет');
+    duplicateBtn.innerHTML = `<span class="action-plan-text">${createReportIconMarkup('duplicate')}</span>`;
+    duplicateBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        closeSwipeRowVisual(swipeRoot);
+        openProgressReportModal(report, true);
+    });
+    duplicateSlot.append(duplicateBtn);
+
+    const deleteSlot = createElement('div', 'report-swipe-action-slot report-swipe-action-slot--delete');
+    const deleteBtn = createElement('button', 'action-btn action-delete report-action-delete');
+    deleteBtn.type = 'button';
+    deleteBtn.setAttribute('aria-label', 'Удалить отчет');
+    deleteBtn.innerHTML = createReportIconMarkup('delete');
+    deleteBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        closeSwipeRowVisual(swipeRoot);
+        requestDeleteReport(report);
+    });
+    deleteSlot.append(deleteBtn);
+    actions.append(duplicateSlot, deleteSlot);
+
+    const content = createElement('div', 'report-swipe-content swipe-content');
+    const row = createElement('div', 'report-summary-row');
+    const dateParts = getReportDateParts(report);
+
+    const dateBlock = createElement('button', 'report-summary-date');
+    dateBlock.type = 'button';
+    dateBlock.innerHTML = `
+        <span class="report-summary-date__day">${dateParts.day}</span>
+        <span class="report-summary-date__weekday">${dateParts.weekday}</span>
+        <span class="report-summary-date__month">${dateParts.month}</span>
+    `;
+
+    const card = createElement('div', 'report-summary-card');
+    const weight = formatReportWeight(report);
+    const metricSummary = getReportMetricSummary(report);
+    const photos = Array.isArray(report?.photos) ? report.photos : [];
+    const comment = String(report?.comment || '').trim();
+
+    const metricsMarkup = metricSummary.length
+        ? metricSummary.map(metric => `
+            <span class="report-summary-metric">
+                <span>${metric.name}</span>
+                <strong>${metric.value}</strong>
+            </span>
+        `).join('')
+        : '<span class="report-summary-muted">замеры не добавлены</span>';
+
+    card.innerHTML = `
+        <div class="report-summary-card__main">
+            <div class="report-summary-weight">
+                <span>Вес</span>
+                <strong>${weight}</strong>
+            </div>
+            <div class="report-summary-metrics">${metricsMarkup}</div>
+        </div>
+        <div class="report-summary-card__photos"></div>
+        ${comment ? `<div class="report-summary-comment">${comment.length > 74 ? `${comment.slice(0, 74)}...` : comment}</div>` : ''}
+    `;
+
+    const thumbs = card.querySelector('.report-summary-card__photos');
+    for (let i = 0; i < 4; i += 1) {
+        thumbs.append(createReportPhotoThumb(photos[i], i));
+    }
+
+    row.append(dateBlock, card);
+    content.append(row, actions);
+    swipeRoot.append(content);
+
+    attachSwipeRow({
+        swipeRoot,
+        contentEl: content,
+        maxSwipe: REPORTS_SWIPE_RIGHT,
+        rootSelectorForSameType: '.report-swipe',
+        onPureTap: (event) => {
+            if (event.target?.closest?.('.report-photo-thumb, .action-btn')) return;
+            openReportDetailsModal(report);
+        },
+        pureTapIf: () => true
+    });
+
+    return swipeRoot;
+}
+
+function createNewReportRow() {
+    const row = createElement('div', 'report-summary-row report-summary-row--new');
+    const spacer = createElement('div', 'report-summary-date report-summary-date--placeholder');
+    const btn = createElement('button', 'report-summary-card report-summary-card--new');
+    btn.type = 'button';
+    btn.innerHTML = `
+        <span class="report-summary-card--new__plus">+</span>
+        <span class="report-summary-card--new__text">Новый отчет</span>
+    `;
+    btn.addEventListener('click', () => openProgressReportModal());
+    row.append(spacer, btn);
+    return row;
+}
+
+function bindReportLongPress(element, onLongPress, delay = 560) {
+    if (!(element instanceof HTMLElement) || typeof onLongPress !== 'function') return;
+
+    let timer = null;
+    let startX = 0;
+    let startY = 0;
+    let fired = false;
+
+    const clear = () => {
+        if (timer) window.clearTimeout(timer);
+        timer = null;
+    };
+
+    element.addEventListener('pointerdown', (event) => {
+        if (event.button != null && event.button !== 0) return;
+        fired = false;
+        startX = event.clientX;
+        startY = event.clientY;
+        clear();
+        timer = window.setTimeout(() => {
+            fired = true;
+            element.dataset.reportLongPressFired = '1';
+            onLongPress(event);
+        }, delay);
+    });
+
+    element.addEventListener('pointermove', (event) => {
+        if (!timer) return;
+        if (Math.abs(event.clientX - startX) > 10 || Math.abs(event.clientY - startY) > 10) {
+            clear();
+        }
+    });
+
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach(type => {
+        element.addEventListener(type, clear);
+    });
+
+    element.addEventListener('click', (event) => {
+        if (!fired && element.dataset.reportLongPressFired !== '1') return;
+        event.preventDefault();
+        event.stopPropagation();
+        element.dataset.reportLongPressFired = '0';
+        fired = false;
+    }, true);
+
+    element.addEventListener('contextmenu', (event) => event.preventDefault());
+}
+
+function openReportPhotoViewer(url, options = {}) {
+    const normalizedUrl = normalizeReportPhotoUrl(url);
+    if (!normalizedUrl) return;
+
+    const overlay = createElement('div', 'report-photo-viewer');
+    const img = createElement('img', 'report-photo-viewer__image');
+    applyOfflineMediaSource(img, normalizedUrl, 'photo');
+    img.alt = options.title || 'Фото отчета';
+
+    const closeBtn = createElement('button', 'report-photo-viewer__close');
+    closeBtn.type = 'button';
+    closeBtn.setAttribute('aria-label', 'Закрыть');
+    closeBtn.textContent = '×';
+
+    closeBtn.addEventListener('click', () => overlay.remove());
+    overlay.addEventListener('click', (event) => {
+        if (event.target === overlay) overlay.remove();
+    });
+
+    overlay.append(img, closeBtn);
+
+    if (options.canDelete && typeof options.onDelete === 'function') {
+        const deleteBtn = createElement('button', 'report-photo-viewer__delete');
+        deleteBtn.type = 'button';
+        deleteBtn.textContent = 'Удалить';
+        deleteBtn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            options.onDelete(() => overlay.remove());
+        });
+        overlay.append(deleteBtn);
+    }
+
+    document.body.append(overlay);
+}
+
+function removeReportPhotoWithConfirm(report, photoIndex, afterDelete = null) {
+    const photos = Array.isArray(report?.photos) ? report.photos : [];
+    const photo = photos[photoIndex];
+    const url = normalizeReportPhotoUrl(photo?.url);
+    if (!report?.id || !url) return;
+
+    openConfirmModal('Удалить фото из отчета?', async () => {
+        const nextReport = {
+            ...report,
+            photos: photos.filter((_, index) => index !== photoIndex)
+        };
+
+        const saved = await saveProgressReport(nextReport, report.id);
+        if (!saved) return;
+
+        cleanupReportPhotoUrl(url);
+        if (typeof afterDelete === 'function') afterDelete();
+        render();
+    });
+}
+
+function openReportDetailsModal(report) {
+    const latestReport = (Array.isArray(state.reports) ? state.reports : [])
+        .find(item => item?.id === report?.id) || report;
+
+    const overlay = createElement('div', 'modal-overlay report-details-overlay');
+    overlay.classList.add('active');
+
+    const modal = createElement('div', 'report-details-modal');
+    const header = createElement('div', 'report-details-header');
+    const titleWrap = createElement('div', 'report-details-title-wrap');
+    titleWrap.innerHTML = `
+        <div class="report-details-kicker">Отчет</div>
+        <div class="report-details-title">${latestReport?.date || 'Без даты'}</div>
+    `;
+
+    const editBtn = createElement('button', 'report-details-edit-btn');
+    editBtn.type = 'button';
+    editBtn.setAttribute('aria-label', 'Редактировать отчет');
+    editBtn.innerHTML = createReportIconMarkup('edit');
+    editBtn.addEventListener('click', () => {
+        overlay.remove();
+        openProgressReportModal(latestReport);
+    });
+
+    header.append(titleWrap, editBtn);
+
+    const body = createElement('div', 'report-details-body');
+    const weight = formatReportWeight(latestReport);
+    const metrics = Array.isArray(latestReport?.metrics) ? latestReport.metrics : [];
+    const photos = Array.isArray(latestReport?.photos) ? latestReport.photos : [];
+    const comment = String(latestReport?.comment || '').trim();
+
+    const weightCard = createElement('div', 'report-details-weight-card');
+    weightCard.innerHTML = `
+        <span>Вес</span>
+        <strong>${weight}</strong>
+    `;
+    body.append(weightCard);
+
+    if (photos.length) {
+        const photosGrid = createElement('div', 'report-details-photos');
+        photos.forEach((photo, index) => {
+            if (!photo?.url) return;
+            photosGrid.append(createReportPhotoThumb(photo, index));
+        });
+        body.append(photosGrid);
+    }
+
+    const metricsBlock = createElement('div', 'report-details-section');
+    metricsBlock.innerHTML = '<h4>Данные</h4>';
+    const metricsList = createElement('div', 'report-details-metrics');
+    if (metrics.length) {
+        metrics.forEach(metric => {
+            if (!metric?.name && !metric?.value) return;
+            const row = createElement('div', 'report-details-metric-row');
+            row.innerHTML = `<span>${metric.name || 'Параметр'}</span><strong>${metric.value || '—'}</strong>`;
+            metricsList.append(row);
+        });
+    } else {
+        metricsList.append(createElement('div', 'report-summary-muted', 'Замеры не добавлены'));
+    }
+    metricsBlock.append(metricsList);
+    body.append(metricsBlock);
+
+    if (comment) {
+        const commentBlock = createElement('div', 'report-details-section report-details-comment');
+        commentBlock.innerHTML = `<h4>Комментарий</h4><p>${comment}</p>`;
+        body.append(commentBlock);
+    }
+
+    const closeBtn = createElement('button', 'report-details-close-btn btn btn-secondary', 'Закрыть');
+    closeBtn.type = 'button';
+    closeBtn.addEventListener('click', () => overlay.remove());
+
+    modal.append(header, body, closeBtn);
+    overlay.append(modal);
+    overlay.addEventListener('click', (event) => {
+        if (event.target === overlay) overlay.remove();
+    });
+
+    document.body.append(overlay);
+}
+
 // =================================================================
 // 🌟 НОВАЯ ФУНКЦИЯ: РЕНДЕР СТРАНИЦЫ ОТЧЕТОВ (ИСПРАВЛЕНО)
 // =================================================================
+// =================================================================
+// Рендер страницы отчетов
+// =================================================================
 export function renderReportsPage() {
+    const root = document.getElementById('root');
+    if (!ensureCycleSelected(render)) return;
+
+    const contentContainer = createElement('div', 'reports-page');
+    const selectedCycle = state.cycles?.find(c => c.id === state.selectedCycleId);
+
+    if (!selectedCycle) {
+        contentContainer.appendChild(createElement('h3', 'reports-page-title', 'Отчеты'));
+        contentContainer.appendChild(createElement('div', 'muted reports-empty-state', 'Выберите цикл на вкладке "Тренировки", чтобы создавать отчеты.'));
+        root.appendChild(contentContainer);
+        const nav = document.querySelector('.navigation');
+        if (nav) nav.style.display = 'flex';
+        return;
+    }
+
+    contentContainer.appendChild(createElement('h3', 'reports-page-title', `Отчеты: ${selectedCycle.name}`));
+
+    const reportsList = createElement('div', 'reports-list');
+    const reports = getSortedReports();
+
+    if (!reports.length) {
+        reportsList.append(createElement('div', 'reports-empty-state', 'Пока нет сохраненных отчетов.'));
+    }
+
+    reports.forEach(report => reportsList.append(createReportCard(report)));
+    reportsList.append(createNewReportRow());
+
+    contentContainer.appendChild(reportsList);
+    root.appendChild(contentContainer);
+    setupReportsTopBarBorder();
+}
+
+// Старый рендер оставлен как fallback для сравнения, но больше не используется.
+function renderReportsPageLegacy() {
     const root = document.getElementById('root');
     if (!ensureCycleSelected(render)) return;
 
@@ -409,7 +921,75 @@ export function renderReportsPage() {
 // ======================================================================
 // 🌟 Модалка выбора периода для сводного отчета
 // ======================================================================
-function openReportsSummaryModal() {
+export function openReportsSummaryModal() {
+    const overlay = createElement('div', 'modal-overlay reports-period-overlay');
+    overlay.classList.add('active');
+
+    const modal = createElement('div', 'modal-content reports-period-modal');
+    const title = createElement('div', 'reports-period-title', 'Сводный отчет');
+    const subtitle = createElement('div', 'reports-period-subtitle', 'Выберите период, за который нужно собрать таблицу замеров.');
+
+    let fromDate = getSortedReports().at(-1)?.date || getTodayDateString();
+    let toDate = getSortedReports()[0]?.date || getTodayDateString();
+
+    const fields = createElement('div', 'reports-period-fields');
+    const fromBtn = createElement('button', 'reports-period-date-btn');
+    const toBtn = createElement('button', 'reports-period-date-btn');
+    fromBtn.type = 'button';
+    toBtn.type = 'button';
+
+    const syncLabels = () => {
+        fromBtn.innerHTML = `<span>С даты</span><strong>${fromDate}</strong>`;
+        toBtn.innerHTML = `<span>По дату</span><strong>${toDate}</strong>`;
+    };
+
+    fromBtn.addEventListener('click', () => {
+        openDateModal(fromDate, (newDate) => {
+            if (!newDate) return;
+            fromDate = formatReportHumanDateFromIso(newDate);
+            syncLabels();
+        });
+    });
+
+    toBtn.addEventListener('click', () => {
+        openDateModal(toDate, (newDate) => {
+            if (!newDate) return;
+            toDate = formatReportHumanDateFromIso(newDate);
+            syncLabels();
+        });
+    });
+
+    syncLabels();
+    fields.append(fromBtn, toBtn);
+
+    const controls = createElement('div', 'modal-controls reports-period-controls');
+    const cancelBtn = createElement('button', 'btn btn-secondary', 'Отмена');
+    const showBtn = createElement('button', 'btn btn-primary', 'Сформировать');
+    cancelBtn.type = 'button';
+    showBtn.type = 'button';
+
+    cancelBtn.addEventListener('click', () => overlay.remove());
+    showBtn.addEventListener('click', () => {
+        const fromIso = formatReportIsoDate(fromDate);
+        const toIso = formatReportIsoDate(toDate);
+        if (parseReportDate(fromIso) > parseReportDate(toIso)) {
+            showToast('Дата начала не может быть позже даты окончания', 'error');
+            return;
+        }
+        overlay.remove();
+        renderReportsSummaryPage(fromIso, toIso);
+    });
+
+    controls.append(cancelBtn, showBtn);
+    modal.append(title, subtitle, fields, controls);
+    overlay.append(modal);
+    overlay.addEventListener('click', (event) => {
+        if (event.target === overlay) overlay.remove();
+    });
+    document.body.append(overlay);
+}
+
+function openReportsSummaryModalLegacy() {
     const overlay = createElement('div', 'modal-overlay');
     overlay.classList.add('active');
 
@@ -559,9 +1139,9 @@ function renderReportsSummaryPage(startDate, endDate) {
 
 
 // --- Модальное окно сравнения с выбором фото ---
-function openCompareModal() {
+export function openCompareModal() {
     if (!state.reports || state.reports.length < 2) {
-        alert('Нужно минимум 2 отчета для сравнения');
+        showToast('Для сравнения нужно минимум 2 отчета');
         return;
     }
 
@@ -576,6 +1156,8 @@ function openCompareModal() {
     overlay.style.justifyContent = 'center';
     overlay.style.alignItems = 'center';
     overlay.style.zIndex = '1000';
+    overlay.className = 'modal-overlay reports-compare-overlay active';
+    overlay.removeAttribute('style');
     overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove(); });
 
     const modal = createElement('div');
@@ -588,6 +1170,8 @@ function openCompareModal() {
     modal.style.display = 'flex';
     modal.style.flexDirection = 'column';
     modal.style.gap = '10px';
+    modal.className = 'modal-content reports-compare-modal';
+    modal.removeAttribute('style');
 
     modal.appendChild(createElement('h4', null, 'Что сравнивать?'));
 
@@ -673,7 +1257,10 @@ function openCompareModal() {
         const numBefore = photoBefore.value;
         const numAfter = photoAfter.value;
 
-        if (idBefore === idAfter && numBefore === numAfter) { alert('Выберите разные фото'); return; }
+        if (idBefore === idAfter && numBefore === numAfter) {
+            showToast('Выберите разные фото');
+            return;
+        }
 
         if (selectType.value === 'photos') {
             showComparePhotos(idBefore, idAfter, numBefore, numAfter);
@@ -858,6 +1445,28 @@ function renderPhotoControls(photos, container, reportId, options = {}) {
         const deleteBtn = createElement('button', 'btn btn-delete-photo');
         deleteBtn.innerHTML = '?';
 
+        const requestDeletePhoto = (afterDelete = null) => {
+            const url = normalizeReportPhotoUrl(photo.url);
+            openConfirmModal('Удалить фото?', () => {
+                if (url) {
+                    if (options.initialPhotoUrls?.has(url)) {
+                        options.removedInitialPhotoUrls?.add(url);
+                    } else {
+                        cleanupReportPhotoUrl(url);
+                    }
+                }
+                photos.splice(index, 1);
+                if (typeof afterDelete === 'function') afterDelete();
+                renderPhotoControls(photos, container, reportId, options);
+            });
+        };
+
+        deleteBtn.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            requestDeletePhoto();
+        }, true);
+
 
         deleteBtn.addEventListener('click', () => {
             if (!confirm('Вы уверены, что хотите удалить это фото?')) return;
@@ -874,6 +1483,17 @@ function renderPhotoControls(photos, container, reportId, options = {}) {
         });
 
         // Клик по превью — открытие полного фото
+        preview.addEventListener('click', (event) => {
+            if (event.target?.closest?.('.btn-delete-photo')) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            openReportPhotoViewer(photo.url, {
+                title: photo.name,
+                canDelete: true,
+                onDelete: requestDeletePhoto
+            });
+        }, true);
+        bindReportLongPress(preview, () => requestDeletePhoto());
         preview.addEventListener('click', () => openPhotoFullScreen(photo.url, photo.name));
 
         preview.append(deleteBtn);
@@ -1013,4 +1633,7 @@ function deleteReport(reportId) {
         showToast('Не удалось удалить отчет.');
     }
 }
+
+window.openReportsSummaryModal = openReportsSummaryModal;
+window.openReportsCompareModal = openCompareModal;
 
