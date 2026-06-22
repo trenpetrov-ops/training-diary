@@ -506,6 +506,7 @@ export function syncBottomNavAfterRender(currentPage) {
         currentPage === 'profile' ||
         currentPage === 'support' ||
         currentPage === 'accountSecurity' ||
+        (currentPage === 'reports' && ['form', 'details'].includes(String(window.state?.reportsView || 'list'))) ||
         (currentPage === 'supplements' && Boolean(window.state?.supplementCalendarDetailDate)) ||
         currentPage === 'modeSelect' ||
         currentPage === 'auth';

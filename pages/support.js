@@ -14,6 +14,7 @@ import {
     submitSupportTicket,
     uploadUserMediaFileOrQueueWithProgress
 } from '../script.js';
+import { openImageMediaPicker } from '../media-picker.js';
 
 const SUPPORT_CATEGORIES = [
     { id: 'bug', label: 'Ошибка' },
@@ -180,17 +181,20 @@ export function renderSupportPage() {
         <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24"><path fill="currentColor" d="M19 3H5q-.825 0-1.412.588T3 5v14q0 .825.588 1.413T5 21h14q.825 0 1.413-.587T21 19V5q0-.825-.587-1.412T19 3M5 19V5h14v14zm2-2h10l-3.4-4.5l-2.6 3.35l-1.85-2.35z"/></svg>
         <span>Добавить скриншот</span>
     `;
-    attachBtn.addEventListener('click', () => {
+    attachBtn.addEventListener('click', async (event) => {
         if (attachments.length >= MAX_SUPPORT_ATTACHMENTS) {
             showToast('Можно добавить до 3 скриншотов');
             return;
         }
-        fileInput.click();
+        const [file] = await openImageMediaPicker({
+            anchorElement: event.currentTarget,
+            title: 'Скриншот обращения',
+            subtitle: 'Сделайте снимок или выберите изображение из галереи.'
+        });
+        await handleSupportAttachmentFile(file);
     });
 
-    fileInput.addEventListener('change', async () => {
-        const file = fileInput.files?.[0];
-        fileInput.value = '';
+    const handleSupportAttachmentFile = async (file) => {
         if (!file) return;
         if (!isSupportedSupportImage(file)) {
             showToast('Можно добавить только изображение');
@@ -228,6 +232,11 @@ export function renderSupportPage() {
             attachBtn.disabled = false;
             attachProgress.hidden = true;
         }
+    };
+
+    fileInput.addEventListener('change', async () => {
+        await handleSupportAttachmentFile(fileInput.files?.[0]);
+        fileInput.value = '';
     });
 
     const removeAttachment = (attachmentId) => {

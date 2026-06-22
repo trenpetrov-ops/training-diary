@@ -17,6 +17,8 @@
     endAt,
     writeBatch
 } from "../offline/firestore-ops.js";
+import { Capacitor } from '@capacitor/core';
+import { BarcodeFormat, BarcodeScanner } from '@capacitor-mlkit/barcode-scanning';
 const mealOpenState = JSON.parse(localStorage.getItem('mealOpenState') || '{}');
 import {
     getCycleDocRef,
@@ -78,6 +80,7 @@ import {
     clearMealBottomNavOverlayMode,
     setMealBottomNavSuppressed
 } from '../nav/bottom-nav.js';
+import { openImageMediaPicker } from '../media-picker.js';
 let unsubscribeMeals = null;
 let foodsMapCache = null;
 let foodsMapLibraryKey = null;
@@ -3075,8 +3078,46 @@ function getMealGalleryIconMarkup() {
     `;
 }
 
+const MEAL_BARCODE_NATIVE_FORMATS = [
+    BarcodeFormat.Ean13,
+    BarcodeFormat.Ean8,
+    BarcodeFormat.UpcA,
+    BarcodeFormat.UpcE,
+    BarcodeFormat.Code128
+];
+const MEAL_BARCODE_WEB_FORMATS = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128'];
+
 function normalizeMealBarcode(value) {
     return String(value || '').replace(/\D+/g, '').slice(0, 32);
+}
+
+function isMealNativeBarcodeScannerAvailable() {
+    try {
+        if (!Capacitor?.isNativePlatform?.()) return false;
+        const platform = Capacitor.getPlatform?.();
+        return platform === 'ios' || platform === 'android';
+    } catch (_) {
+        return false;
+    }
+}
+
+function getBarcodeValueFromNativeResult(result) {
+    const barcode = result?.barcodes?.find(item => normalizeMealBarcode(item?.rawValue || item?.displayValue));
+    return normalizeMealBarcode(barcode?.rawValue || barcode?.displayValue);
+}
+
+async function ensureMealBarcodeNativePermission() {
+    const isGranted = (state) => state === 'granted' || state === 'limited';
+    try {
+        const current = await BarcodeScanner.checkPermissions();
+        if (isGranted(current?.camera)) return true;
+
+        const requested = await BarcodeScanner.requestPermissions();
+        return isGranted(requested?.camera);
+    } catch (error) {
+        console.warn('barcode scanner permission failed', error);
+        return false;
+    }
 }
 
 function getGlobalBarcodeCatalogId(barcode) {
@@ -3325,9 +3366,17 @@ function openMealBarcodeScreen({
     let scanRaf = 0;
     let detector = null;
     let scannerResolved = false;
+    let nativeScanActive = false;
 
     const stopScanner = () => {
         scannerResolved = true;
+        if (nativeScanActive) {
+            nativeScanActive = false;
+            try {
+                const stopPromise = BarcodeScanner.stopScan?.();
+                stopPromise?.catch?.(() => {});
+            } catch (_) {}
+        }
         if (scanRaf) {
             cancelAnimationFrame(scanRaf);
             scanRaf = 0;
@@ -3596,6 +3645,52 @@ function openMealBarcodeScreen({
         scannerFallback.textContent = 'Запуск сканера...';
         scannerVideo.style.display = 'none';
 
+        if (isMealNativeBarcodeScannerAvailable()) {
+            if (nativeScanActive) return;
+            nativeScanActive = true;
+            scannerFallback.textContent = 'Открываем сканер камеры...';
+
+            try {
+                const support = await BarcodeScanner.isSupported();
+                if (!support?.supported) {
+                    scannerFallback.textContent = 'Сканер камеры недоступен на этом устройстве. Введите штрихкод вручную.';
+                    return;
+                }
+
+                const hasPermission = await ensureMealBarcodeNativePermission();
+                if (!hasPermission) {
+                    scannerFallback.textContent = 'Разрешите доступ к камере в настройках iPhone или введите штрихкод вручную.';
+                    showToast('Нет доступа к камере');
+                    return;
+                }
+
+                if (activeMode !== 'scanner' || scannerResolved) return;
+
+                const result = await BarcodeScanner.scan({
+                    formats: MEAL_BARCODE_NATIVE_FORMATS,
+                    autoZoom: true
+                });
+                if (activeMode !== 'scanner' || scannerResolved) return;
+
+                const value = getBarcodeValueFromNativeResult(result);
+                if (value) {
+                    scannerResolved = true;
+                    await handleResolvedBarcode(value);
+                    return;
+                }
+
+                scannerFallback.textContent = 'Штрихкод не найден. Попробуйте снова или введите вручную.';
+            } catch (error) {
+                console.warn('native barcode scanner failed', error);
+                if (activeMode === 'scanner' && !scannerResolved) {
+                    scannerFallback.textContent = 'Сканирование отменено или недоступно. Попробуйте снова или введите вручную.';
+                }
+            } finally {
+                nativeScanActive = false;
+            }
+            return;
+        }
+
         if (!('BarcodeDetector' in window) || !navigator.mediaDevices?.getUserMedia) {
             scannerFallback.textContent = 'Сканер камеры недоступен на этом устройстве. Введите штрихкод вручную.';
             return;
@@ -3603,7 +3698,7 @@ function openMealBarcodeScreen({
 
         try {
             detector = detector || new window.BarcodeDetector({
-                formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128']
+                formats: MEAL_BARCODE_WEB_FORMATS
             });
             videoStream = await navigator.mediaDevices.getUserMedia({
                 video: { facingMode: { ideal: 'environment' } },
@@ -3648,14 +3743,18 @@ function openMealBarcodeScreen({
 
     keyboardBtn.onclick = () => setMode('manual');
     scannerBtn.onclick = () => setMode('scanner');
-    photoBtn.onclick = () => {
+    photoBtn.onclick = async (event) => {
         setMode('photo');
-        photoInput.value = '';
-        photoInput.click();
+        const [file] = await openImageMediaPicker({
+            anchorElement: event.currentTarget,
+            title: 'Фото штрихкода',
+            subtitle: 'Выберите фото, где хорошо виден штрихкод.',
+            allowCamera: false
+        });
+        await handleBarcodePhotoFile(file);
     };
 
-    photoInput.addEventListener('change', async () => {
-        const file = photoInput.files?.[0];
+    const handleBarcodePhotoFile = async (file) => {
         if (!file) {
             setMode('scanner');
             return;
@@ -3670,7 +3769,7 @@ function openMealBarcodeScreen({
         try {
             const bitmap = await createImageBitmap(file);
             detector = detector || new window.BarcodeDetector({
-                formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128']
+                formats: MEAL_BARCODE_WEB_FORMATS
             });
             const codes = await detector.detect(bitmap);
             bitmap.close?.();
@@ -3684,6 +3783,11 @@ function openMealBarcodeScreen({
             console.error(error);
             renderResult({ title: 'Не удалось распознать фото' });
         }
+    };
+
+    photoInput.addEventListener('change', async () => {
+        await handleBarcodePhotoFile(photoInput.files?.[0]);
+        photoInput.value = '';
     });
 
     manualSubmit.onclick = () => handleResolvedBarcode(manualInput.value);
@@ -3758,7 +3862,7 @@ function openMealSearchForMeal(mealId) {
     installMealHeaderSearchGhostClickGuard();
 }
 
-function openMealPhotoCaptureFlow(mealId) {
+function openMealPhotoCaptureFlow(mealId, anchorElement = null) {
     if (!mealId) return;
 
     const fileInput = document.createElement('input');
@@ -3786,9 +3890,33 @@ function openMealPhotoCaptureFlow(mealId) {
         fileInput.remove();
     };
 
-    const openPicker = () => {
-        fileInput.value = '';
-        fileInput.click();
+    const handleSelectedMealPhotoFile = (file) => {
+        if (!file) {
+            if (!overlay) {
+                closeFlow();
+            }
+            return;
+        }
+
+        currentFile = file;
+        cleanupPreviewUrl();
+        currentPreviewUrl = URL.createObjectURL(file);
+
+        const currentOverlay = ensureOverlay();
+        const previewEl = currentOverlay._previewEl;
+        if (previewEl) {
+            previewEl.src = currentPreviewUrl;
+        }
+    };
+
+    const openPicker = async (pickerAnchor = anchorElement) => {
+        const [file] = await openImageMediaPicker({
+            anchorElement: pickerAnchor,
+            title: 'Фото приема пищи',
+            subtitle: 'Сделайте снимок или выберите фото из галереи.',
+            allowFiles: false
+        });
+        handleSelectedMealPhotoFile(file);
     };
 
     const ensureOverlay = () => {
@@ -3819,7 +3947,7 @@ function openMealPhotoCaptureFlow(mealId) {
 
         retakeBtn.onclick = (e) => {
             e.stopPropagation();
-            openPicker();
+            void openPicker(retakeBtn);
         };
 
         saveBtn.onclick = async (e) => {
@@ -3865,26 +3993,11 @@ function openMealPhotoCaptureFlow(mealId) {
     };
 
     fileInput.addEventListener('change', () => {
-        const file = fileInput.files?.[0];
-        if (!file) {
-            if (!overlay) {
-                closeFlow();
-            }
-            return;
-        }
-
-        currentFile = file;
-        cleanupPreviewUrl();
-        currentPreviewUrl = URL.createObjectURL(file);
-
-        const currentOverlay = ensureOverlay();
-        const previewEl = currentOverlay._previewEl;
-        if (previewEl) {
-            previewEl.src = currentPreviewUrl;
-        }
+        handleSelectedMealPhotoFile(fileInput.files?.[0]);
+        fileInput.value = '';
     });
 
-    openPicker();
+    void openPicker(anchorElement);
 }
 
 function calcMealsTotalsFast(mealsData = {}, foodsMap = null) {
@@ -14529,7 +14642,7 @@ function renderMealSearch() {
                     label: 'Сделать фото',
                     icon: true,
                     hidden: true,
-                    onClick: () => openMealPhotoCaptureFlow(state.currentMealId)
+                    onClick: (event) => openMealPhotoCaptureFlow(state.currentMealId, event.currentTarget)
                 }
             ];
         }
@@ -19949,7 +20062,7 @@ function createMealListFooter(mealId) {
     fBtn1.type = 'button';
     fBtn1.setAttribute('aria-label', 'Сделать фото');
     fBtn1.innerHTML = getMealCameraIconMarkup();
-    fBtn1.onclick = () => openMealPhotoCaptureFlow(mealId);
+    fBtn1.onclick = (event) => openMealPhotoCaptureFlow(mealId, event.currentTarget);
 
     const fBtn2 = createElement('button', 'meal-food-list-footer-btn meal-food-list-footer-btn--quick-add');
     fBtn2.type = 'button';
@@ -20141,7 +20254,7 @@ function renderMealsFromData(mealsData, foodsMap) {
         fBtn1.type = 'button';
         fBtn1.setAttribute('aria-label', 'Сделать фото');
         fBtn1.innerHTML = getMealCameraIconMarkup();
-        fBtn1.onclick = () => openMealPhotoCaptureFlow(mealId);
+        fBtn1.onclick = (event) => openMealPhotoCaptureFlow(mealId, event.currentTarget);
         const fBtn2 = createElement('button', 'meal-food-list-footer-btn meal-food-list-footer-btn--quick-add');
         fBtn2.type = 'button';
         fBtn2.setAttribute('aria-label', 'Быстрое добавление');

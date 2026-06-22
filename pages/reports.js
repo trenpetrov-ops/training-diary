@@ -23,6 +23,7 @@ import {
     uploadUserMediaFileOrQueueWithProgress,
     deleteUserFirebaseStorageFileByDownloadUrl
 } from '../script.js';
+import { openImageMediaPicker } from '../media-picker.js';
 
 function normalizeReportPhotoUrl(url) {
     return typeof url === 'string' ? url.trim() : '';
@@ -53,8 +54,54 @@ function cleanupReportPhotoUrls(urls) {
 const REPORTS_WEEKDAY_SHORT_NAMES = ['Вс', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'];
 const REPORTS_MONTH_SHORT_NAMES = ['янв', 'фев', 'мар', 'апр', 'май', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
 const REPORTS_SWIPE_RIGHT = 164;
+const REPORTS_SWIPE_RADIUS_CLASS = 'report-swipe--active';
+const REPORTS_SWIPE_RADIUS_RESTORE_MS = 90;
 
 let cleanupReportsTopBarBorder = null;
+let activeReportFormSubmit = null;
+let activeReportFormIsValid = null;
+
+function setReportSwipeRadiusActive(swipeRoot) {
+    if (!(swipeRoot instanceof HTMLElement)) return;
+    const timerId = Number(swipeRoot.dataset.reportSwipeRadiusTimer || 0);
+    if (timerId) {
+        window.clearTimeout(timerId);
+        delete swipeRoot.dataset.reportSwipeRadiusTimer;
+    }
+    swipeRoot.classList.add(REPORTS_SWIPE_RADIUS_CLASS);
+}
+
+function setReportSwipeRadiusClosed(swipeRoot) {
+    if (!(swipeRoot instanceof HTMLElement)) return;
+    const timerId = Number(swipeRoot.dataset.reportSwipeRadiusTimer || 0);
+    if (timerId) {
+        window.clearTimeout(timerId);
+    }
+
+    const nextTimerId = window.setTimeout(() => {
+        if (!swipeRoot.classList.contains('open') && !swipeRoot.classList.contains('open-left')) {
+            swipeRoot.classList.remove(REPORTS_SWIPE_RADIUS_CLASS);
+        }
+        delete swipeRoot.dataset.reportSwipeRadiusTimer;
+    }, REPORTS_SWIPE_RADIUS_RESTORE_MS);
+
+    swipeRoot.dataset.reportSwipeRadiusTimer = String(nextTimerId);
+}
+
+function isReportFormPageActive() {
+    return state.currentPage === 'reports' && state.reportsView === 'form';
+}
+
+function isReportDetailsPageActive() {
+    return state.currentPage === 'reports' && state.reportsView === 'details';
+}
+
+function teardownReportsTopBarBorder() {
+    if (typeof cleanupReportsTopBarBorder === 'function') {
+        cleanupReportsTopBarBorder();
+        cleanupReportsTopBarBorder = null;
+    }
+}
 
 function parseReportDate(dateStr) {
     if (typeof dateStr !== 'string' || !dateStr.trim()) return new Date(0);
@@ -173,26 +220,43 @@ function createReportIconMarkup(type) {
 }
 
 function setupReportsTopBarBorder() {
-    if (typeof cleanupReportsTopBarBorder === 'function') {
-        cleanupReportsTopBarBorder();
-    }
+    teardownReportsTopBarBorder();
 
     const root = document.getElementById('root');
     const topBar = document.querySelector('.top-bar');
     if (!root || !topBar) return;
+    const scrollRoot = document.querySelector('.reports-form-page, .reports-details-page') || root;
 
     const update = () => {
         if (state.currentPage !== 'reports') return;
-        topBar.classList.toggle('top-bar-stuck-border', root.scrollTop > 1);
+        topBar.classList.toggle('top-bar-stuck-border', scrollRoot.scrollTop > 1);
     };
 
-    root.addEventListener('scroll', update, { passive: true });
+    scrollRoot.addEventListener('scroll', update, { passive: true });
     requestAnimationFrame(update);
 
     cleanupReportsTopBarBorder = () => {
-        root.removeEventListener('scroll', update);
+        scrollRoot.removeEventListener('scroll', update);
         topBar.classList.remove('top-bar-stuck-border');
     };
+}
+
+function syncReportFormSaveButton(button = null) {
+    const btn = button || document.querySelector('.reports-form-save-top-btn');
+    if (!btn) return;
+
+    const isValid = typeof activeReportFormIsValid === 'function'
+        ? Boolean(activeReportFormIsValid())
+        : Boolean(String(state.reportFormDraft?.weight || '').trim());
+
+    btn.disabled = !isValid;
+    btn.classList.toggle('active', isValid);
+}
+
+function submitReportFormPage() {
+    if (typeof activeReportFormSubmit === 'function') {
+        activeReportFormSubmit();
+    }
 }
 
 function createReportPhotoThumb(photo, index, options = {}) {
@@ -239,8 +303,8 @@ function createReportCard(report) {
     duplicateBtn.innerHTML = `<span class="action-plan-text">${createReportIconMarkup('duplicate')}</span>`;
     duplicateBtn.addEventListener('click', (event) => {
         event.stopPropagation();
-        closeSwipeRowVisual(swipeRoot);
-        openProgressReportModal(report, true);
+        closeSwipeRowVisual(swipeRoot, setReportSwipeRadiusClosed);
+        openReportFormPage(report, { duplicate: true });
     });
     duplicateSlot.append(duplicateBtn);
 
@@ -251,7 +315,7 @@ function createReportCard(report) {
     deleteBtn.innerHTML = createReportIconMarkup('delete');
     deleteBtn.addEventListener('click', (event) => {
         event.stopPropagation();
-        closeSwipeRowVisual(swipeRoot);
+        closeSwipeRowVisual(swipeRoot, setReportSwipeRadiusClosed);
         requestDeleteReport(report);
     });
     deleteSlot.append(deleteBtn);
@@ -264,25 +328,15 @@ function createReportCard(report) {
     const dateBlock = createElement('button', 'report-summary-date');
     dateBlock.type = 'button';
     dateBlock.innerHTML = `
+        <span class="report-summary-date__month">${dateParts.month}</span>
         <span class="report-summary-date__day">${dateParts.day}</span>
         <span class="report-summary-date__weekday">${dateParts.weekday}</span>
-        <span class="report-summary-date__month">${dateParts.month}</span>
     `;
 
     const card = createElement('div', 'report-summary-card');
     const weight = formatReportWeight(report);
-    const metricSummary = getReportMetricSummary(report);
     const photos = Array.isArray(report?.photos) ? report.photos : [];
     const comment = String(report?.comment || '').trim();
-
-    const metricsMarkup = metricSummary.length
-        ? metricSummary.map(metric => `
-            <span class="report-summary-metric">
-                <span>${metric.name}</span>
-                <strong>${metric.value}</strong>
-            </span>
-        `).join('')
-        : '<span class="report-summary-muted">замеры не добавлены</span>';
 
     card.innerHTML = `
         <div class="report-summary-card__main">
@@ -290,7 +344,6 @@ function createReportCard(report) {
                 <span>Вес</span>
                 <strong>${weight}</strong>
             </div>
-            <div class="report-summary-metrics">${metricsMarkup}</div>
         </div>
         <div class="report-summary-card__photos"></div>
         ${comment ? `<div class="report-summary-comment">${comment.length > 74 ? `${comment.slice(0, 74)}...` : comment}</div>` : ''}
@@ -310,9 +363,11 @@ function createReportCard(report) {
         contentEl: content,
         maxSwipe: REPORTS_SWIPE_RIGHT,
         rootSelectorForSameType: '.report-swipe',
+        onSwipeActiveVisual: setReportSwipeRadiusActive,
+        onSwipeClosedVisual: setReportSwipeRadiusClosed,
         onPureTap: (event) => {
             if (event.target?.closest?.('.report-photo-thumb, .action-btn')) return;
-            openReportDetailsModal(report);
+            openReportDetailsPage(report);
         },
         pureTapIf: () => true
     });
@@ -329,9 +384,361 @@ function createNewReportRow() {
         <span class="report-summary-card--new__plus">+</span>
         <span class="report-summary-card--new__text">Новый отчет</span>
     `;
-    btn.addEventListener('click', () => openProgressReportModal());
+    btn.addEventListener('click', () => openReportFormPage());
     row.append(spacer, btn);
     return row;
+}
+
+function isReportWeightMetricName(name) {
+    return /вес|weight/i.test(String(name || '').trim());
+}
+
+function createReportFormDraft(reportData = null, options = {}) {
+    const source = reportData ? JSON.parse(JSON.stringify(reportData)) : {};
+    const isDuplicate = Boolean(options.duplicate);
+    const metrics = Array.isArray(source.metrics) ? source.metrics : [];
+    const weightMetric = metrics.find(metric => isReportWeightMetricName(metric?.name));
+    const templateNames = Array.isArray(source.metricTemplate)
+        ? source.metricTemplate.map(item => String(item?.name || '').trim()).filter(Boolean)
+        : metrics.map(item => String(item?.name || '').trim()).filter(Boolean);
+
+    const extraMetrics = isDuplicate
+        ? Array.from(new Set(templateNames.filter(name => !isReportWeightMetricName(name))))
+            .map(name => ({ name, value: '' }))
+        : metrics
+            .filter(metric => metric && metric !== weightMetric && !isReportWeightMetricName(metric.name))
+            .map(metric => ({
+                name: String(metric.name || '').trim(),
+                value: String(metric.value || '').trim()
+            }))
+            .filter(metric => metric.name || metric.value);
+
+    const photos = isDuplicate
+        ? []
+        : (Array.isArray(source.photos) ? source.photos.map(photo => ({ ...photo })) : []);
+    const initialPhotoUrls = new Set(
+        photos
+            .map(photo => normalizeReportPhotoUrl(photo?.url))
+            .filter(Boolean)
+    );
+
+    return {
+        id: isDuplicate ? null : (source.id || null),
+        mode: source.id && !isDuplicate ? 'edit' : 'create',
+        date: isDuplicate ? getTodayDateString() : (source.date || getTodayDateString()),
+        weight: isDuplicate ? '' : String(weightMetric?.value || '').trim(),
+        metrics: extraMetrics,
+        photos,
+        comment: isDuplicate ? '' : String(source.comment || ''),
+        initialPhotoUrls,
+        removedInitialPhotoUrls: new Set()
+    };
+}
+
+function getReportFormDraft() {
+    if (!state.reportFormDraft || typeof state.reportFormDraft !== 'object') {
+        state.reportFormDraft = createReportFormDraft();
+    }
+    if (!Array.isArray(state.reportFormDraft.metrics)) state.reportFormDraft.metrics = [];
+    if (!Array.isArray(state.reportFormDraft.photos)) state.reportFormDraft.photos = [];
+    if (!(state.reportFormDraft.initialPhotoUrls instanceof Set)) {
+        state.reportFormDraft.initialPhotoUrls = new Set(state.reportFormDraft.initialPhotoUrls || []);
+    }
+    if (!(state.reportFormDraft.removedInitialPhotoUrls instanceof Set)) {
+        state.reportFormDraft.removedInitialPhotoUrls = new Set(state.reportFormDraft.removedInitialPhotoUrls || []);
+    }
+    return state.reportFormDraft;
+}
+
+function openReportFormPage(reportData = null, options = {}) {
+    state.reportFormDraft = createReportFormDraft(reportData, options);
+    state.reportsView = 'form';
+    activeReportFormSubmit = null;
+    activeReportFormIsValid = null;
+    render();
+}
+
+function openReportDetailsPage(report) {
+    if (!report?.id) return;
+    state.selectedReportId = report.id;
+    state.reportsView = 'details';
+    render();
+}
+
+function closeReportDetailsPage() {
+    state.selectedReportId = null;
+    state.reportsView = 'list';
+    render();
+}
+
+function getSelectedReportForDetails() {
+    const reportId = String(state.selectedReportId || '').trim();
+    if (!reportId) return null;
+    return (Array.isArray(state.reports) ? state.reports : [])
+        .find(report => String(report?.id || '') === reportId) || null;
+}
+
+function editSelectedReportDetailsPage() {
+    const report = getSelectedReportForDetails();
+    if (!report) {
+        showToast('Отчет не найден.');
+        closeReportDetailsPage();
+        return;
+    }
+    openReportFormPage(report);
+}
+
+function cleanupUnsavedReportFormDraft(draft) {
+    if (!draft) return;
+    const initialUrls = draft.initialPhotoUrls instanceof Set
+        ? draft.initialPhotoUrls
+        : new Set(draft.initialPhotoUrls || []);
+    const draftPhotoUrls = (Array.isArray(draft.photos) ? draft.photos : [])
+        .map(photo => normalizeReportPhotoUrl(photo?.url))
+        .filter(url => url && !initialUrls.has(url));
+    cleanupReportPhotoUrls(draftPhotoUrls);
+}
+
+function closeReportFormPage(options = {}) {
+    const draft = state.reportFormDraft;
+    if (!options.saved) {
+        cleanupUnsavedReportFormDraft(draft);
+    }
+    state.reportFormDraft = null;
+    state.reportsView = 'list';
+    activeReportFormSubmit = null;
+    activeReportFormIsValid = null;
+    render();
+}
+
+function createReportFormRow(labelText, controlEl, options = {}) {
+    const row = createElement('div', `create-food-row reports-form-row ${options.extraClass || ''}`.trim());
+    const labelWrap = createElement('div', 'create-food-row-label-wrap');
+    const label = createElement('div', 'create-food-row-label');
+    label.textContent = labelText;
+    if (options.required) {
+        const required = createElement('span', 'create-food-required-star', '*');
+        label.append(required);
+    }
+    labelWrap.append(label);
+    const controlWrap = createElement('div', 'create-food-row-control');
+    controlWrap.append(controlEl);
+    row.append(labelWrap, controlWrap);
+    return row;
+}
+
+function openReportMetricModal(metric = null, onSave = null) {
+    const overlay = createElement('div', 'modal-overlay active');
+    const modal = createElement('div', 'modal-content modal-compact modal-simple-form modal-text-input reports-metric-modal');
+    const title = createElement('h3', 'modal-simple-form__title', metric ? 'Редактировать замер' : 'Добавить замер');
+
+    const nameInput = createElement('input', 'modal-input');
+    nameInput.type = 'text';
+    nameInput.placeholder = 'Название замера';
+    nameInput.value = metric?.name || '';
+
+    const valueInput = createElement('input', 'modal-input');
+    valueInput.type = 'text';
+    valueInput.inputMode = 'decimal';
+    valueInput.placeholder = 'Значение';
+    valueInput.value = metric?.value || '';
+
+    const controls = createElement('div', 'modal-buttons');
+    const cancelBtn = createElement('button', 'btn cancel-btn', 'Отмена');
+    const saveBtn = createElement('button', 'btn btn-primary', metric ? 'Сохранить' : 'Добавить');
+    saveBtn.disabled = true;
+
+    const close = () => overlay.remove();
+    const sync = () => {
+        const ready = nameInput.value.trim() && valueInput.value.trim();
+        saveBtn.disabled = !ready;
+        saveBtn.classList.toggle('active', Boolean(ready));
+    };
+
+    cancelBtn.addEventListener('click', close);
+    saveBtn.addEventListener('click', () => {
+        if (saveBtn.disabled) return;
+        if (typeof onSave === 'function') {
+            onSave({
+                name: nameInput.value.trim(),
+                value: valueInput.value.trim()
+            });
+        }
+        close();
+    });
+    overlay.addEventListener('click', (event) => {
+        if (event.target === overlay) close();
+    });
+    [nameInput, valueInput].forEach(input => input.addEventListener('input', sync));
+
+    controls.append(cancelBtn, saveBtn);
+    modal.append(title, nameInput, valueInput, controls);
+    overlay.append(modal);
+    document.body.append(overlay);
+    requestAnimationFrame(() => nameInput.focus());
+    sync();
+}
+
+function renderReportFormPage() {
+    const root = document.getElementById('root');
+    const draft = getReportFormDraft();
+    const page = createElement('div', 'reports-form-page create-food create-food-form-page create-food-form-page--keyboard-padding-only');
+    const title = createElement('h3', 'reports-form-title create-food-sticky-h3', draft.id ? 'Редактировать отчет' : 'Новый отчет');
+    const formCard = createElement('div', 'create-food-form-card reports-form-card');
+
+    const dateBtn = createElement('button', 'create-food-input reports-form-date-btn');
+    dateBtn.type = 'button';
+    dateBtn.textContent = draft.date || getTodayDateString();
+    dateBtn.addEventListener('click', () => {
+        openDateModal(draft.date || getTodayDateString(), (newDate) => {
+            if (!newDate) return;
+            const [year, month, day] = String(newDate).split('-');
+            draft.date = `${day}.${month}.${year}`;
+            dateBtn.textContent = draft.date;
+        });
+    });
+
+    const weightInput = createElement('input', 'create-food-input reports-form-weight-input');
+    weightInput.type = 'number';
+    weightInput.inputMode = 'decimal';
+    weightInput.placeholder = '0';
+    weightInput.value = draft.weight || '';
+
+    const addMeasurementBtn = createElement('button', 'meal-search-main-action reports-form-add-measurement-btn');
+    addMeasurementBtn.type = 'button';
+    addMeasurementBtn.textContent = 'Добавить данные';
+    const measurementsAddRow = createElement('div', 'create-food-row reports-form-row reports-form-row--measurements');
+    measurementsAddRow.append(addMeasurementBtn);
+    let measurementRows = [];
+
+    const renderMeasurements = () => {
+        measurementRows.forEach(row => row.remove());
+        measurementRows = [];
+
+        draft.metrics.forEach((metric, index) => {
+            const control = createElement('div', 'reports-form-measurement-field-control');
+            const valueBtn = createElement('button', 'create-food-input reports-form-measurement-value-btn modal-button-press-ready');
+            valueBtn.type = 'button';
+            valueBtn.textContent = metric.value || '—';
+            valueBtn.addEventListener('click', () => {
+                openReportMetricModal(metric, (nextMetric) => {
+                    draft.metrics[index] = nextMetric;
+                    renderMeasurements();
+                });
+            });
+
+            const deleteBtn = createElement('button', 'reports-form-measurement-delete reports-form-measurement-delete--field');
+            deleteBtn.type = 'button';
+            deleteBtn.setAttribute('aria-label', 'Удалить замер');
+            deleteBtn.innerHTML = `
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true">
+                    <path fill="currentColor" d="m12 10.586l4.95-4.95l1.414 1.414l-4.95 4.95l4.95 4.95l-1.414 1.414l-4.95-4.95l-4.95 4.95l-1.414-1.414l4.95-4.95l-4.95-4.95L7.05 5.636z"/>
+                </svg>
+            `;
+            deleteBtn.addEventListener('click', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                openConfirmModal('Удалить этот замер?', () => {
+                    draft.metrics.splice(index, 1);
+                    renderMeasurements();
+                });
+            });
+
+            control.append(valueBtn, deleteBtn);
+            const row = createReportFormRow(metric.name || 'Замер', control, {
+                required: false,
+                extraClass: 'reports-form-row--measurement-field'
+            });
+            measurementRows.push(row);
+            formCard.insertBefore(row, measurementsAddRow);
+        });
+    };
+
+    addMeasurementBtn.addEventListener('click', () => {
+        openReportMetricModal(null, (metric) => {
+            draft.metrics.push(metric);
+            renderMeasurements();
+        });
+    });
+
+    const photosControlsDiv = createElement('div', 'photos-controls-div reports-form-photos-controls');
+    renderPhotoControls(draft.photos, photosControlsDiv, draft.id, {
+        initialPhotoUrls: draft.initialPhotoUrls,
+        removedInitialPhotoUrls: draft.removedInitialPhotoUrls,
+        showInlineDeleteButton: false,
+        addButtonText: 'Добавить фото'
+    });
+    photosControlsDiv.querySelector('.btn.btn-secondary.btn-small')?.replaceChildren(
+        document.createTextNode('Добавить фото')
+    );
+
+    const commentInput = createElement('textarea', 'create-food-input create-food-textarea reports-form-comment');
+    commentInput.placeholder = 'Комментарий к отчету';
+    commentInput.rows = 4;
+    commentInput.value = draft.comment || '';
+    let isSavingReportForm = false;
+
+    formCard.append(
+        createReportFormRow('Дата', dateBtn, { required: true }),
+        createReportFormRow('Вес', weightInput, { required: true }),
+        measurementsAddRow,
+        createReportFormRow('Фото', photosControlsDiv, { required: false, extraClass: 'reports-form-row--photos' }),
+        createReportFormRow('Комментарий', commentInput, { required: false, extraClass: 'reports-form-row--comment' })
+    );
+
+    renderMeasurements();
+
+    const requiredNote = createElement('div', 'reports-form-required-note', '* обязательное поле');
+    formCard.append(requiredNote);
+
+    activeReportFormIsValid = () => !isSavingReportForm && String(weightInput.value || '').trim() !== '';
+    activeReportFormSubmit = async () => {
+        if (!activeReportFormIsValid()) return;
+        isSavingReportForm = true;
+        syncReportFormSaveButton();
+
+        const finalMetrics = [
+            { name: 'Вес', value: String(weightInput.value || '').trim() },
+            ...draft.metrics
+                .map(metric => ({
+                    name: String(metric?.name || '').trim(),
+                    value: String(metric?.value || '').trim()
+                }))
+                .filter(metric => metric.name && metric.value)
+        ];
+
+        const reportToSave = {
+            date: draft.date || getTodayDateString(),
+            comment: commentInput.value.trim(),
+            metrics: finalMetrics,
+            photos: draft.photos,
+            metricTemplate: finalMetrics.map(metric => ({ name: metric.name }))
+        };
+
+        const saved = await saveProgressReport(reportToSave, draft.id);
+        if (!saved) {
+            isSavingReportForm = false;
+            syncReportFormSaveButton();
+            return;
+        }
+
+        cleanupReportPhotoUrls(Array.from(draft.removedInitialPhotoUrls || []));
+        closeReportFormPage({ saved: true });
+    };
+
+    const syncForm = () => {
+        draft.weight = String(weightInput.value || '').trim();
+        draft.comment = commentInput.value;
+        syncReportFormSaveButton();
+    };
+
+    weightInput.addEventListener('input', syncForm);
+    commentInput.addEventListener('input', syncForm);
+    syncForm();
+
+    page.append(title, formCard);
+    root.append(page);
+    setupReportsTopBarBorder();
 }
 
 function bindReportLongPress(element, onLongPress, delay = 560) {
@@ -459,23 +866,15 @@ function openReportDetailsModal(report) {
     editBtn.innerHTML = createReportIconMarkup('edit');
     editBtn.addEventListener('click', () => {
         overlay.remove();
-        openProgressReportModal(latestReport);
+        openReportFormPage(latestReport);
     });
 
     header.append(titleWrap, editBtn);
 
     const body = createElement('div', 'report-details-body');
-    const weight = formatReportWeight(latestReport);
     const metrics = Array.isArray(latestReport?.metrics) ? latestReport.metrics : [];
     const photos = Array.isArray(latestReport?.photos) ? latestReport.photos : [];
     const comment = String(latestReport?.comment || '').trim();
-
-    const weightCard = createElement('div', 'report-details-weight-card');
-    weightCard.innerHTML = `
-        <span>Вес</span>
-        <strong>${weight}</strong>
-    `;
-    body.append(weightCard);
 
     if (photos.length) {
         const photosGrid = createElement('div', 'report-details-photos');
@@ -521,6 +920,64 @@ function openReportDetailsModal(report) {
     document.body.append(overlay);
 }
 
+function renderReportDetailsPage() {
+    const root = document.getElementById('root');
+    const report = getSelectedReportForDetails();
+    const page = createElement('div', 'reports-details-page report-details-page');
+
+    if (!report) {
+        const emptyCard = createElement('div', 'report-details-section report-details-empty');
+        emptyCard.append(
+            createElement('h4', null, 'Отчет не найден'),
+            createElement('p', null, 'Возможно, он был удален или еще не загрузился из кеша.')
+        );
+        page.append(emptyCard);
+        root.append(page);
+        setupReportsTopBarBorder();
+        return;
+    }
+
+    const body = createElement('div', 'report-details-body report-details-page__body');
+    const metrics = Array.isArray(report?.metrics) ? report.metrics : [];
+    const photos = Array.isArray(report?.photos) ? report.photos : [];
+    const comment = String(report?.comment || '').trim();
+
+    if (photos.length) {
+        const photosGrid = createElement('div', 'report-details-photos');
+        photos.forEach((photo, index) => {
+            if (!photo?.url) return;
+            photosGrid.append(createReportPhotoThumb(photo, index));
+        });
+        body.append(photosGrid);
+    }
+
+    const metricsBlock = createElement('div', 'report-details-section');
+    metricsBlock.innerHTML = '<h4>Данные</h4>';
+    const metricsList = createElement('div', 'report-details-metrics');
+    if (metrics.length) {
+        metrics.forEach(metric => {
+            if (!metric?.name && !metric?.value) return;
+            const row = createElement('div', 'report-details-metric-row');
+            row.innerHTML = `<span>${metric.name || 'Параметр'}</span><strong>${metric.value || '—'}</strong>`;
+            metricsList.append(row);
+        });
+    } else {
+        metricsList.append(createElement('div', 'report-summary-muted', 'Замеры не добавлены'));
+    }
+    metricsBlock.append(metricsList);
+    body.append(metricsBlock);
+
+    if (comment) {
+        const commentBlock = createElement('div', 'report-details-section report-details-comment');
+        commentBlock.innerHTML = `<h4>Комментарий</h4><p>${comment}</p>`;
+        body.append(commentBlock);
+    }
+
+    page.append(body);
+    root.append(page);
+    setupReportsTopBarBorder();
+}
+
 // =================================================================
 // 🌟 НОВАЯ ФУНКЦИЯ: РЕНДЕР СТРАНИЦЫ ОТЧЕТОВ (ИСПРАВЛЕНО)
 // =================================================================
@@ -530,6 +987,17 @@ function openReportDetailsModal(report) {
 export function renderReportsPage() {
     const root = document.getElementById('root');
     if (!ensureCycleSelected(render)) return;
+
+    if (isReportFormPageActive()) {
+        teardownReportsTopBarBorder();
+        renderReportFormPage();
+        return;
+    }
+
+    if (isReportDetailsPageActive()) {
+        renderReportDetailsPage();
+        return;
+    }
 
     const contentContainer = createElement('div', 'reports-page');
     const selectedCycle = state.cycles?.find(c => c.id === state.selectedCycleId);
@@ -931,6 +1399,7 @@ export function openReportsSummaryModal() {
 
     let fromDate = getSortedReports().at(-1)?.date || getTodayDateString();
     let toDate = getSortedReports()[0]?.date || getTodayDateString();
+    let isDatePickerOpen = false;
 
     const fields = createElement('div', 'reports-period-fields');
     const fromBtn = createElement('button', 'reports-period-date-btn');
@@ -943,19 +1412,29 @@ export function openReportsSummaryModal() {
         toBtn.innerHTML = `<span>По дату</span><strong>${toDate}</strong>`;
     };
 
-    fromBtn.addEventListener('click', () => {
-        openDateModal(fromDate, (newDate) => {
-            if (!newDate) return;
-            fromDate = formatReportHumanDateFromIso(newDate);
+    const openPeriodDatePicker = (currentDate, onPick) => {
+        if (isDatePickerOpen || document.querySelector('.modal-overlay--date-picker')) return;
+        isDatePickerOpen = true;
+        overlay.classList.add('reports-period-overlay--date-picker-open');
+
+        openDateModal(currentDate, (newDate) => {
+            isDatePickerOpen = false;
+            overlay.classList.remove('reports-period-overlay--date-picker-open');
+            if (!document.body.contains(overlay) || !newDate) return;
+            onPick(newDate);
             syncLabels();
+        });
+    };
+
+    fromBtn.addEventListener('click', () => {
+        openPeriodDatePicker(fromDate, (newDate) => {
+            fromDate = formatReportHumanDateFromIso(newDate);
         });
     });
 
     toBtn.addEventListener('click', () => {
-        openDateModal(toDate, (newDate) => {
-            if (!newDate) return;
+        openPeriodDatePicker(toDate, (newDate) => {
             toDate = formatReportHumanDateFromIso(newDate);
-            syncLabels();
         });
     });
 
@@ -968,8 +1447,12 @@ export function openReportsSummaryModal() {
     cancelBtn.type = 'button';
     showBtn.type = 'button';
 
-    cancelBtn.addEventListener('click', () => overlay.remove());
+    cancelBtn.addEventListener('click', () => {
+        if (isDatePickerOpen) return;
+        overlay.remove();
+    });
     showBtn.addEventListener('click', () => {
+        if (isDatePickerOpen) return;
         const fromIso = formatReportIsoDate(fromDate);
         const toIso = formatReportIsoDate(toDate);
         if (parseReportDate(fromIso) > parseReportDate(toIso)) {
@@ -984,6 +1467,7 @@ export function openReportsSummaryModal() {
     modal.append(title, subtitle, fields, controls);
     overlay.append(modal);
     overlay.addEventListener('click', (event) => {
+        if (isDatePickerOpen) return;
         if (event.target === overlay) overlay.remove();
     });
     document.body.append(overlay);
@@ -1496,7 +1980,9 @@ function renderPhotoControls(photos, container, reportId, options = {}) {
         bindReportLongPress(preview, () => requestDeletePhoto());
         preview.addEventListener('click', () => openPhotoFullScreen(photo.url, photo.name));
 
-        preview.append(deleteBtn);
+        if (options.showInlineDeleteButton !== false) {
+            preview.append(deleteBtn);
+        }
         previewContainer.append(preview);
     });
 
@@ -1509,13 +1995,18 @@ function renderPhotoControls(photos, container, reportId, options = {}) {
     fileInput.multiple = true;
     fileInput.style.display = 'none';
 
-    const addPhotoBtn = createElement('button', 'btn btn-secondary btn-small', '+');
-    addPhotoBtn.addEventListener('click', () => {
-        fileInput.click();
+    const addPhotoBtn = createElement('button', 'btn btn-secondary btn-small', options.addButtonText || '+');
+    addPhotoBtn.addEventListener('click', async (event) => {
+        const files = await openImageMediaPicker({
+            anchorElement: event.currentTarget,
+            title: 'Фото отчета',
+            subtitle: 'Сделайте снимок или выберите фото для отчета.',
+            multiple: true
+        });
+        await handleReportPhotoFiles(files);
     });
 
-    fileInput.addEventListener('change', async (e) => {
-        const files = Array.from(e.target.files || []);
+    const handleReportPhotoFiles = async (files = []) => {
         for (const file of files) {
             try {
                 const permanentUrl = await uploadUserMediaFileOrQueueWithProgress(file, 'reports', (pct) => {
@@ -1536,6 +2027,10 @@ function renderPhotoControls(photos, container, reportId, options = {}) {
             }
             }
         renderPhotoControls(photos, container, reportId, options);
+    };
+
+    fileInput.addEventListener('change', async (e) => {
+        await handleReportPhotoFiles(Array.from(e.target.files || []));
         e.target.value = '';
     });
 
@@ -1636,4 +2131,9 @@ function deleteReport(reportId) {
 
 window.openReportsSummaryModal = openReportsSummaryModal;
 window.openReportsCompareModal = openCompareModal;
-
+window.isReportFormPageActive = isReportFormPageActive;
+window.closeReportFormPage = closeReportFormPage;
+window.closeReportDetailsPage = closeReportDetailsPage;
+window.editSelectedReportDetailsPage = editSelectedReportDetailsPage;
+window.submitReportFormPage = submitReportFormPage;
+window.syncReportFormSaveButton = syncReportFormSaveButton;

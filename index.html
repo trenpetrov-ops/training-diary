@@ -91,6 +91,9 @@
 
 <div id="loading-screen">
     <div class="loader-icon"></div>
+    <div class="loader-status" aria-live="polite" aria-atomic="true">
+        <span id="loading-status-text">Запускаем приложение...</span>
+    </div>
 </div>
 
 
@@ -141,6 +144,12 @@
 
 
 
+</script>
+<script>
+    window.__TD_STARTUP_BOOT_TS__ = performance.now();
+    try {
+        performance.mark('td-startup:index-before-module');
+    } catch (_) {}
 </script>
 <script type="module" src="./script.js"></script>
 

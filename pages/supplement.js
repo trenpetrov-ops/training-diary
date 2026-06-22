@@ -24,6 +24,46 @@ import {
     queueSupplementPlanSave
 } from '../offline/repositories/supplements-repository.js';
 
+function restoreSupplementsBottomNavForMainPage() {
+    if (state.currentPage !== 'supplements' || state.supplementCalendarDetailDate) return;
+
+    clearMealBottomNavOverlayMode();
+    setMealBottomNavSuppressed(false);
+
+    const nav = document.querySelector('.navigation');
+    const navFon = document.querySelector('.navigation-fon');
+
+    if (nav) {
+        nav.style.display = 'flex';
+        nav.classList.remove(
+            'navigation--suppressed',
+            'navigation--suppressed-enter',
+            'navigation--suppressed-fade-only',
+            'navigation--meal-search',
+            'navigation--meal-search-expanded'
+        );
+    }
+
+    if (navFon) {
+        navFon.style.display = '';
+        navFon.classList.remove(
+            'navigation-fon--suppressed',
+            'navigation-fon--suppressed-enter',
+            'navigation-fon--suppressed-fade-only'
+        );
+    }
+
+    document.querySelectorAll('.nav-btn').forEach((btn) => btn.classList.remove('active'));
+    document.getElementById('supplements-btn')?.classList.add('active');
+    syncSupplementsBottomNavBadge(state.supplementPlan);
+}
+
+function requestSupplementChromeSync() {
+    requestAppChromeSync();
+    requestAnimationFrame(restoreSupplementsBottomNavForMainPage);
+    window.setTimeout(restoreSupplementsBottomNavForMainPage, 120);
+}
+
 const SUPPLEMENTS_VIEW_MODE_KEY = 'trainingDiary:supplementsViewMode';
 const SUPPLEMENTS_TABLE_RANGE_KEY = 'trainingDiary:supplementsTableRange';
 const MAX_SUPPLEMENTS_COUNT = 20;
@@ -1023,7 +1063,7 @@ export async function renderSupplementsPage() {
             createElement('div', 'muted', 'Цикл не найден. Выберите другой.')
         );
         root.append(contentContainer);
-        requestAppChromeSync();
+        requestSupplementChromeSync();
         return false;
     }
 
@@ -1046,7 +1086,7 @@ export async function renderSupplementsPage() {
             createElement('div', 'muted', 'План добавок пока не загружен.')
         );
         root.append(contentContainer);
-        requestAppChromeSync();
+        requestSupplementChromeSync();
         return false;
     }
 
@@ -1092,7 +1132,7 @@ export async function renderSupplementsPage() {
         }
         renderSupplementsTableView(contentContainer, state.supplementPlan || activePlanData);
     }
-    requestAppChromeSync();
+    requestSupplementChromeSync();
     return;
 
     // TODO: здесь у тебя дальше идёт рендер таблицы / карточек добавок
@@ -1327,7 +1367,7 @@ export function isSupplementsTableViewActive() {
 
 function setSupplementsViewMode(mode) {
     supplementsCurrentViewMode = mode === 'table' ? 'table' : 'calendar';
-    requestAppChromeSync();
+    requestSupplementChromeSync();
 }
 
 function getSupplementsTableRangeMode() {
@@ -1551,10 +1591,12 @@ export function shouldBlockSupplementTablePageNavigation() {
 function clearSupplementTableCellSelectionVisual() {
     const prevButton = supplementTableSheetState.selectedCell?.buttonEl;
     prevButton?.classList.remove('supplement-dose-cell-btn--selected');
+    prevButton?.closest?.('td.dose-col')?.classList.remove('dose-col--selected');
 }
 
 function applySupplementTableCellSelectionVisual(button) {
     button?.classList.add('supplement-dose-cell-btn--selected');
+    button?.closest?.('td.dose-col')?.classList.add('dose-col--selected');
 }
 
 export function handleSupplementTableBottomNavAttempt() {
@@ -1591,6 +1633,7 @@ function removeSupplementTableSheetEditorShell() {
     });
     document.documentElement.classList.remove('supplement-table-sheet-editing');
     document.body.classList.remove('supplement-table-sheet-editing');
+    restoreSupplementsBottomNavForMainPage();
 }
 
 function clearSupplementTableCellSelection({ preserveMenu = false, revertPreview = true } = {}) {
@@ -2631,6 +2674,7 @@ function syncSupplementTableEditorShell() {
 
     document.documentElement.classList.add('supplement-table-sheet-editing');
     document.body.classList.add('supplement-table-sheet-editing');
+    restoreSupplementsBottomNavForMainPage();
     refs.shell.classList.toggle('supplement-sheet-editor--format-open', supplementTableSheetState.formatPanelOpen);
     refs.shell.classList.toggle('supplement-sheet-editor--times-open', supplementTableSheetState.timePanelOpen);
     syncSupplementTableInteractionLock();

@@ -109,6 +109,7 @@ import {
 import { createClient, deleteClient, updateClient } from './offline/repositories/clients-repository.js';
 import { createCycle, deleteCycle, updateCycle } from './offline/repositories/cycles-repository.js';
 import { createSupportTicket } from './offline/repositories/support-repository.js';
+import { openImageMediaPicker } from './media-picker.js';
 import {
     createJournalRecord,
     deleteJournalRecord,
@@ -116,6 +117,178 @@ import {
     replacePlannedTrainingWithCompleted,
     updateJournalRecord
 } from './offline/repositories/journal-repository.js';
+
+const TD_STARTUP_PERF_PREFIX = 'td-startup:';
+const TD_STARTUP_PERF_STORAGE_KEY = 'trainingDiary:lastStartupPerf:v1';
+const tdStartupPerfEvents = [];
+let tdStartupPerfFinalized = false;
+let tdStartupLoadingStatusText = '';
+let tdStartupLoadingStatusTimer = 0;
+
+function setStartupLoadingStatus(text, options = {}) {
+    const nextText = String(text || '').trim();
+    if (!nextText) return;
+
+    const statusEl = document.getElementById('loading-status-text');
+    if (!statusEl) return;
+    if (!options.force && tdStartupLoadingStatusText === nextText) return;
+
+    tdStartupLoadingStatusText = nextText;
+
+    if (tdStartupLoadingStatusTimer) {
+        window.clearTimeout(tdStartupLoadingStatusTimer);
+        tdStartupLoadingStatusTimer = 0;
+    }
+
+    if (options.instant === true || !statusEl.textContent) {
+        statusEl.textContent = nextText;
+        statusEl.classList.remove('loader-status-text--updating');
+        return;
+    }
+
+    statusEl.classList.add('loader-status-text--updating');
+    tdStartupLoadingStatusTimer = window.setTimeout(() => {
+        statusEl.textContent = nextText;
+        statusEl.classList.remove('loader-status-text--updating');
+        tdStartupLoadingStatusTimer = 0;
+    }, 90);
+}
+
+function markStartup(label, meta = {}) {
+    const normalizedLabel = String(label || '').trim();
+    if (!normalizedLabel) return null;
+
+    const at = Math.round(performance.now() * 10) / 10;
+    const name = `${TD_STARTUP_PERF_PREFIX}${normalizedLabel}`;
+    try {
+        performance.mark(name);
+    } catch (_) {}
+
+    tdStartupPerfEvents.push({
+        label: normalizedLabel,
+        at,
+        meta: meta && typeof meta === 'object' ? { ...meta } : {}
+    });
+
+    return name;
+}
+
+function getStartupEvent(label) {
+    for (let i = tdStartupPerfEvents.length - 1; i >= 0; i -= 1) {
+        if (tdStartupPerfEvents[i]?.label === label) return tdStartupPerfEvents[i];
+    }
+    return null;
+}
+
+function getStartupDuration(startLabel, endLabel) {
+    const start = getStartupEvent(startLabel);
+    const end = getStartupEvent(endLabel);
+    if (!start || !end) return null;
+    return Math.max(0, Math.round((end.at - start.at) * 10) / 10);
+}
+
+function measureStartup(label, startLabel, endLabel) {
+    try {
+        performance.measure(
+            `${TD_STARTUP_PERF_PREFIX}${label}`,
+            `${TD_STARTUP_PERF_PREFIX}${startLabel}`,
+            `${TD_STARTUP_PERF_PREFIX}${endLabel}`
+        );
+    } catch (_) {}
+    return getStartupDuration(startLabel, endLabel);
+}
+
+function buildStartupPerfReport(reason = 'loader-hide') {
+    const durations = {
+        indexToModuleStartMs: measureStartup('index-to-module-start', 'index-before-module', 'script-module-start'),
+        firebaseInitMs: measureStartup('firebase-init', 'firebase-init-start', 'firebase-init-end'),
+        authRestoreWaitMs: measureStartup('auth-restore-wait', 'auth-listener-registered', 'auth-restored'),
+        authBootstrapMs: measureStartup('auth-bootstrap', 'auth-state-changed-start', 'loader-hide-called'),
+        sessionMetaMs: measureStartup('session-meta', 'session-meta-start', 'session-meta-end'),
+        sessionClaimMs: measureStartup('session-claim', 'session-claim-start', 'session-claim-end'),
+        profileCacheMs: measureStartup('profile-cache', 'profile-cache-start', 'profile-cache-end'),
+        dynamicListenersMs: measureStartup('dynamic-listeners', 'dynamic-listeners-start', 'dynamic-listeners-end'),
+        firstRenderMs: measureStartup('first-render', 'first-render-start', 'first-render-end'),
+        firstFrameAfterRenderMs: measureStartup('first-frame-after-render', 'first-render-start', 'first-frame-after-render'),
+        renderToFrameMs: measureStartup('render-to-frame', 'first-render-end', 'first-frame-after-render'),
+        loaderDelayMs: measureStartup('loader-delay', 'loader-hide-scheduled', 'loader-hide-called'),
+        totalVisibleLoaderMs: measureStartup('total-visible-loader', 'index-before-module', 'loader-hide-called')
+    };
+
+    return {
+        reason,
+        createdAt: new Date().toISOString(),
+        userAgent: navigator.userAgent,
+        online: navigator.onLine,
+        currentPage: state?.currentPage || null,
+        currentMode: state?.currentMode || null,
+        selectedCycleId: state?.selectedCycleId || null,
+        eventCount: tdStartupPerfEvents.length,
+        events: tdStartupPerfEvents.map((event) => ({ ...event })),
+        durations
+    };
+}
+
+function saveStartupPerfReport(reason = 'startup-update') {
+    const report = buildStartupPerfReport(reason);
+    window.__TD_LAST_STARTUP_PERF__ = report;
+    try {
+        localStorage.setItem(TD_STARTUP_PERF_STORAGE_KEY, JSON.stringify(report));
+    } catch (_) {}
+    return report;
+}
+
+function finishStartupPerf(reason = 'loader-hide') {
+    if (tdStartupPerfFinalized) return;
+    tdStartupPerfFinalized = true;
+
+    const report = saveStartupPerfReport(reason);
+
+    const eventsTable = report.events.map((event) => ({
+        step: event.label,
+        atMs: event.at,
+        ...event.meta
+    }));
+    const durationsTable = Object.entries(report.durations)
+        .filter(([, value]) => value != null)
+        .map(([step, ms]) => ({ step, ms }));
+
+    console.groupCollapsed('[startup-perf] Training Diary startup timings');
+    console.table(durationsTable);
+    console.table(eventsTable);
+    console.info('[startup-perf] Full report is available via window.getStartupPerf() or localStorage key:', TD_STARTUP_PERF_STORAGE_KEY);
+    console.groupEnd();
+}
+
+function updateStartupPerfReport(reason = 'startup-update') {
+    const report = saveStartupPerfReport(reason);
+    if (!tdStartupPerfFinalized) return report;
+    console.info('[startup-perf] Updated report:', reason, report.durations);
+    return report;
+}
+
+window.getStartupPerf = function getStartupPerf() {
+    try {
+        return JSON.parse(localStorage.getItem(TD_STARTUP_PERF_STORAGE_KEY) || 'null');
+    } catch (_) {
+        return window.__TD_LAST_STARTUP_PERF__ || null;
+    }
+};
+
+if (Number.isFinite(window.__TD_STARTUP_BOOT_TS__)) {
+    tdStartupPerfEvents.push({
+        label: 'index-before-module',
+        at: Math.round(window.__TD_STARTUP_BOOT_TS__ * 10) / 10,
+        meta: { source: 'index.html' }
+    });
+}
+
+markStartup('script-module-start', {
+    sinceIndexMs: Number.isFinite(window.__TD_STARTUP_BOOT_TS__)
+        ? Math.round((performance.now() - window.__TD_STARTUP_BOOT_TS__) * 10) / 10
+        : null
+});
+setStartupLoadingStatus('Запускаем приложение...', { instant: true });
 
 document.addEventListener('contextmenu', (e) => e.preventDefault(), { capture: true });
 
@@ -199,6 +372,8 @@ if (!firebaseConfig || Object.keys(firebaseConfig).length === 0) {
 // 🚀 ИНИЦИАЛИЗАЦИЯ FIREBASE
 // ==========================================================
 
+setStartupLoadingStatus('Инициализируем Firebase...');
+markStartup('firebase-init-start');
 const app = initializeApp(firebaseConfig);
 
 const db = (() => {
@@ -225,6 +400,8 @@ const auth = initializeAuth(app, {
     popupRedirectResolver: undefined
 });
 const storage = getStorage(app);
+markStartup('firebase-init-end');
+setStartupLoadingStatus('Проверяем вход...');
 
 // ==========================================================
 // 🧩 Глобальные переменные
@@ -551,6 +728,11 @@ function getScrollMemoryViewKey() {
     // journal имеет два состояния: список (завершённые/план) и детали записи.
     if (state.currentPage === 'journal') {
         return state.selectedJournalRecord ? `journal:record:${state.selectedJournalRecord}` : 'journal:list';
+    }
+    if (state.currentPage === 'reports') {
+        if (state.reportsView === 'form') return 'reports:form';
+        if (state.reportsView === 'details') return `reports:details:${state.selectedReportId || ''}`;
+        return 'reports:list';
     }
     return String(state.currentPage || 'unknown');
 }
@@ -2165,6 +2347,46 @@ function maybeClaimExclusiveSessionAfterReconnect() {
     if (!auth.currentUser || getAppNetworkStatus().online === false) return;
     void ensureExclusiveSessionClaim(auth.currentUser, { reason: 'reconnect' }).catch((error) => {
         console.warn('[session] reconnect claim failed:', error);
+    });
+}
+
+function startBootstrapExclusiveSessionClaimInBackground(user, bootstrapRunId) {
+    if (!user?.uid) return;
+    const uid = user.uid;
+
+    markStartup('session-claim-start', {
+        runId: bootstrapRunId,
+        background: true
+    });
+
+    void ensureExclusiveSessionClaim(user, { reason: 'bootstrap' }).then((sessionClaim) => {
+        markStartup('session-claim-end', {
+            runId: bootstrapRunId,
+            background: true,
+            skipped: sessionClaim?.skipped || '',
+            cached: Boolean(sessionClaim?.cached),
+            reauthenticated: Boolean(sessionClaim?.reauthenticated),
+            error: sessionClaim?.error || ''
+        });
+        updateStartupPerfReport('session-claim-background-end');
+
+        if (bootstrapRunId !== authBootstrapRunId || auth.currentUser?.uid !== uid) {
+            return;
+        }
+        if (sessionClaim?.error === 'stale_session') {
+            return;
+        }
+        if (sessionClaim?.reauthenticated) {
+            return;
+        }
+    }).catch((error) => {
+        markStartup('session-claim-end', {
+            runId: bootstrapRunId,
+            background: true,
+            error: error?.code || error?.message || String(error || 'unknown')
+        });
+        updateStartupPerfReport('session-claim-background-error');
+        console.warn('[session] bootstrap background claim failed:', error);
     });
 }
 
@@ -4888,8 +5110,13 @@ function openCommentModal(exerciseId, currentNote, titleText, onSave) {
        <svg xmlns="http://www.w3.org/2000/svg" width="56" height="56" viewBox="0 0 56 56"><title>Camera-on-rectangle SVG Icon</title><path fill="currentColor" d="M6.155 41.944h3.763V47c0 4.038 2.078 6.076 6.155 6.076h33.772C53.922 53.076 56 51.038 56 47V26.479c0-4.038-2.078-6.077-6.155-6.077H45.26c-1.53 0-2-.294-2.882-1.293l-.313-.334v-4.312c0-4.038-2.059-6.076-6.135-6.076H6.155C2.058 8.387 0 10.425 0 14.463v21.424c0 4.038 2.058 6.057 6.155 6.057m.058-3.156c-1.96 0-3.057-1.039-3.057-3.077V14.64c0-2.039 1.097-3.097 3.057-3.097H35.87c1.94 0 3.038 1.058 3.038 3.097v1.372c-.568-.216-1.235-.314-2.098-.314h-7.82c-2.019 0-3.019.588-3.999 1.666l-1.587 1.745c-.863.98-1.353 1.293-2.882 1.293h-4.45c-4.076 0-6.154 2.039-6.154 6.077v12.309Zm9.919 11.133c-1.94 0-3.058-1.058-3.058-3.096v-20.19c0-2.019 1.117-3.077 3.058-3.077h5.174c1.764 0 2.725-.333 3.685-1.43l1.549-1.706c1.117-1.255 1.685-1.568 3.43-1.568h5.86c1.726 0 2.294.314 3.43 1.568l1.53 1.705c.98 1.098 1.92 1.431 3.685 1.431h5.312c1.94 0 3.057 1.058 3.057 3.077v20.19c0 2.038-1.117 3.096-3.057 3.096Zm16.837-3.136c5.92 0 10.682-4.743 10.682-10.721c0-5.96-4.743-10.703-10.682-10.703a10.654 10.654 0 0 0-10.702 10.702c0 5.979 4.763 10.722 10.702 10.722m14.073-15.504c1.333 0 2.43-1.078 2.43-2.411a2.43 2.43 0 1 0-4.86 0c0 1.333 1.097 2.41 2.43 2.41M32.97 43.806a7.734 7.734 0 0 1-7.742-7.742c0-4.293 3.469-7.723 7.742-7.723a7.7 7.7 0 0 1 7.722 7.722a7.704 7.704 0 0 1-7.722 7.743"/></svg>
     <span class="add-media-text">Добавить медиа</span>
    `;
-   addMediaBtn.addEventListener('click', () => {
-     fileInput.click();
+   addMediaBtn.addEventListener('click', async (event) => {
+     const [file] = await openImageMediaPicker({
+       anchorElement: event.currentTarget,
+       title: 'Добавить фото',
+       subtitle: 'Сделайте снимок или выберите изображение из галереи.'
+     });
+     await handleCommentMediaFile(file);
    });
    addMediaBtn.querySelector('.add-media-text')?.replaceChildren(document.createTextNode('Добавить фото'));
 
@@ -4906,8 +5133,7 @@ function openCommentModal(exerciseId, currentNote, titleText, onSave) {
      });
    };
    syncCommentMediaContainer();
-fileInput.addEventListener('change', async (e) => {
-  const file = e.target.files[0];
+const handleCommentMediaFile = async (file) => {
   if (!file) return;
   if (!isSupportedUploadImageFile(file)) {
     showToast('В комментарии можно добавлять только фото');
@@ -4950,9 +5176,11 @@ fileInput.addEventListener('change', async (e) => {
     console.error('❌ Ошибка загрузки:', err);
     showToast('Не удалось сохранить фото', 'error');
     progressWrap.remove();
-  } finally {
-    fileInput.value = '';
   }
+};
+fileInput.addEventListener('change', async (e) => {
+  await handleCommentMediaFile(e.target.files?.[0]);
+  fileInput.value = '';
 });
 
 
@@ -6213,12 +6441,18 @@ function createExercisePhotoPicker(initialPhoto = null) {
         addBtn.type = 'button';
         attachModalButtonPressEffect(addBtn, 'neutral');
         addBtn.innerHTML = `${EXERCISE_PHOTO_CAMERA_ICON}<span class="exercise-photo-picker__add-text">Добавить фото</span>`;
-        addBtn.addEventListener('click', () => input.click());
+        addBtn.addEventListener('click', async (event) => {
+            const [file] = await openImageMediaPicker({
+                anchorElement: event.currentTarget,
+                title: 'Фото упражнения',
+                subtitle: 'Сделайте снимок или выберите фото упражнения.'
+            });
+            await handleExercisePhotoFile(file);
+        });
         root.append(addBtn, input);
     };
 
-    input.addEventListener('change', async () => {
-        const file = input.files?.[0];
+    const handleExercisePhotoFile = async (file) => {
         if (!file) return;
 
         if (!isSupportedUploadImageFile(file)) {
@@ -6264,6 +6498,11 @@ function createExercisePhotoPicker(initialPhoto = null) {
         if (activeUploadPromise === uploadPromise) {
             activeUploadPromise = null;
         }
+    };
+
+    input.addEventListener('change', async () => {
+        await handleExercisePhotoFile(input.files?.[0]);
+        input.value = '';
     });
 
     render();
@@ -12760,6 +12999,12 @@ export function renderTopBar() {
     }
     if (state.currentPage === 'reports') {
         topBar.classList.add('top-bar--reports');
+        if (state.reportsView === 'form') {
+            topBar.classList.add('top-bar--reports-form');
+        }
+        if (state.reportsView === 'details') {
+            topBar.classList.add('top-bar--reports-details');
+        }
     }
 
 
@@ -12843,7 +13088,7 @@ export function renderTopBar() {
 
 
     // ------- СТРЕЛКА НАЗАД (с текстом) -------
-    if (state.currentPage === 'reports') {
+    if (state.currentPage === 'reports' && (state.reportsView || 'list') === 'list') {
         const wrap = document.createElement('div');
         wrap.className = 'topbar-cycle-btns reports-topbar-actions';
 
@@ -12912,6 +13157,18 @@ export function renderTopBar() {
         showBack = true;
     }
 
+    if (state.currentPage === 'reports' && state.reportsView === 'form') {
+        backBtn.innerHTML = TOPBAR_BACK_ARROW_MARKUP;
+        backBtn.onclick = () => window.closeReportFormPage?.();
+        showBack = true;
+    }
+
+    if (state.currentPage === 'reports' && state.reportsView === 'details') {
+        backBtn.innerHTML = TOPBAR_BACK_ARROW_MARKUP;
+        backBtn.onclick = () => window.closeReportDetailsPage?.();
+        showBack = true;
+    }
+
     if (state.currentPage === 'programsInCycle') {
         backBtn.innerHTML = TOPBAR_BACK_ARROW_MARKUP;
         backBtn.onclick = () => { state.currentPage = 'programs'; render(); };
@@ -12949,6 +13206,33 @@ export function renderTopBar() {
     }
 
     if (showBack) topBar.appendChild(backBtn);
+
+    if (state.currentPage === 'reports' && state.reportsView === 'details') {
+        const selectedReport = (Array.isArray(state.reports) ? state.reports : [])
+            .find((report) => String(report?.id || '') === String(state.selectedReportId || ''));
+
+        const barTitle = document.createElement('div');
+        barTitle.className = 'reports-details-topbar-title';
+        barTitle.textContent = selectedReport?.date || 'Отчет';
+        topBar.appendChild(barTitle);
+
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'reports-details-topbar-edit';
+        editBtn.setAttribute('aria-label', 'Редактировать отчет');
+        editBtn.innerHTML = `
+            <svg xmlns="http://www.w3.org/2000/svg" width="23" height="23" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="currentColor" d="M5 19h1.4l9.625-9.625l-1.4-1.4L5 17.6zm-2 2v-4.25L16.025 3.75q.3-.275.663-.425T17.45 3t.775.15t.65.45l1.375 1.4q.3.275.438.65t.137.75q0 .4-.137.763t-.438.662L7.25 21zm12.3-12.3l-.675-.725l1.4 1.4z"/>
+            </svg>
+        `;
+        editBtn.disabled = !selectedReport;
+        editBtn.onclick = () => window.editSelectedReportDetailsPage?.();
+        topBar.appendChild(editBtn);
+
+        root.prepend(topBar);
+        setupFloatingTimer(topBar);
+        return;
+    }
 
     if (state.currentPage === 'profile') {
         const barTitle = document.createElement('div');
@@ -12992,6 +13276,20 @@ export function renderTopBar() {
     }
 
     // ------- ГАМБУРГЕР (ВСЕГДА СПРАВА) -------
+    if (state.currentPage === 'reports' && state.reportsView === 'form') {
+        const saveBtn = document.createElement('button');
+        saveBtn.type = 'button';
+        saveBtn.className = 'reports-form-save-top-btn';
+        saveBtn.textContent = 'Сохранить';
+        saveBtn.disabled = true;
+        saveBtn.onclick = () => window.submitReportFormPage?.();
+        topBar.appendChild(saveBtn);
+        window.syncReportFormSaveButton?.(saveBtn);
+        root.prepend(topBar);
+        setupFloatingTimer(topBar);
+        return;
+    }
+
     if (state.currentPage === 'programDetails' || (state.currentPage === 'journal' && state.selectedJournalRecord)) {
         let titleText = '';
         if (state.currentPage === 'programDetails') {
@@ -13262,10 +13560,19 @@ function isJournalRecordDetailsViewActive() {
     return state.currentPage === 'journal' && Boolean(state.selectedJournalRecord);
 }
 
+function isReportsFormViewActive() {
+    return state.currentPage === 'reports' && state.reportsView === 'form';
+}
+
+function isReportsFullscreenViewActive() {
+    return state.currentPage === 'reports' && ['form', 'details'].includes(String(state.reportsView || 'list'));
+}
+
 function shouldShowNativeStatusBarForCurrentView() {
     if (!userId || state.currentMode === null) return false;
 
     if (state.currentPage === 'auth' || state.currentPage === 'modeSelect') return false;
+    if (isReportsFullscreenViewActive()) return false;
     if (state.currentPage === 'profile' || state.currentPage === 'support' || state.currentPage === 'accountSecurity' || state.currentPage === 'journalRecordDetails' || isJournalRecordDetailsViewActive()) return false;
     if (state.currentPage === 'meal') {
         if (shouldHideNativeStatusBarForMealView()) return false;
@@ -13282,6 +13589,7 @@ function shouldShowNativeStatusBarForCurrentView() {
 function shouldApplyStandaloneTopGapForCurrentView() {
     if (state.currentPage === 'auth' || state.currentPage === 'modeSelect') return true;
     if (state.currentPage === 'support' || state.currentPage === 'accountSecurity' || state.currentPage === 'journalRecordDetails' || isJournalRecordDetailsViewActive()) return true;
+    if (isReportsFullscreenViewActive()) return true;
     if (shouldHideNativeStatusBarForMealView()) return true;
     if (isMealOverlaySubpageActive()) return true;
     if (isSupplementsTableViewActive()) return true;
@@ -14001,10 +14309,12 @@ let bootstrapFallbackShown = false;
 
 function hideInitialLoadingScreen() {
     initialBootstrapSettled = true;
+    markStartup('loader-hide-called');
     const loading = document.getElementById('loading-screen');
     if (loading) {
         loading.classList.add('hide');
     }
+    finishStartupPerf('loader-hide');
 }
 
 function showBootstrapFallbackScreen(user) {
@@ -14423,7 +14733,15 @@ async function submitEmailPasswordLogin(email, password) {
     };
 
     try {
-        await signInWithEmailAndPassword(auth, email, password);
+        const cred = await signInWithEmailAndPassword(auth, email, password);
+        const sessionClaim = await ensureExclusiveSessionClaim(cred.user, {
+            reason: 'login',
+            forceTokenRefresh: true,
+            ignoreOfflineGuard: true
+        });
+        if (sessionClaim?.error === 'stale_session' || auth.currentUser?.uid !== cred.user.uid) {
+            return { ok: false, cancelled: true };
+        }
         showToast('Вход выполнен успешно!');
         return { ok: true };
     } catch (error) {
@@ -14671,9 +14989,19 @@ document.getElementById('mode-logout-btn')?.addEventListener('click', async () =
 // =================================================================
 // ... (Код onAuthStateChanged без изменений) ...
 
+markStartup('auth-listener-registered');
 onAuthStateChanged(auth, async (user) => {
     const bootstrapRunId = ++authBootstrapRunId;
     const loading = document.getElementById('loading-screen');
+    markStartup('auth-state-changed-start', {
+        runId: bootstrapRunId,
+        hasUser: Boolean(user)
+    });
+    markStartup('auth-restored', {
+        runId: bootstrapRunId,
+        hasUser: Boolean(user)
+    });
+    setStartupLoadingStatus(user ? 'Вход найден. Открываем приложение...' : 'Открываем экран входа...');
 
     // Пока грузится — показываем лоадер
     bootstrapFallbackShown = false;
@@ -14681,6 +15009,7 @@ onAuthStateChanged(auth, async (user) => {
 
     if (loading) {
         loading.classList.remove('hide');
+        markStartup('loader-shown', { runId: bootstrapRunId });
     }
 
     try {
@@ -14693,23 +15022,20 @@ onAuthStateChanged(auth, async (user) => {
         userId = user.uid;
         console.log('🔑 Пользователь вошёл:', userId);
 
+        setStartupLoadingStatus('Подготавливаем сессию...');
+        markStartup('session-meta-start', { runId: bootstrapRunId });
         await ensureExclusiveSessionMeta(user).catch((error) => {
             console.warn('[session] initial token bootstrap failed:', error);
             return null;
         });
+        markStartup('session-meta-end', { runId: bootstrapRunId });
         attachExclusiveSessionListener(user);
-        const sessionClaim = await ensureExclusiveSessionClaim(user, { reason: 'bootstrap' }).catch((error) => {
-            console.warn('[session] bootstrap claim failed:', error);
-            return null;
-        });
-        if (sessionClaim?.error === 'stale_session' || auth.currentUser?.uid !== user.uid) {
-            return;
-        }
-        if (sessionClaim?.reauthenticated) {
-            return;
-        }
+        startBootstrapExclusiveSessionClaimInBackground(user, bootstrapRunId);
 
+        setStartupLoadingStatus('Загружаем профиль из кеша...');
+        markStartup('profile-cache-start', { runId: bootstrapRunId });
         await loadUserProfileFromCache(user.uid);
+        markStartup('profile-cache-end', { runId: bootstrapRunId });
         if (!isOfflineModeActive()) {
             const profileRefreshUid = user.uid;
             void refreshUserProfileFromServer().then(() => {
@@ -14726,10 +15052,23 @@ onAuthStateChanged(auth, async (user) => {
             state.currentPage = 'modeSelect';
             toggleAppVisibility(true);
         } else {
+            setStartupLoadingStatus('Подключаем данные из кеша...');
+            markStartup('dynamic-listeners-start', {
+                runId: bootstrapRunId,
+                mode: state.currentMode,
+                page: state.currentPage
+            });
             setupDynamicListeners();
+            markStartup('dynamic-listeners-end', {
+                runId: bootstrapRunId,
+                mode: state.currentMode,
+                page: state.currentPage
+            });
         }
 
     } else {
+        setStartupLoadingStatus('Готовим экран входа...');
+        markStartup('auth-no-user', { runId: bootstrapRunId });
         userId = null;
         clearExclusiveSessionReadOnly();
         clearExclusiveSessionRuntime();
@@ -14740,24 +15079,46 @@ onAuthStateChanged(auth, async (user) => {
         toggleAppVisibility(false);
     }
 
+    setStartupLoadingStatus('Готовим экран...');
+    markStartup('first-render-start', {
+        runId: bootstrapRunId,
+        page: state.currentPage,
+        mode: state.currentMode
+    });
+
     // Первичный рендер
     render();
 
     // ❗ Даем приложению дорендериться → и скрываем загрузку
+    markStartup('first-render-end', {
+        runId: bootstrapRunId,
+        page: state.currentPage,
+        mode: state.currentMode
+    });
+    requestAnimationFrame(() => {
+        markStartup('first-frame-after-render', {
+            runId: bootstrapRunId,
+            page: state.currentPage,
+            mode: state.currentMode
+        });
+    });
     if (!user) {
         showPendingExclusiveSessionNotice();
     }
     } catch (error) {
+        setStartupLoadingStatus('Не удалось завершить старт. Показываем запасной экран...');
         console.error('[bootstrap] onAuthStateChanged failed:', error);
         showBootstrapFallbackScreen(user);
     } finally {
         if (bootstrapRunId === authBootstrapRunId) {
+            setStartupLoadingStatus(user ? 'Открываем приложение...' : 'Открываем вход...');
+            markStartup('loader-hide-scheduled', { runId: bootstrapRunId, delayMs: 100 });
             window.setTimeout(() => {
                 if (bootstrapRunId !== authBootstrapRunId) return;
                 setAuthSubmitPendingState(false);
                 hideInitialLoadingScreen();
                 scheduleRootScrollLockState();
-            }, 300); // можно увеличить если захочешь плавности
+            }, 100); // можно увеличить если захочешь плавности
         }
     }
 });
