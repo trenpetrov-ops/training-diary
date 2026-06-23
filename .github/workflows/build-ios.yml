@@ -32,6 +32,9 @@ jobs:
             echo "iOS platform already exists"
           fi
 
+      - name: Prepare iOS project before sync
+        run: npm run cap:ios:configure
+
       - name: Sync Capacitor iOS project
         run: npx cap sync ios
 

@@ -2,10 +2,13 @@ const fs = require('fs');
 const path = require('path');
 
 const CALLBACK_SCHEME = 'App';
+const IOS_DEPLOYMENT_TARGET = '15.5';
 const root = path.join(__dirname, '..');
 const infoPlistPath = path.join(root, 'ios', 'App', 'App', 'Info.plist');
 const appDelegatePath = path.join(root, 'ios', 'App', 'App', 'AppDelegate.swift');
 const mainStoryboardPath = path.join(root, 'ios', 'App', 'App', 'Base.lproj', 'Main.storyboard');
+const podfilePath = path.join(root, 'ios', 'App', 'Podfile');
+const xcodeProjectPath = path.join(root, 'ios', 'App', 'App.xcodeproj', 'project.pbxproj');
 const IOS_PRIVACY_MESSAGES = {
   NSCameraUsageDescription: 'Камера используется для фото и видео в тренировках и приемах пищи.',
   NSPhotoLibraryUsageDescription: 'Доступ к фото нужен, чтобы выбирать изображения и видео для тренировок и приемов пищи.',
@@ -135,6 +138,69 @@ function ensurePlistArrayValue(plistContent, key, values) {
   };
 }
 
+function ensurePodfileDeploymentTarget(podfileContent, target) {
+  const platformRegex = /^(\s*)platform\s+:ios,\s*['"][^'"]+['"]/m;
+  const nextPlatform = `platform :ios, '${target}'`;
+
+  if (platformRegex.test(podfileContent)) {
+    const nextContent = podfileContent.replace(platformRegex, `$1${nextPlatform}`);
+    return {
+      changed: nextContent !== podfileContent,
+      content: nextContent
+    };
+  }
+
+  return {
+    changed: true,
+    content: `${nextPlatform}\n\n${podfileContent}`
+  };
+}
+
+function ensureXcodeDeploymentTarget(projectContent, target) {
+  const deploymentRegex = /IPHONEOS_DEPLOYMENT_TARGET = [^;]+;/g;
+  if (!deploymentRegex.test(projectContent)) {
+    return { changed: false, content: projectContent };
+  }
+
+  const nextContent = projectContent.replace(
+    /IPHONEOS_DEPLOYMENT_TARGET = [^;]+;/g,
+    `IPHONEOS_DEPLOYMENT_TARGET = ${target};`
+  );
+
+  return {
+    changed: nextContent !== projectContent,
+    content: nextContent
+  };
+}
+
+function ensureIosDeploymentTarget(target) {
+  let changed = false;
+
+  if (fs.existsSync(podfilePath)) {
+    const original = fs.readFileSync(podfilePath, 'utf8');
+    const result = ensurePodfileDeploymentTarget(original, target);
+    if (result.changed) {
+      fs.writeFileSync(podfilePath, result.content, 'utf8');
+      changed = true;
+    }
+  } else {
+    console.log(`[configure-capacitor-ios] skipped Podfile deployment target patch: ${podfilePath} not found`);
+  }
+
+  if (fs.existsSync(xcodeProjectPath)) {
+    const original = fs.readFileSync(xcodeProjectPath, 'utf8');
+    const result = ensureXcodeDeploymentTarget(original, target);
+    if (result.changed) {
+      fs.writeFileSync(xcodeProjectPath, result.content, 'utf8');
+      changed = true;
+    }
+  } else {
+    console.log(`[configure-capacitor-ios] skipped Xcode deployment target patch: ${xcodeProjectPath} not found`);
+  }
+
+  return { changed };
+}
+
 function removeMarkedSwiftBlock(swiftContent) {
   if (
     !swiftContent.includes(PROVISIONING_PLUGIN_MARKER_START) ||
@@ -169,6 +235,8 @@ function ensureStoryboardViewControllerClass(storyboardContent, className) {
 }
 
 function main() {
+  const deploymentTargetResult = ensureIosDeploymentTarget(IOS_DEPLOYMENT_TARGET);
+
   if (!fs.existsSync(infoPlistPath)) {
     console.log(`[configure-capacitor-ios] skipped: ${infoPlistPath} not found`);
     return;
@@ -251,15 +319,15 @@ function main() {
     console.log(`[configure-capacitor-ios] skipped storyboard patch: ${mainStoryboardPath} not found`);
   }
 
-  if (!plistChanged && !swiftChanged && !storyboardChanged) {
+  if (!plistChanged && !swiftChanged && !storyboardChanged && !deploymentTargetResult.changed) {
     console.log(
-      `[configure-capacitor-ios] already configured with URL scheme "${CALLBACK_SCHEME}", portrait-only orientations, dark-content status bar defaults, iOS privacy usage descriptions, and without the provisioning profile bridge`
+      `[configure-capacitor-ios] already configured with URL scheme "${CALLBACK_SCHEME}", iOS ${IOS_DEPLOYMENT_TARGET}+ deployment target, portrait-only orientations, dark-content status bar defaults, iOS privacy usage descriptions, and without the provisioning profile bridge`
     );
     return;
   }
 
   console.log(
-    `[configure-capacitor-ios] updated iOS configuration (plist=${plistChanged}, appDelegate=${swiftChanged}, storyboard=${storyboardChanged})`
+    `[configure-capacitor-ios] updated iOS configuration (deploymentTarget=${deploymentTargetResult.changed}, plist=${plistChanged}, appDelegate=${swiftChanged}, storyboard=${storyboardChanged})`
   );
 }
 
