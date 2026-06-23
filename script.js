@@ -486,6 +486,7 @@ let state = {
     // Отчеты
     reports: [],
     selectedReportId: null, // Для редактирования
+    reportsSummaryRange: null,
 
     // 🍽️ ПИТАНИЕ 👇
     selectedFoods: new Set(),
@@ -732,6 +733,10 @@ function getScrollMemoryViewKey() {
     if (state.currentPage === 'reports') {
         if (state.reportsView === 'form') return 'reports:form';
         if (state.reportsView === 'details') return `reports:details:${state.selectedReportId || ''}`;
+        if (state.reportsView === 'summary') {
+            const range = state.reportsSummaryRange || {};
+            return `reports:summary:${range.startDate || ''}:${range.endDate || ''}`;
+        }
         return 'reports:list';
     }
     return String(state.currentPage || 'unknown');
@@ -13005,6 +13010,9 @@ export function renderTopBar() {
         if (state.reportsView === 'details') {
             topBar.classList.add('top-bar--reports-details');
         }
+        if (state.reportsView === 'summary') {
+            topBar.classList.add('top-bar--reports-summary');
+        }
     }
 
 
@@ -13169,6 +13177,12 @@ export function renderTopBar() {
         showBack = true;
     }
 
+    if (state.currentPage === 'reports' && state.reportsView === 'summary') {
+        backBtn.innerHTML = TOPBAR_BACK_ARROW_MARKUP;
+        backBtn.onclick = () => window.closeReportsSummaryPage?.();
+        showBack = true;
+    }
+
     if (state.currentPage === 'programsInCycle') {
         backBtn.innerHTML = TOPBAR_BACK_ARROW_MARKUP;
         backBtn.onclick = () => { state.currentPage = 'programs'; render(); };
@@ -13206,6 +13220,30 @@ export function renderTopBar() {
     }
 
     if (showBack) topBar.appendChild(backBtn);
+
+    if (state.currentPage === 'reports' && state.reportsView === 'summary') {
+        const barTitle = document.createElement('div');
+        barTitle.className = 'reports-summary-topbar-title reports-details-topbar-title';
+        barTitle.textContent = 'Сводный отчёт';
+        topBar.appendChild(barTitle);
+
+        const printBtn = document.createElement('button');
+        printBtn.type = 'button';
+        printBtn.className = 'reports-summary-print-topbar';
+        printBtn.setAttribute('aria-label', 'Печатать PDF');
+        printBtn.innerHTML = `
+            <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="currentColor" d="M6 22q-.825 0-1.412-.587T4 20v-4H2V9q0-1.275.875-2.137T5 6h14q1.275 0 2.138.863T22 9v7h-2v4q0 .825-.587 1.413T18 22zm12-4H6v2h12zM6 8q-.425 0-.712.288T5 9t.288.713T6 10t.713-.288T7 9t-.288-.712T6 8m12 6V8H6v6zM7 5V2h10v3z"/>
+            </svg>
+            <span>PDF</span>
+        `;
+        printBtn.onclick = () => window.printReportsSummaryPage?.();
+        topBar.appendChild(printBtn);
+
+        root.prepend(topBar);
+        setupFloatingTimer(topBar);
+        return;
+    }
 
     if (state.currentPage === 'reports' && state.reportsView === 'details') {
         const selectedReport = (Array.isArray(state.reports) ? state.reports : [])

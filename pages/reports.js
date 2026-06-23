@@ -96,6 +96,10 @@ function isReportDetailsPageActive() {
     return state.currentPage === 'reports' && state.reportsView === 'details';
 }
 
+function isReportSummaryPageActive() {
+    return state.currentPage === 'reports' && state.reportsView === 'summary';
+}
+
 function teardownReportsTopBarBorder() {
     if (typeof cleanupReportsTopBarBorder === 'function') {
         cleanupReportsTopBarBorder();
@@ -225,19 +229,45 @@ function setupReportsTopBarBorder() {
     const root = document.getElementById('root');
     const topBar = document.querySelector('.top-bar');
     if (!root || !topBar) return;
-    const scrollRoot = document.querySelector('.reports-form-page, .reports-details-page') || root;
+    const scrollRoot = document.querySelector('.reports-form-page, .reports-details-page, .reports-summary-page') || root;
+    const summaryBarTitle = topBar.querySelector('.reports-summary-topbar-title');
+    const summaryPageTitle = scrollRoot.querySelector?.('.reports-summary-title');
+    const isSummaryView = isReportSummaryPageActive() && summaryBarTitle && summaryPageTitle;
 
     const update = () => {
         if (state.currentPage !== 'reports') return;
         topBar.classList.toggle('top-bar-stuck-border', scrollRoot.scrollTop > 1);
+
+        if (isSummaryView) {
+            const topBarRect = topBar.getBoundingClientRect();
+            const titleRect = summaryPageTitle.getBoundingClientRect();
+            const hiddenPx = topBarRect.bottom - titleRect.top;
+            const threshold = Math.max(10, Math.round((titleRect.height || 34) * 0.3));
+            const shouldSwapTitle = hiddenPx >= threshold;
+
+            summaryBarTitle.style.opacity = shouldSwapTitle ? '1' : '0';
+            summaryPageTitle.style.opacity = shouldSwapTitle ? '0' : '1';
+        }
     };
 
     scrollRoot.addEventListener('scroll', update, { passive: true });
+    window.addEventListener('resize', update);
+
+    if (isSummaryView) {
+        summaryBarTitle.style.opacity = '0';
+        summaryPageTitle.style.opacity = '1';
+    }
+
     requestAnimationFrame(update);
 
     cleanupReportsTopBarBorder = () => {
         scrollRoot.removeEventListener('scroll', update);
+        window.removeEventListener('resize', update);
         topBar.classList.remove('top-bar-stuck-border');
+        if (isSummaryView) {
+            summaryBarTitle.style.opacity = '0';
+            summaryPageTitle.style.opacity = '1';
+        }
     };
 }
 
@@ -469,6 +499,16 @@ function closeReportDetailsPage() {
     state.selectedReportId = null;
     state.reportsView = 'list';
     render();
+}
+
+function closeReportsSummaryPage() {
+    state.reportsSummaryRange = null;
+    state.reportsView = 'list';
+    render();
+}
+
+function printReportsSummaryPage() {
+    window.print();
 }
 
 function getSelectedReportForDetails() {
@@ -999,6 +1039,12 @@ export function renderReportsPage() {
         return;
     }
 
+    if (isReportSummaryPageActive()) {
+        const range = state.reportsSummaryRange || {};
+        renderReportsSummaryPage(range.startDate, range.endDate);
+        return;
+    }
+
     const contentContainer = createElement('div', 'reports-page');
     const selectedCycle = state.cycles?.find(c => c.id === state.selectedCycleId);
 
@@ -1460,7 +1506,9 @@ export function openReportsSummaryModal() {
             return;
         }
         overlay.remove();
-        renderReportsSummaryPage(fromIso, toIso);
+        state.reportsSummaryRange = { startDate: fromIso, endDate: toIso };
+        state.reportsView = 'summary';
+        render();
     });
 
     controls.append(cancelBtn, showBtn);
@@ -1521,6 +1569,71 @@ function openReportsSummaryModalLegacy() {
 // 🌟 Страница сводного отчета
 // ======================================================================
 function renderReportsSummaryPage(startDate, endDate) {
+    const root = document.getElementById('root');
+    const page = createElement('div', 'reports-summary-page');
+    const title = createElement('h3', 'reports-summary-title', 'Сводный отчёт');
+    const range = state.reportsSummaryRange || { startDate, endDate };
+    const from = formatReportIsoDate(range.startDate || startDate || getTodayDateString());
+    const to = formatReportIsoDate(range.endDate || endDate || getTodayDateString());
+
+    page.append(title);
+
+    const reports = getSortedReports()
+        .filter((report) => {
+            const reportDate = parseReportDate(report?.date);
+            return reportDate >= parseReportDate(from) && reportDate <= parseReportDate(to);
+        })
+        .sort((a, b) => parseReportDate(b?.date) - parseReportDate(a?.date));
+
+    if (!reports.length) {
+        page.append(createElement('div', 'reports-summary-empty', 'За выбранный период отчётов нет.'));
+        root.append(page);
+        setupReportsTopBarBorder();
+        return;
+    }
+
+    const metricNamesSet = new Set();
+    reports.forEach((report) => {
+        (report.metrics || []).forEach((metric) => {
+            const name = String(metric?.name || '').trim();
+            if (name) metricNamesSet.add(name);
+        });
+    });
+    const metricNames = Array.from(metricNamesSet);
+
+    const tableWrap = createElement('div', 'reports-summary-table-wrap');
+    const table = createElement('table', 'reports-summary-table');
+    const thead = createElement('thead');
+    const headerRow = createElement('tr');
+
+    headerRow.append(createElement('th', null, 'Дата'));
+    metricNames.forEach((name) => headerRow.append(createElement('th', null, name)));
+    headerRow.append(createElement('th', null, 'Комментарий'));
+    thead.append(headerRow);
+    table.append(thead);
+
+    const tbody = createElement('tbody');
+    reports.forEach((report) => {
+        const row = createElement('tr');
+        row.append(createElement('td', null, report.date || ''));
+
+        metricNames.forEach((name) => {
+            const metric = (report.metrics || []).find((item) => String(item?.name || '').trim() === name);
+            row.append(createElement('td', null, metric ? metric.value : ''));
+        });
+
+        row.append(createElement('td', null, report.comment || ''));
+        tbody.append(row);
+    });
+
+    table.append(tbody);
+    tableWrap.append(table);
+    page.append(tableWrap);
+    root.append(page);
+    setupReportsTopBarBorder();
+}
+
+function renderReportsSummaryPageLegacyGenerated(startDate, endDate) {
     const root = document.getElementById('root');
     root.innerHTML = '';
 
@@ -2134,6 +2247,8 @@ window.openReportsCompareModal = openCompareModal;
 window.isReportFormPageActive = isReportFormPageActive;
 window.closeReportFormPage = closeReportFormPage;
 window.closeReportDetailsPage = closeReportDetailsPage;
+window.closeReportsSummaryPage = closeReportsSummaryPage;
+window.printReportsSummaryPage = printReportsSummaryPage;
 window.editSelectedReportDetailsPage = editSelectedReportDetailsPage;
 window.submitReportFormPage = submitReportFormPage;
 window.syncReportFormSaveButton = syncReportFormSaveButton;

@@ -232,7 +232,8 @@ export async function openImageMediaPicker(options = {}) {
             return await pickNativeCameraFiles(source, options);
         } catch (error) {
             if (error?.message && /cancel/i.test(String(error.message))) return [];
-            console.warn('[media-picker] native picker failed, falling back to file input:', error);
+            console.warn('[media-picker] native picker failed:', error);
+            return [];
         }
     }
 

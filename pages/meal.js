@@ -18,7 +18,7 @@
     writeBatch
 } from "../offline/firestore-ops.js";
 import { Capacitor } from '@capacitor/core';
-import { BarcodeFormat, BarcodeScanner } from '@capacitor-mlkit/barcode-scanning';
+import { BarcodeFormat, BarcodeScanner, LensFacing } from '@capacitor-mlkit/barcode-scanning';
 const mealOpenState = JSON.parse(localStorage.getItem('mealOpenState') || '{}');
 import {
     getCycleDocRef,
@@ -3102,7 +3102,7 @@ function isMealNativeBarcodeScannerAvailable() {
 }
 
 function getBarcodeValueFromNativeResult(result) {
-    const barcode = result?.barcodes?.find(item => normalizeMealBarcode(item?.rawValue || item?.displayValue));
+    const barcode = result?.barcode || result?.barcodes?.find(item => normalizeMealBarcode(item?.rawValue || item?.displayValue));
     return normalizeMealBarcode(barcode?.rawValue || barcode?.displayValue);
 }
 
@@ -3367,9 +3367,23 @@ function openMealBarcodeScreen({
     let detector = null;
     let scannerResolved = false;
     let nativeScanActive = false;
+    let nativeScanListener = null;
+    let scannerRunId = 0;
+    let barcodeScreenDisposed = false;
 
     const stopScanner = () => {
+        scannerRunId += 1;
         scannerResolved = true;
+        screen.classList.remove('meal-barcode-screen--native-scanning');
+        document.body.classList.remove('meal-barcode-native-scanner-active');
+        if (nativeScanListener) {
+            const listener = nativeScanListener;
+            nativeScanListener = null;
+            try {
+                const removePromise = listener.remove?.();
+                removePromise?.catch?.(() => {});
+            } catch (_) {}
+        }
         if (nativeScanActive) {
             nativeScanActive = false;
             try {
@@ -3385,6 +3399,24 @@ function openMealBarcodeScreen({
             videoStream.getTracks().forEach(track => track.stop());
             videoStream = null;
         }
+    };
+
+    const isBarcodeScreenActive = () => (
+        !barcodeScreenDisposed &&
+        screen.isConnected &&
+        mealOverlayStack.includes(screen)
+    );
+
+    const isScannerRunCurrent = (runId) => (
+        runId === scannerRunId &&
+        isBarcodeScreenActive() &&
+        activeMode === 'scanner' &&
+        !scannerResolved
+    );
+
+    const disposeBarcodeScreen = () => {
+        barcodeScreenDisposed = true;
+        stopScanner();
     };
 
     const popBarcodeOverlay = () => {
@@ -3444,7 +3476,7 @@ function openMealBarcodeScreen({
     };
 
     const handleBack = () => {
-        stopScanner();
+        disposeBarcodeScreen();
         if (isCreate && preloadedCreate) {
             state.createFoodBarcodeDraft = '';
             state.createFoodBackTarget = null;
@@ -3516,6 +3548,7 @@ function openMealBarcodeScreen({
     }
 
     const setMode = (mode) => {
+        if (barcodeScreenDisposed) return;
         activeMode = mode;
         keyboardBtn.classList.toggle('active', mode === 'manual');
         photoBtn.classList.toggle('active', mode === 'photo');
@@ -3523,6 +3556,7 @@ function openMealBarcodeScreen({
         scannerBox.style.display = mode === 'scanner' ? '' : 'none';
         manualBox.style.display = mode === 'manual' ? '' : 'none';
         if (mode === 'scanner') {
+            if (!isBarcodeScreenActive()) return;
             scannerResolved = false;
             void startScanner();
         } else {
@@ -3641,52 +3675,84 @@ function openMealBarcodeScreen({
     };
 
     async function startScanner() {
-        if (activeMode !== 'scanner') return;
+        if (activeMode !== 'scanner' || !isBarcodeScreenActive()) return;
+        const runId = ++scannerRunId;
         scannerFallback.textContent = 'Запуск сканера...';
         scannerVideo.style.display = 'none';
 
         if (isMealNativeBarcodeScannerAvailable()) {
             if (nativeScanActive) return;
             nativeScanActive = true;
-            scannerFallback.textContent = 'Открываем сканер камеры...';
+            scannerFallback.textContent = 'Открываем камеру...';
 
             try {
                 const support = await BarcodeScanner.isSupported();
+                if (!isScannerRunCurrent(runId)) return;
                 if (!support?.supported) {
+                    nativeScanActive = false;
                     scannerFallback.textContent = 'Сканер камеры недоступен на этом устройстве. Введите штрихкод вручную.';
                     return;
                 }
 
                 const hasPermission = await ensureMealBarcodeNativePermission();
+                if (!isScannerRunCurrent(runId)) return;
                 if (!hasPermission) {
+                    nativeScanActive = false;
                     scannerFallback.textContent = 'Разрешите доступ к камере в настройках iPhone или введите штрихкод вручную.';
                     showToast('Нет доступа к камере');
                     return;
                 }
 
-                if (activeMode !== 'scanner' || scannerResolved) return;
+                if (!isScannerRunCurrent(runId)) return;
 
-                const result = await BarcodeScanner.scan({
-                    formats: MEAL_BARCODE_NATIVE_FORMATS,
-                    autoZoom: true
-                });
-                if (activeMode !== 'scanner' || scannerResolved) return;
+                screen.classList.add('meal-barcode-screen--native-scanning');
+                document.body.classList.add('meal-barcode-native-scanner-active');
 
-                const value = getBarcodeValueFromNativeResult(result);
-                if (value) {
+                nativeScanListener = await BarcodeScanner.addListener('barcodeScanned', async (result) => {
+                    if (!isScannerRunCurrent(runId)) return;
+                    const value = getBarcodeValueFromNativeResult(result);
+                    if (!value) return;
                     scannerResolved = true;
                     await handleResolvedBarcode(value);
+                });
+                if (!isScannerRunCurrent(runId)) {
+                    const listener = nativeScanListener;
+                    nativeScanListener = null;
+                    try {
+                        const removePromise = listener?.remove?.();
+                        removePromise?.catch?.(() => {});
+                    } catch (_) {}
                     return;
                 }
 
-                scannerFallback.textContent = 'Штрихкод не найден. Попробуйте снова или введите вручную.';
+                await BarcodeScanner.startScan({
+                    formats: MEAL_BARCODE_NATIVE_FORMATS,
+                    lensFacing: LensFacing.Back
+                });
+                if (!isScannerRunCurrent(runId)) return;
+
+                scannerFallback.textContent = '';
             } catch (error) {
                 console.warn('native barcode scanner failed', error);
-                if (activeMode === 'scanner' && !scannerResolved) {
+                const shouldShowError = isScannerRunCurrent(runId);
+                screen.classList.remove('meal-barcode-screen--native-scanning');
+                document.body.classList.remove('meal-barcode-native-scanner-active');
+                if (nativeScanListener) {
+                    const listener = nativeScanListener;
+                    nativeScanListener = null;
+                    try {
+                        const removePromise = listener.remove?.();
+                        removePromise?.catch?.(() => {});
+                    } catch (_) {}
+                }
+                nativeScanActive = false;
+                try {
+                    const stopPromise = BarcodeScanner.stopScan?.();
+                    stopPromise?.catch?.(() => {});
+                } catch (_) {}
+                if (shouldShowError) {
                     scannerFallback.textContent = 'Сканирование отменено или недоступно. Попробуйте снова или введите вручную.';
                 }
-            } finally {
-                nativeScanActive = false;
             }
             return;
         }
@@ -3704,7 +3770,7 @@ function openMealBarcodeScreen({
                 video: { facingMode: { ideal: 'environment' } },
                 audio: false
             });
-            if (activeMode !== 'scanner' || scannerResolved) {
+            if (!isScannerRunCurrent(runId)) {
                 videoStream.getTracks().forEach(track => track.stop());
                 videoStream = null;
                 return;
@@ -3716,7 +3782,7 @@ function openMealBarcodeScreen({
             scannerResolved = false;
 
             const tick = async () => {
-                if (scannerResolved || activeMode !== 'scanner') return;
+                if (!isScannerRunCurrent(runId)) return;
                 try {
                     const codes = await detector.detect(scannerVideo);
                     const value = codes?.[0]?.rawValue || '';
@@ -3731,7 +3797,9 @@ function openMealBarcodeScreen({
             tick();
         } catch (error) {
             console.warn('barcode scanner start failed', error);
-            scannerFallback.textContent = 'Не удалось открыть камеру. Введите штрихкод вручную.';
+            if (isScannerRunCurrent(runId)) {
+                scannerFallback.textContent = 'Не удалось открыть камеру. Введите штрихкод вручную.';
+            }
         }
     }
 
@@ -3751,12 +3819,14 @@ function openMealBarcodeScreen({
             subtitle: 'Выберите фото, где хорошо виден штрихкод.',
             allowCamera: false
         });
+        if (!isBarcodeScreenActive() || activeMode !== 'photo') return;
         await handleBarcodePhotoFile(file);
     };
 
     const handleBarcodePhotoFile = async (file) => {
+        if (!isBarcodeScreenActive()) return;
         if (!file) {
-            setMode('scanner');
+            setMode('manual');
             return;
         }
         if (!('BarcodeDetector' in window)) {
@@ -3806,7 +3876,7 @@ function openMealBarcodeScreen({
                 state.mealSearchReturnTab = state.mealSearchTab || 'products';
                 state.mealView = 'create';
                 if (preloadedCreate) {
-                    stopScanner();
+                    disposeBarcodeScreen();
                     popMealOverlay();
                     return;
                 }
@@ -3823,7 +3893,7 @@ function openMealBarcodeScreen({
         body.append(skipBtn);
     }
     screen.append(topBar, body);
-    screen._mealOverlayCleanup = stopScanner;
+    screen._mealOverlayCleanup = disposeBarcodeScreen;
 
     attachMealOverlayTopbarMode(screen);
     pushMealOverlay(screen);
@@ -17699,6 +17769,9 @@ function renderCreateFood() {
                 fat: Number(fat.value),
                 carbs: Number(carbs.value),
                 calories: Number(calories.value)
+            }, {
+                skipBarcodeDuplicateCheck: Boolean(draftBarcode),
+                backgroundGlobalMirror: true
             });
 
             if (!foodId) {
@@ -19339,6 +19412,8 @@ function renderRecipeListAppend(container, recipes, onDeleted = null) {
 
 async function addFood(food, opts = {}) {
     const skipGlobalMirror = Boolean(opts.skipGlobalMirror);
+    const skipBarcodeDuplicateCheck = Boolean(opts.skipBarcodeDuplicateCheck);
+    const backgroundGlobalMirror = opts.backgroundGlobalMirror !== false;
     const libCol = getMealLibraryFoodsCollection();
     if (!libCol) {
         showToast('Не выбран контекст для сохранения продукта');
@@ -19346,7 +19421,7 @@ async function addFood(food, opts = {}) {
     }
     const barcode = normalizeMealBarcode(food?.barcode);
 
-    if (barcode && !skipGlobalMirror) {
+    if (barcode && !skipGlobalMirror && !skipBarcodeDuplicateCheck) {
         const duplicate = await findGlobalFoodByBarcode(barcode);
         if (duplicate) {
             const error = new Error('meal_barcode_duplicate');
@@ -19371,10 +19446,27 @@ async function addFood(food, opts = {}) {
     }
 
     if (barcode && !skipGlobalMirror) {
-        const globalId = await publishBarcodeFoodToGlobalCatalog(docRef.id, payload);
-        payload.sharedGlobalCatalogId = globalId;
-        payload.sharedGlobalSharedAt = Date.now();
-        payload.sharedGlobalCreatedByUid = getCurrentAuthUid();
+        const publishPromise = publishBarcodeFoodToGlobalCatalog(docRef.id, payload)
+            .then((globalId) => {
+                payload.sharedGlobalCatalogId = globalId;
+                payload.sharedGlobalSharedAt = Date.now();
+                payload.sharedGlobalCreatedByUid = getCurrentAuthUid();
+                return globalId;
+            })
+            .catch((error) => {
+                console.warn('barcode global catalog publish failed', error?.code || error);
+                if (error?.code === 'meal/barcode-duplicate') {
+                    showToast('Продукт сохранен, но такой штрихкод уже есть в общей базе');
+                    return;
+                }
+                showToast('Продукт сохранен локально. Не удалось добавить в общую базу.');
+            });
+
+        if (backgroundGlobalMirror) {
+            void publishPromise;
+        } else {
+            await publishPromise;
+        }
     }
 
     return docRef.id;

@@ -22266,6 +22266,32 @@ button.action-btn.action-edit.meal-action-stub.meal-action-stub-pressed svg {
     flex: 0 0 auto;
 }
 
+body.meal-barcode-native-scanner-active,
+body.meal-barcode-native-scanner-active .container,
+body.meal-barcode-native-scanner-active #root,
+body.meal-barcode-native-scanner-active .meal-shell,
+.meal-barcode-native-scanner-active .meal-overlay-layer,
+.meal-barcode-native-scanner-active .meal-barcode-screen,
+.meal-barcode-native-scanner-active .meal-barcode-body {
+    background: transparent !important;
+}
+
+body.meal-barcode-native-scanner-active .meal-main-layer {
+    opacity: 0;
+    pointer-events: none;
+}
+
+.meal-barcode-screen--native-scanning .meal-barcode-topbar {
+    position: relative;
+    z-index: 4;
+    background: #eeeff3;
+}
+
+.meal-barcode-screen--native-scanning .meal-barcode-body > * {
+    position: relative;
+    z-index: 2;
+}
+
 .meal-barcode-body {
     flex: 1 1 auto;
     min-height: 0;
@@ -22308,10 +22334,20 @@ button.action-btn.action-edit.meal-action-stub.meal-action-stub-pressed svg {
     justify-content: center;
 }
 
+.meal-barcode-screen--native-scanning .meal-barcode-scanner-box {
+    z-index: 1;
+    background: transparent;
+    box-shadow: 0 0 0 9999px #eeeff3;
+}
+
 .meal-barcode-video {
     width: 100%;
     height: 100%;
     object-fit: cover;
+}
+
+.meal-barcode-screen--native-scanning .meal-barcode-video {
+    display: none !important;
 }
 
 .meal-barcode-scanner-fallback {
@@ -22326,6 +22362,12 @@ button.action-btn.action-edit.meal-action-stub.meal-action-stub-pressed svg {
     font-size: 14px;
     line-height: 1.35;
     text-align: center;
+}
+
+.meal-barcode-screen--native-scanning .meal-barcode-scanner-fallback {
+    background: transparent;
+    color: rgba(255, 255, 255, 0.74);
+    pointer-events: none;
 }
 
 .meal-barcode-scanner-line {
@@ -22562,7 +22604,8 @@ button.action-btn.action-edit.meal-action-stub.meal-action-stub-pressed svg {
 }
 
 .top-bar.top-bar--reports-form,
-.top-bar.top-bar--reports-details {
+.top-bar.top-bar--reports-details,
+.top-bar.top-bar--reports-summary {
     display: grid;
     grid-template-columns: 36px minmax(0, 1fr) auto;
     align-items: center;
@@ -22571,7 +22614,8 @@ button.action-btn.action-edit.meal-action-stub.meal-action-stub-pressed svg {
 }
 
 .top-bar.top-bar--reports-details .top-back-btn,
-.top-bar.top-bar--reports-form .top-back-btn {
+.top-bar.top-bar--reports-form .top-back-btn,
+.top-bar.top-bar--reports-summary .top-back-btn {
     grid-column: 1;
     justify-self: start;
 }
@@ -22596,6 +22640,11 @@ button.action-btn.action-edit.meal-action-stub.meal-action-stub-pressed svg {
     text-align: center;
 }
 
+.reports-summary-topbar-title {
+    opacity: 0;
+    transition: opacity 0.14s ease;
+}
+
 .reports-details-topbar-edit {
     grid-column: 3;
     justify-self: end;
@@ -22617,6 +22666,30 @@ button.action-btn.action-edit.meal-action-stub.meal-action-stub-pressed svg {
 .reports-details-topbar-edit:not(:disabled):active {
     transform: scale(0.97);
     color: #6da2dc;
+}
+
+.reports-summary-print-topbar {
+    grid-column: 3;
+    justify-self: end;
+    min-height: 34px;
+    border: none;
+    border-radius: 14px;
+    background: #3e8ce1;
+    color: #fff;
+    padding: 0 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-size: 13px;
+    line-height: 1;
+    font-weight: 800;
+    letter-spacing: -0.01em;
+}
+
+.reports-summary-print-topbar:active {
+    transform: scale(0.97);
+    background: #2f7ed2;
 }
 
 .reports-form-save-top-btn {
@@ -22941,6 +23014,111 @@ button.action-btn.action-plan.report-action-duplicate {
     overflow-x: hidden;
     -webkit-overflow-scrolling: touch;
     overscroll-behavior-y: contain;
+}
+
+.reports-summary-page {
+    height: calc(var(--app-height, 100dvh) - var(--top-bar-height));
+    min-height: 0;
+    box-sizing: border-box;
+    padding: 8px 0 calc(var(--bottom-nav-clearance) + 18px);
+    background: #eeeff3;
+    overflow: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-y: contain;
+}
+
+.reports-summary-title {
+    margin: 4px 10px 18px;
+    color: #111827;
+    font-size: 24px;
+    line-height: 1.12;
+    font-weight: 900;
+    letter-spacing: -0.04em;
+    transition: opacity 0.14s ease;
+}
+
+.reports-summary-empty {
+    margin: 0 10px;
+    padding: 16px 14px;
+    border-radius: 16px;
+    background: #fff;
+    color: #7b8794;
+    font-size: 14px;
+    line-height: 1.35;
+    border: 0.5px solid #d8dde6;
+}
+
+.reports-summary-table-wrap {
+    width: 100%;
+    overflow: auto;
+    -webkit-overflow-scrolling: touch;
+}
+
+.reports-summary-table {
+    width: 100%;
+    min-width: 520px;
+    border-collapse: collapse;
+    background: #f7f8fb;
+    color: #111827;
+}
+
+.reports-summary-table th,
+.reports-summary-table td {
+    border: 1px solid #d2d6de;
+    padding: 8px 7px;
+    text-align: center;
+    vertical-align: middle;
+    font-size: 13px;
+    line-height: 1.25;
+}
+
+.reports-summary-table th {
+    background: #eaedf3;
+    font-weight: 800;
+}
+
+.reports-summary-table td:first-child {
+    font-weight: 800;
+    white-space: nowrap;
+}
+
+.reports-summary-table td:last-child {
+    min-width: 150px;
+}
+
+@media print {
+    .top-bar.top-bar--reports-summary,
+    .navigation {
+        display: none !important;
+    }
+
+    .reports-summary-page {
+        height: auto !important;
+        overflow: visible !important;
+        padding: 0 !important;
+        background: #fff !important;
+    }
+
+    .reports-summary-title {
+        opacity: 1 !important;
+        margin: 0 0 12pt !important;
+        font-size: 18pt !important;
+    }
+
+    .reports-summary-table-wrap {
+        overflow: visible !important;
+    }
+
+    .reports-summary-table {
+        min-width: 0 !important;
+        font-size: 9pt;
+    }
+
+    .reports-summary-table th,
+    .reports-summary-table td {
+        padding: 3pt;
+        font-size: 9pt;
+    }
 }
 
 .reports-details-page {
