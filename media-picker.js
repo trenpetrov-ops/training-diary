@@ -89,8 +89,10 @@ function openSourceSheet(options = {}) {
             window.removeEventListener('resize', reposition);
             window.removeEventListener('scroll', reposition, true);
             overlay.classList.add('is-closing');
-            window.setTimeout(() => overlay.remove(), 180);
-            resolve(source);
+            window.setTimeout(() => {
+                overlay.remove();
+                resolve(source);
+            }, 180);
         };
 
         if (allowCamera) {
@@ -193,19 +195,30 @@ async function cameraPhotoToFile(photo, index = 0) {
     const ext = extensionFromPhoto(photo);
     const type = blob.type || (ext === 'png' ? 'image/png' : 'image/jpeg');
     const filename = `photo-${Date.now()}-${index + 1}.${ext}`;
-    return new File([blob], filename, { type });
+    const file = new File([blob], filename, { type });
+    const nativePath = String(photo?.path || '').trim();
+    if (nativePath) {
+        Object.defineProperty(file, '__nativePath', {
+            value: nativePath,
+            configurable: true
+        });
+    }
+    return file;
 }
 
 async function pickNativeCameraFiles(source, options = {}) {
     const quality = Number.isFinite(options.quality) ? Math.max(1, Math.min(100, Number(options.quality))) : 85;
     const multiple = Boolean(options.multiple);
 
-    if (source === 'gallery' && multiple && typeof Camera.pickImages === 'function') {
+    if (source === 'gallery' && typeof Camera.pickImages === 'function') {
         const result = await Camera.pickImages({
             quality,
-            limit: Number.isFinite(options.limit) ? Math.max(1, Number(options.limit)) : undefined
+            limit: multiple
+                ? (Number.isFinite(options.limit) ? Math.max(1, Number(options.limit)) : undefined)
+                : 1
         });
-        const files = await Promise.all((result?.photos || []).map(cameraPhotoToFile));
+        const photos = multiple ? (result?.photos || []) : (result?.photos || []).slice(0, 1);
+        const files = await Promise.all(photos.map(cameraPhotoToFile));
         return files.filter(Boolean);
     }
 
@@ -222,16 +235,16 @@ async function pickNativeCameraFiles(source, options = {}) {
     return file ? [file] : [];
 }
 
-export async function openImageMediaPicker(options = {}) {
-    const source = await openSourceSheet(options);
-    if (!source) return [];
+function isNativeCameraPickerAvailable() {
+    return Capacitor.isNativePlatform?.() === true && Capacitor.isPluginAvailable?.('Camera') !== false;
+}
 
-    const isNative = Capacitor.isNativePlatform?.() === true;
-    if (isNative && source !== 'file') {
+async function pickImageMediaSource(source, options = {}) {
+    if (isNativeCameraPickerAvailable() && source !== 'file') {
         try {
             return await pickNativeCameraFiles(source, options);
         } catch (error) {
-            if (error?.message && /cancel/i.test(String(error.message))) return [];
+            if (error?.message && /cancel|user cancelled|canceled/i.test(String(error.message))) return [];
             console.warn('[media-picker] native picker failed:', error);
             return [];
         }
@@ -242,4 +255,18 @@ export async function openImageMediaPicker(options = {}) {
         multiple: options.multiple,
         accept: options.accept || IMAGE_ACCEPT
     });
+}
+
+export function openImageGallery(options = {}) {
+    return pickImageMediaSource('gallery', options);
+}
+
+export function openImageCamera(options = {}) {
+    return pickImageMediaSource('camera', options);
+}
+
+export async function openImageMediaPicker(options = {}) {
+    const source = await openSourceSheet(options);
+    if (!source) return [];
+    return pickImageMediaSource(source, options);
 }

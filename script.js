@@ -491,6 +491,7 @@ let state = {
     // 🍽️ ПИТАНИЕ 👇
     selectedFoods: new Set(),
     mealView: 'main',
+    mealBarcodeScannerOpen: false,
     currentMealId: null,
     mealSearchTab: 'all',
     /** Вкладка «база»: английская (FatSecret) или заглушка «база пользователей». */
@@ -13587,6 +13588,7 @@ const MEAL_VIEWS_WITH_HIDDEN_NATIVE_STATUSBAR = new Set([
 
 function shouldHideNativeStatusBarForMealView() {
     if (state.currentPage !== 'meal') return false;
+    if (state.mealBarcodeScannerOpen) return true;
     return MEAL_VIEWS_WITH_HIDDEN_NATIVE_STATUSBAR.has(String(state.mealView || ''));
 }
 

@@ -13904,6 +13904,9 @@ button.delete-food-from-meal-btn {
 .meal-search-topbar.meal-search-topbar--inline-actions.meal-overlay-inline-topbar.meal-search-topbar--product-search-page.meal-monthly-summary-topbar {
     grid-template-columns: minmax(44px, 1fr) auto minmax(44px, 1fr);
 }
+.meal-search-topbar.meal-search-topbar--inline-actions.meal-overlay-inline-topbar.food-details-topbar {
+    grid-template-columns: minmax(44px, 1fr) auto minmax(44px, 1fr);
+}
 .meal-overlay-layer--search .meal-overlay-subpage .create-food-sticky-header .meal-search-topbar.meal-search-topbar--inline-actions.meal-overlay-inline-topbar {
     grid-template-columns: minmax(44px, 1fr) auto minmax(44px, 1fr);
 }
@@ -14563,6 +14566,21 @@ button.delete-food-from-meal-btn {
 .meal-search-shared-badge svg {
     width: 13px;
     height: 13px;
+}
+.meal-search-barcode-badge {
+    width: 17px;
+    height: 17px;
+    border-radius: 5px;
+    background: rgba(38, 142, 255, 0.1);
+    color: #268eff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+}
+.meal-search-barcode-badge svg {
+    width: 12px;
+    height: 12px;
 }
 .meal-search-item-desc {
     font-size: 12px;
@@ -22541,36 +22559,32 @@ body.meal-barcode-native-scanner-active .meal-main-layer {
 }
 
 .meal-barcode-summary {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 14px;
+    display: block;
     border-radius: 16px;
     background: #f7f8fb;
     border: 1px solid #e1e4eb;
     padding: 12px 14px;
+    color: #111827;
+}
+
+.meal-barcode-summary__svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    max-height: 112px;
+    overflow: visible;
 }
 
 .meal-barcode-summary__bars {
-    height: 34px;
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    color: #111827;
-}
-
-.meal-barcode-summary__bars span {
-    display: block;
-    background: currentColor;
-    border-radius: 999px;
+    fill: currentColor;
 }
 
 .meal-barcode-summary__number {
-    color: #111827;
-    font-size: 14px;
-    font-weight: 700;
-    letter-spacing: 0.08em;
-    white-space: nowrap;
+    fill: currentColor;
+    font-family: "Courier New", monospace;
+    font-size: 8px;
+    font-weight: 600;
+    letter-spacing: 0.8px;
 }
 
 .meal-search-item-desc--barcode {
