@@ -89,10 +89,8 @@ function openSourceSheet(options = {}) {
             window.removeEventListener('resize', reposition);
             window.removeEventListener('scroll', reposition, true);
             overlay.classList.add('is-closing');
-            window.setTimeout(() => {
-                overlay.remove();
-                resolve(source);
-            }, 180);
+            window.setTimeout(() => overlay.remove(), 180);
+            resolve(source);
         };
 
         if (allowCamera) {
@@ -222,6 +220,20 @@ async function pickNativeCameraFiles(source, options = {}) {
         return files.filter(Boolean);
     }
 
+    if (source === 'camera') {
+        const currentPermissions = await Camera.checkPermissions();
+        let cameraPermission = currentPermissions?.camera;
+        if (cameraPermission !== 'granted') {
+            const requestedPermissions = await Camera.requestPermissions({ permissions: ['camera'] });
+            cameraPermission = requestedPermissions?.camera;
+        }
+        if (cameraPermission !== 'granted') {
+            const error = new Error('camera_permission_denied');
+            error.code = 'camera-permission-denied';
+            throw error;
+        }
+    }
+
     const photo = await Camera.getPhoto({
         quality,
         resultType: CameraResultType.Uri,
@@ -246,6 +258,13 @@ async function pickImageMediaSource(source, options = {}) {
         } catch (error) {
             if (error?.message && /cancel|user cancelled|canceled/i.test(String(error.message))) return [];
             console.warn('[media-picker] native picker failed:', error);
+            if (source === 'camera' && error?.code === 'camera-permission-denied') {
+                window.showToast?.('Разрешите доступ к камере в настройках iPhone');
+                return [];
+            }
+            if (source === 'camera') {
+                return pickFilesWithInput({ source: 'camera', multiple: false, accept: IMAGE_ACCEPT });
+            }
             return [];
         }
     }

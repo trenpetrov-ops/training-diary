@@ -21,7 +21,10 @@ import {
     syncSupplementsBottomNavBadge
 } from '../nav/bottom-nav.js';
 import {
-    queueSupplementPlanSave
+    applySupplementIntakeOverlay,
+    queueSupplementPlanSave,
+    setSupplementDoseTakenState,
+    setSupplementIntakeStateValue
 } from '../offline/repositories/supplements-repository.js';
 
 function restoreSupplementsBottomNavForMainPage() {
@@ -4748,7 +4751,7 @@ function renderSupplementCalendarDayPanel(panel, planData, dateStr, options = {}
     panel.append(addBtn);
 }
 
-async function toggleSupplementDoseTaken({ dateStr, supplementName }) {
+function toggleSupplementDoseTaken({ dateStr, supplementName }) {
     const plan = JSON.parse(JSON.stringify(state.supplementPlan || { supplements: [], data: [] }));
     const dayIndex = (plan.data || []).findIndex(day => day.date === dateStr);
 
@@ -4760,15 +4763,27 @@ async function toggleSupplementDoseTaken({ dateStr, supplementName }) {
     if (!hasSupplementDoseValue(dayRecord.doses[supplementName])) return;
 
     const currentDose = parseSupplementDoseValue(dayRecord.doses[supplementName]);
+    const nextTaken = !currentDose.taken;
     dayRecord.doses[supplementName] = buildSupplementDoseValue({
         dosage: currentDose.dosage,
         tablets: currentDose.tablets,
         times: currentDose.times,
-        taken: !currentDose.taken
+        taken: nextTaken,
+        style: currentDose.style
     });
 
-    await updateSupplementPlanInFirestore(plan);
+    state.supplementIntake = setSupplementIntakeStateValue(
+        state.supplementIntake,
+        dateStr,
+        supplementName,
+        nextTaken
+    );
+    state.supplementPlan = applySupplementIntakeOverlay(plan, state.supplementIntake);
     renderSupplementsPage();
+    void setSupplementDoseTakenState(getCycleDocRef(), dateStr, supplementName, nextTaken).catch((error) => {
+        console.error('Не удалось поставить отметку приема в очередь:', error);
+        showToast('Не удалось сохранить отметку приема');
+    });
 }
 
 function openSupplementDoseModal({ dateStr, supplementName = '', isNew = false, mergeRange = null }) {

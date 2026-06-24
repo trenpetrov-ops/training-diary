@@ -3210,6 +3210,30 @@ function createMealBarcodeSummary(barcode) {
     return wrap;
 }
 
+function createMealBarcodeFormControl(getBarcode, onRequestBarcode) {
+    const root = createElement('div', 'create-food-barcode-form-control');
+    const renderControl = () => {
+        root.innerHTML = '';
+        const barcode = normalizeMealBarcode(getBarcode?.());
+        const action = createElement(
+            'button',
+            `create-food-barcode-form-action${barcode ? ' has-barcode' : ''}`,
+            barcode ? 'Изменить штрихкод' : 'Добавить штрихкод'
+        );
+        action.type = 'button';
+        action.addEventListener('click', () => onRequestBarcode?.());
+
+        if (barcode) root.append(createMealBarcodeSummary(barcode), action);
+        else {
+            action.prepend(createElement('span', 'create-food-barcode-form-action__icon'));
+            action.querySelector('.create-food-barcode-form-action__icon').innerHTML = getMealBarcodeIconMarkup();
+            root.append(action);
+        }
+    };
+    renderControl();
+    return { element: root, render: renderControl };
+}
+
 async function findGlobalFoodByBarcode(barcode) {
     const safe = normalizeMealBarcode(barcode);
     if (!safe) return null;
@@ -3408,7 +3432,8 @@ function openMealBarcodeScreen({
     backTarget = 'search',
     mealId = null,
     baseMode = 'user',
-    preloadedCreate = false
+    preloadedCreate = false,
+    onResolved = null
 } = {}) {
     ensureMealShell();
     if (mealId) state.currentMealId = mealId;
@@ -3654,6 +3679,12 @@ function openMealBarcodeScreen({
     };
 
     const openCreateFoodWithBarcode = (barcode) => {
+        if (typeof onResolved === 'function') {
+            disposeBarcodeScreen();
+            popBarcodeOverlay();
+            onResolved(normalizeMealBarcode(barcode));
+            return;
+        }
         state.createFoodBarcodeDraft = normalizeMealBarcode(barcode);
         state.createFoodBackTarget = backTarget || 'search';
         state.mealSearchReturnTab = state.mealSearchTab || 'products';
@@ -3949,6 +3980,10 @@ function openMealBarcodeScreen({
     if (skipBtn) {
         skipBtn.onclick = () => {
             if (isCreate) {
+                if (typeof onResolved === 'function') {
+                    handleBack();
+                    return;
+                }
                 state.createFoodBarcodeDraft = '';
                 state.createFoodBackTarget = backTarget || 'search';
                 state.mealSearchReturnTab = state.mealSearchTab || 'products';
@@ -10714,6 +10749,8 @@ async function renderEditFood() {
         'create-food-form-scroll-host create-food-form-scroll-host--keyboard-padding-only'
     );
     const formCard = createElement('div', 'create-food-form-card');
+    let editBarcode = normalizeMealBarcode(food.barcode);
+    const initialBarcode = editBarcode;
 
     function createFormRow(labelText, controlEl, required = true, extraClass = '') {
         const row = createElement('div', `create-food-row ${extraClass}`.trim());
@@ -10914,6 +10951,7 @@ async function renderEditFood() {
 
     function getEditFoodFormSnapshot() {
         return JSON.stringify({
+            barcode: editBarcode,
             name: String(name.value || '').trim(),
             description: String(description.value || '').trim(),
             nutritionBasis: String(selectedUnit || '').trim(),
@@ -10932,6 +10970,19 @@ async function renderEditFood() {
 
     const initialEditFoodSnapshot = getEditFoodFormSnapshot();
 
+    const barcodeControl = createMealBarcodeFormControl(
+        () => editBarcode,
+        () => openMealBarcodeScreen({
+            purpose: 'create',
+            backTarget: 'editFood',
+            onResolved: (barcode) => {
+                editBarcode = normalizeMealBarcode(barcode);
+                barcodeControl.render();
+                validateForm();
+            }
+        })
+    );
+
     const rows = [
         createFormRow('Название', name, true),
         createFormRow('Описание', description, false, 'is-textarea'),
@@ -10943,6 +10994,7 @@ async function renderEditFood() {
         createFormRow('Калории', calories, true)
     ];
 
+    formCard.append(barcodeControl.element);
     rows.forEach(row => formCard.append(row));
     formCard.append(createCreateFoodRequiredNote());
 
@@ -11008,6 +11060,7 @@ async function renderEditFood() {
         );
 
         const updatedFood = {
+            ...(editBarcode ? { barcode: editBarcode } : {}),
             name: name.value.trim(),
             nameLower: normalizeSearchText(name.value),
             searchTokens: buildMealSearchTokens(name.value),
@@ -11021,6 +11074,25 @@ async function renderEditFood() {
 
         await updateMealLibraryFood(foodRef, updatedFood);
         await syncSharedFoodToGlobalCatalogIfNeeded(state.currentFoodId, updatedFood);
+
+        if (editBarcode && !initialBarcode && !getFoodGlobalCatalogId(food)) {
+            try {
+                await publishBarcodeFoodToGlobalCatalog(state.currentFoodId, {
+                    ...food,
+                    ...updatedFood
+                });
+                updatedFood.sharedGlobalCatalogId = getGlobalBarcodeCatalogId(editBarcode);
+                updatedFood.sharedGlobalSharedAt = Date.now();
+                updatedFood.sharedGlobalCreatedByUid = getCurrentAuthUid();
+            } catch (error) {
+                console.warn('edited food barcode publish failed', error?.code || error);
+                showToast(
+                    error?.code === 'meal/barcode-duplicate'
+                        ? 'Продукт изменён, но такой штрихкод уже есть в общей базе'
+                        : 'Продукт изменён локально. Не удалось добавить его в общую базу.'
+                );
+            }
+        }
 
         if (foodsMapCache && foodsMapLibraryKey === getMealLibraryContextKey()) {
             foodsMapCache[state.currentFoodId] = {
@@ -17549,7 +17621,7 @@ function renderQuickAddStub() {
 // =================================================================
 function renderCreateFood() {
     ensureMealShell();
-    const draftBarcode = normalizeMealBarcode(state.createFoodBarcodeDraft);
+    let draftBarcode = normalizeMealBarcode(state.createFoodBarcodeDraft);
 
     const container = createElement(
         'div',
@@ -17799,9 +17871,19 @@ function renderCreateFood() {
 
     syncPortionInputState();
 
-    if (draftBarcode) {
-        formCard.append(createMealBarcodeSummary(draftBarcode));
-    }
+    const barcodeControl = createMealBarcodeFormControl(
+        () => draftBarcode,
+        () => openMealBarcodeScreen({
+            purpose: 'create',
+            backTarget: 'create',
+            onResolved: (barcode) => {
+                draftBarcode = normalizeMealBarcode(barcode);
+                state.createFoodBarcodeDraft = draftBarcode;
+                barcodeControl.render();
+            }
+        })
+    );
+    formCard.append(barcodeControl.element);
 
     const rows = [
         createFormRow('Название', name, true),

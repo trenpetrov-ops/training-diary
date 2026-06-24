@@ -302,7 +302,9 @@ function createReportPhotoThumb(photo, index, options = {}) {
         btn.addEventListener('click', (event) => {
             event.stopPropagation();
             openReportPhotoViewer(photo.url, {
-                title: photo.name || `Фото ${index + 1}`,
+                title: `Фото ${index + 1}`,
+                photos: options.photos,
+                index,
                 canDelete: Boolean(options.canDelete),
                 onDelete: options.onDelete
             });
@@ -381,7 +383,7 @@ function createReportCard(report) {
 
     const thumbs = card.querySelector('.report-summary-card__photos');
     for (let i = 0; i < 4; i += 1) {
-        thumbs.append(createReportPhotoThumb(photos[i], i));
+        thumbs.append(createReportPhotoThumb(photos[i], i, { photos }));
     }
 
     row.append(dateBlock, card);
@@ -829,38 +831,167 @@ function bindReportLongPress(element, onLongPress, delay = 560) {
     element.addEventListener('contextmenu', (event) => event.preventDefault());
 }
 
+function bindReportPinchZoom(surface, images) {
+    const targets = (Array.isArray(images) ? images : [images]).filter(Boolean);
+    const pointers = new Map();
+    let scale = 1;
+    let translateX = 0;
+    let translateY = 0;
+    let pinchStartDistance = 0;
+    let pinchStartScale = 1;
+    let panStart = null;
+
+    const apply = () => {
+        const transform = `translate3d(${translateX}px, ${translateY}px, 0) scale(${scale})`;
+        targets.forEach((target) => {
+            target.style.transform = transform;
+        });
+    };
+    const reset = () => {
+        scale = 1;
+        translateX = 0;
+        translateY = 0;
+        pinchStartDistance = 0;
+        panStart = null;
+        apply();
+    };
+    const distance = () => {
+        const [first, second] = Array.from(pointers.values());
+        if (!first || !second) return 0;
+        return Math.hypot(second.x - first.x, second.y - first.y);
+    };
+
+    surface.style.touchAction = 'none';
+    targets.forEach((target) => {
+        target.style.transformOrigin = 'center center';
+        target.style.willChange = 'transform';
+    });
+
+    surface.addEventListener('pointerdown', (event) => {
+        pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+        surface.setPointerCapture?.(event.pointerId);
+        if (pointers.size === 2) {
+            pinchStartDistance = distance();
+            pinchStartScale = scale;
+            panStart = null;
+        } else if (pointers.size === 1 && scale > 1) {
+            panStart = {
+                x: event.clientX,
+                y: event.clientY,
+                translateX,
+                translateY
+            };
+        }
+    });
+
+    surface.addEventListener('pointermove', (event) => {
+        if (!pointers.has(event.pointerId)) return;
+        pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+
+        if (pointers.size >= 2 && pinchStartDistance > 0) {
+            event.preventDefault();
+            scale = Math.min(4, Math.max(1, pinchStartScale * (distance() / pinchStartDistance)));
+            if (scale === 1) {
+                translateX = 0;
+                translateY = 0;
+            }
+            apply();
+            return;
+        }
+
+        if (pointers.size === 1 && scale > 1 && panStart) {
+            event.preventDefault();
+            translateX = panStart.translateX + event.clientX - panStart.x;
+            translateY = panStart.translateY + event.clientY - panStart.y;
+            apply();
+        }
+    }, { passive: false });
+
+    const release = (event) => {
+        pointers.delete(event.pointerId);
+        if (pointers.size < 2) pinchStartDistance = 0;
+        if (pointers.size === 0) panStart = null;
+    };
+    surface.addEventListener('pointerup', release);
+    surface.addEventListener('pointercancel', release);
+
+    return {
+        reset,
+        isZoomed: () => scale > 1.01
+    };
+}
+
 function openReportPhotoViewer(url, options = {}) {
     const normalizedUrl = normalizeReportPhotoUrl(url);
     if (!normalizedUrl) return;
 
-    const overlay = createElement('div', 'report-photo-viewer');
-    const img = createElement('img', 'report-photo-viewer__image');
-    applyOfflineMediaSource(img, normalizedUrl, 'photo');
-    img.alt = options.title || 'Фото отчета';
+    const photos = (Array.isArray(options.photos) && options.photos.length
+        ? options.photos
+        : [{ url: normalizedUrl }])
+        .filter((photo) => normalizeReportPhotoUrl(photo?.url));
+    let currentIndex = Number.isInteger(options.index)
+        ? Math.min(Math.max(0, options.index), Math.max(0, photos.length - 1))
+        : Math.max(0, photos.findIndex((photo) => normalizeReportPhotoUrl(photo?.url) === normalizedUrl));
 
+    const overlay = createElement('div', 'report-photo-viewer');
+    const stage = createElement('div', 'report-photo-viewer__stage');
+    const img = createElement('img', 'report-photo-viewer__image');
+    const caption = createElement('div', 'report-photo-viewer__caption');
     const closeBtn = createElement('button', 'report-photo-viewer__close');
     closeBtn.type = 'button';
     closeBtn.setAttribute('aria-label', 'Закрыть');
     closeBtn.textContent = '×';
+    stage.append(img);
+
+    const zoom = bindReportPinchZoom(stage, [img]);
+    const renderCurrent = () => {
+        const currentPhoto = photos[currentIndex];
+        const currentUrl = normalizeReportPhotoUrl(currentPhoto?.url);
+        if (!currentUrl) return;
+        zoom.reset();
+        applyOfflineMediaSource(img, currentUrl, 'photo');
+        img.alt = `Фото ${currentIndex + 1}`;
+        caption.textContent = `Фото ${currentIndex + 1}`;
+    };
+
+    let swipeStartX = 0;
+    let swipeStartY = 0;
+    let swipeStartedAt = 0;
+    stage.addEventListener('pointerdown', (event) => {
+        if (!event.isPrimary) return;
+        swipeStartX = event.clientX;
+        swipeStartY = event.clientY;
+        swipeStartedAt = Date.now();
+    });
+    stage.addEventListener('pointerup', (event) => {
+        if (!event.isPrimary || zoom.isZoomed() || photos.length < 2) return;
+        const diffX = event.clientX - swipeStartX;
+        const diffY = event.clientY - swipeStartY;
+        if (Date.now() - swipeStartedAt > 650 || Math.abs(diffX) < 46 || Math.abs(diffX) <= Math.abs(diffY)) return;
+        currentIndex = (currentIndex + (diffX < 0 ? 1 : -1) + photos.length) % photos.length;
+        renderCurrent();
+    });
 
     closeBtn.addEventListener('click', () => overlay.remove());
     overlay.addEventListener('click', (event) => {
         if (event.target === overlay) overlay.remove();
     });
 
-    overlay.append(img, closeBtn);
+    overlay.append(stage, caption, closeBtn);
 
     if (options.canDelete && typeof options.onDelete === 'function') {
+        overlay.classList.add('report-photo-viewer--editable');
         const deleteBtn = createElement('button', 'report-photo-viewer__delete');
         deleteBtn.type = 'button';
         deleteBtn.textContent = 'Удалить';
         deleteBtn.addEventListener('click', (event) => {
             event.stopPropagation();
-            options.onDelete(() => overlay.remove());
+            options.onDelete(currentIndex, () => overlay.remove());
         });
         overlay.append(deleteBtn);
     }
 
+    renderCurrent();
     document.body.append(overlay);
 }
 
@@ -920,7 +1051,7 @@ function openReportDetailsModal(report) {
         const photosGrid = createElement('div', 'report-details-photos');
         photos.forEach((photo, index) => {
             if (!photo?.url) return;
-            photosGrid.append(createReportPhotoThumb(photo, index));
+            photosGrid.append(createReportPhotoThumb(photo, index, { photos }));
         });
         body.append(photosGrid);
     }
@@ -986,7 +1117,7 @@ function renderReportDetailsPage() {
         const photosGrid = createElement('div', 'report-details-photos');
         photos.forEach((photo, index) => {
             if (!photo?.url) return;
-            photosGrid.append(createReportPhotoThumb(photo, index));
+            photosGrid.append(createReportPhotoThumb(photo, index, { photos }));
         });
         body.append(photosGrid);
     }
@@ -1736,130 +1867,165 @@ function renderReportsSummaryPageLegacyGenerated(startDate, endDate) {
 
 
 // --- Модальное окно сравнения с выбором фото ---
+function createReportsComparePicker(items, initialValue, onChange = null) {
+    const wrap = createElement('div', 'create-food-picker-wrap reports-compare-picker');
+    const field = createElement('button', 'create-food-input create-food-picker-field reports-compare-picker__field');
+    field.type = 'button';
+    const valueEl = createElement('span', 'create-food-picker-value');
+    const arrow = createElement('span', 'create-food-picker-arrow');
+    arrow.innerHTML = `
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+            <path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+    `;
+    const dropdown = createElement('div', 'create-food-unit-dropdown reports-compare-picker__dropdown');
+    dropdown.style.display = 'none';
+    field.append(valueEl, arrow);
+    wrap.append(field, dropdown);
+
+    let options = [];
+    let value = '';
+    const close = () => {
+        dropdown.style.display = 'none';
+        wrap.classList.remove('open');
+    };
+    const renderOptions = (nextItems, preferredValue = value) => {
+        options = (Array.isArray(nextItems) ? nextItems : []).map((item) => ({
+            value: String(item?.value ?? ''),
+            label: String(item?.label ?? '')
+        }));
+        value = options.some((item) => item.value === String(preferredValue))
+            ? String(preferredValue)
+            : (options[0]?.value || '');
+        valueEl.textContent = options.find((item) => item.value === value)?.label || 'Не выбрано';
+        dropdown.innerHTML = '';
+        options.forEach((item) => {
+            const option = createElement('button', 'create-food-unit-dropdown-item', item.label);
+            option.type = 'button';
+            option.classList.toggle('is-selected', item.value === value);
+            option.addEventListener('click', (event) => {
+                event.stopPropagation();
+                value = item.value;
+                valueEl.textContent = item.label;
+                close();
+                renderOptions(options, value);
+                onChange?.(value);
+            });
+            dropdown.append(option);
+        });
+    };
+
+    field.addEventListener('click', (event) => {
+        event.stopPropagation();
+        const shouldOpen = dropdown.style.display !== 'block';
+        wrap.closest('.reports-compare-modal')
+            ?.querySelectorAll('.reports-compare-picker.open')
+            .forEach((picker) => {
+                if (picker === wrap) return;
+                picker.classList.remove('open');
+                const otherDropdown = picker.querySelector('.create-food-unit-dropdown');
+                if (otherDropdown) otherDropdown.style.display = 'none';
+            });
+        dropdown.style.display = shouldOpen ? 'block' : 'none';
+        wrap.classList.toggle('open', shouldOpen);
+    });
+
+    renderOptions(items, initialValue);
+    return {
+        element: wrap,
+        getValue: () => value,
+        setItems: (nextItems, preferredValue) => renderOptions(nextItems, preferredValue),
+        close
+    };
+}
+
 export function openCompareModal() {
     if (!state.reports || state.reports.length < 2) {
         showToast('Для сравнения нужно минимум 2 отчета');
         return;
     }
 
+    const reports = getSortedReports();
     const overlay = createElement('div');
-    overlay.style.position = 'fixed';
-    overlay.style.top = '0';
-    overlay.style.left = '0';
-    overlay.style.width = '100%';
-    overlay.style.height = '100%';
-    overlay.style.backgroundColor = 'rgba(0,0,0,0.7)';
-    overlay.style.display = 'flex';
-    overlay.style.justifyContent = 'center';
-    overlay.style.alignItems = 'center';
-    overlay.style.zIndex = '1000';
     overlay.className = 'modal-overlay reports-compare-overlay active';
-    overlay.removeAttribute('style');
     overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove(); });
 
     const modal = createElement('div');
-    modal.style.backgroundColor = '#fff';
-    modal.style.padding = '20px';
-    modal.style.borderRadius = '8px';
-    modal.style.maxWidth = '90%';
-    modal.style.maxHeight = '80%';
-    modal.style.overflowY = 'auto';
-    modal.style.display = 'flex';
-    modal.style.flexDirection = 'column';
-    modal.style.gap = '10px';
     modal.className = 'modal-content reports-compare-modal';
-    modal.removeAttribute('style');
-
+    modal.addEventListener('click', (event) => {
+        if (event.target?.closest?.('.reports-compare-picker')) return;
+        modal.querySelectorAll('.reports-compare-picker.open').forEach((picker) => {
+            picker.classList.remove('open');
+            const dropdown = picker.querySelector('.create-food-unit-dropdown');
+            if (dropdown) dropdown.style.display = 'none';
+        });
+    });
     modal.appendChild(createElement('h4', null, 'Что сравнивать?'));
+    const reportItems = reports.map((report) => ({ value: report.id, label: report.date || 'Без даты' }));
+    const field = (label, picker) => {
+        const block = createElement('div', 'reports-compare-field');
+        block.append(createElement('div', 'reports-compare-field__label', label), picker.element);
+        return block;
+    };
 
-    const selectType = createElement('select');
-    selectType.style.padding = '10px';
-    selectType.style.fontSize = '16px';
-    selectType.style.borderRadius = '6px';
-    selectType.innerHTML = `
-            <option value="photos">Фото</option>
-            <option value="metrics">Замеры</option>
-        `;
-    modal.appendChild(selectType);
+    let typePicker;
+    let reportBeforePicker;
+    let reportAfterPicker;
+    let photoBeforePicker;
+    let photoAfterPicker;
+    const photosFields = createElement('div', 'reports-compare-photo-fields');
 
-    const selectBefore = createElement('select');
-    const selectAfter = createElement('select');
-    [selectBefore, selectAfter].forEach(s => {
-        s.style.padding = '10px';
-        s.style.fontSize = '16px';
-        s.style.borderRadius = '6px';
-        s.style.marginTop = '10px';
+    const getPhotoItems = (reportId) => {
+        const report = reports.find((item) => String(item.id) === String(reportId));
+        const photos = Array.isArray(report?.photos) ? report.photos : [];
+        return photos.length
+            ? photos.map((_, index) => ({ value: String(index), label: `Фото ${index + 1}` }))
+            : [{ value: '-1', label: 'Нет фото' }];
+    };
+    const syncPhotoPickers = () => {
+        photoBeforePicker.setItems(getPhotoItems(reportBeforePicker.getValue()), photoBeforePicker.getValue());
+        photoAfterPicker.setItems(getPhotoItems(reportAfterPicker.getValue()), photoAfterPicker.getValue());
+    };
+
+    typePicker = createReportsComparePicker([
+        { value: 'photos', label: 'Фото' },
+        { value: 'metrics', label: 'Замеры' }
+    ], 'photos', (value) => {
+        photosFields.hidden = value !== 'photos';
     });
+    reportBeforePicker = createReportsComparePicker(reportItems, reports[1]?.id || reports[0]?.id, syncPhotoPickers);
+    reportAfterPicker = createReportsComparePicker(reportItems, reports[0]?.id, syncPhotoPickers);
+    photoBeforePicker = createReportsComparePicker(getPhotoItems(reportBeforePicker.getValue()), '0');
+    photoAfterPicker = createReportsComparePicker(getPhotoItems(reportAfterPicker.getValue()), '0');
 
-    state.reports.forEach(report => {
-        const option1 = createElement('option');
-        option1.value = report.id;
-        option1.textContent = report.date;
-        selectBefore.appendChild(option1);
-
-        const option2 = createElement('option');
-        option2.value = report.id;
-        option2.textContent = report.date;
-        selectAfter.appendChild(option2);
-    });
-
-    modal.appendChild(createElement('div', null, 'До:'));
-    modal.appendChild(selectBefore);
-    modal.appendChild(createElement('div', null, 'После:'));
-    modal.appendChild(selectAfter);
-
-    // --- Селекты для выбора конкретного фото ---
-    const photoBefore = createElement('select');
-    const photoAfter = createElement('select');
-    [photoBefore, photoAfter].forEach(s => {
-        s.style.padding = '8px';
-        s.style.fontSize = '14px';
-        s.style.borderRadius = '6px';
-        s.style.marginTop = '5px';
-    });
-
-    function updatePhotoSelect(reportSelect, photoSelect) {
-        const report = state.reports.find(r => r.id === reportSelect.value);
-        photoSelect.innerHTML = '';
-        if (report && report.photos && report.photos.length > 0) {
-            report.photos.forEach(p => {
-                const opt = createElement('option');
-                opt.value = p.number;
-                opt.textContent = p.name || `Фото ${p.number}`;
-                photoSelect.appendChild(opt);
-            });
-        } else {
-            const opt = createElement('option');
-            opt.value = -1;
-            opt.textContent = 'Нет фото';
-            photoSelect.appendChild(opt);
-        }
-    }
-
-    selectBefore.addEventListener('change', () => updatePhotoSelect(selectBefore, photoBefore));
-    selectAfter.addEventListener('change', () => updatePhotoSelect(selectAfter, photoAfter));
-    updatePhotoSelect(selectBefore, photoBefore);
-    updatePhotoSelect(selectAfter, photoAfter);
-
-    modal.appendChild(createElement('div', null, 'Фото до:'));
-    modal.appendChild(photoBefore);
-    modal.appendChild(createElement('div', null, 'Фото после:'));
-    modal.appendChild(photoAfter);
+    photosFields.append(
+        field('Фото до', photoBeforePicker),
+        field('Фото после', photoAfterPicker)
+    );
+    modal.append(
+        field('Тип сравнения', typePicker),
+        field('До', reportBeforePicker),
+        field('После', reportAfterPicker),
+        photosFields
+    );
 
     const btnCompare = createElement('button', 'btn btn-primary', 'Сравнить');
-    btnCompare.style.marginTop = '10px';
     btnCompare.addEventListener('click', () => {
-        const idBefore = selectBefore.value;
-        const idAfter = selectAfter.value;
-        const numBefore = photoBefore.value;
-        const numAfter = photoAfter.value;
+        const idBefore = reportBeforePicker.getValue();
+        const idAfter = reportAfterPicker.getValue();
+        const numBefore = photoBeforePicker.getValue();
+        const numAfter = photoAfterPicker.getValue();
 
-        if (idBefore === idAfter && numBefore === numAfter) {
-            showToast('Выберите разные фото');
+        if (typePicker.getValue() === 'photos' && (numBefore === '-1' || numAfter === '-1')) {
+            showToast('В выбранном отчете нет фото');
+            return;
+        }
+        if (idBefore === idAfter && (typePicker.getValue() !== 'photos' || numBefore === numAfter)) {
+            showToast(typePicker.getValue() === 'photos' ? 'Выберите разные фото' : 'Выберите разные отчеты');
             return;
         }
 
-        if (selectType.value === 'photos') {
+        if (typePicker.getValue() === 'photos') {
             showComparePhotos(idBefore, idAfter, numBefore, numAfter);
         } else {
             showCompareMetrics(idBefore, idAfter);
@@ -1935,33 +2101,35 @@ function showComparePhotos(idBefore, idAfter, numBefore, numAfter) {
     const report2 = state.reports.find(r => r.id === idAfter);
     if (!report1 || !report2) return;
 
-    const photo1 = (report1.photos || []).find(p => p.number == numBefore);
-    const photo2 = (report2.photos || []).find(p => p.number == numAfter);
+    const photo1 = (report1.photos || [])[Number(numBefore)];
+    const photo2 = (report2.photos || [])[Number(numAfter)];
+    if (!photo1?.url || !photo2?.url) {
+        showToast('Не удалось открыть выбранные фото');
+        return;
+    }
 
-    const overlay = createElement('div');
-    overlay.style.cssText = `
-        position: fixed; top:0; left:0; width:100%; height:100%;
-        background: rgba(0,0,0,0.9); display:flex; justify-content:center; align-items:center;
-        z-index:1000; gap:20px; flex-wrap:wrap;
-    `;
+    const overlay = createElement('div', 'reports-photo-compare-viewer');
     overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove(); });
+    const stage = createElement('div', 'reports-photo-compare-viewer__stage');
+    const createPhoto = (photo, label, date) => {
+        const figure = createElement('figure', 'reports-photo-compare-viewer__item');
+        const img = createElement('img', 'reports-photo-compare-viewer__image');
+        applyOfflineMediaSource(img, photo.url, 'photo');
+        img.alt = label;
+        const caption = createElement('figcaption', 'reports-photo-compare-viewer__caption', `${label} · ${date}`);
+        figure.append(img, caption);
+        return { figure, img };
+    };
+    const before = createPhoto(photo1, `Фото ${Number(numBefore) + 1}`, report1.date || '');
+    const after = createPhoto(photo2, `Фото ${Number(numAfter) + 1}`, report2.date || '');
+    stage.append(before.figure, after.figure);
+    bindReportPinchZoom(stage, [before.img, after.img]);
 
-    if (photo1 && photo1.url) {
-        const img1 = createElement('img');
-        applyOfflineMediaSource(img1, photo1.url, 'photo');
-        img1.style.maxWidth = '45%';
-        img1.style.borderRadius = '8px';
-        overlay.appendChild(img1);
-    }
-
-    if (photo2 && photo2.url) {
-        const img2 = createElement('img');
-        applyOfflineMediaSource(img2, photo2.url, 'photo');
-        img2.style.maxWidth = '45%';
-        img2.style.borderRadius = '8px';
-        overlay.appendChild(img2);
-    }
-
+    const closeBtn = createElement('button', 'reports-photo-compare-viewer__close', '×');
+    closeBtn.type = 'button';
+    closeBtn.setAttribute('aria-label', 'Закрыть');
+    closeBtn.addEventListener('click', () => overlay.remove());
+    overlay.append(stage, closeBtn);
     document.body.appendChild(overlay);
 }
 
@@ -2012,101 +2180,137 @@ export function renderMetricsList(metrics, container, focusLast = false) {
 
 function renderPhotoControls(photos, container, reportId, options = {}) {
     container.innerHTML = '';
-
-    // 1️⃣ Превью фотографий
     const previewContainer = createElement('div', 'photo-previews');
-    previewContainer.style.display = 'flex';
-    previewContainer.style.flexWrap = 'wrap';
-    previewContainer.style.gap = '10px';
-    previewContainer.style.marginBottom = '10px';
 
-    photos.forEach((photo, index) => {
-        console.log("?? renderPhotoControls: photo.url =", photo.url, "type:", typeof photo.url);
+    const requestDeletePhoto = (photoIndex, afterDelete = null) => {
+        const photo = photos[photoIndex];
+        const url = normalizeReportPhotoUrl(photo?.url);
+        if (!photo || !url) return;
 
-        // Если url не строка — сразу предупреждаем
-        if (typeof photo.url !== "string") {
-            console.error("❌ Ошибка: photo.url не строка!", photo);
-            return; // пропускаем этот элемент, чтобы не было [object Object]
-        }
-
-        const preview = createElement('div', 'photo-preview-item');
-        preview.style.position = 'relative';
-        preview.style.width = '60px';
-        preview.style.height = '60px';
-        applyOfflineMediaBackground(preview, photo.url);
-        preview.style.backgroundSize = 'cover';
-        preview.style.borderRadius = '5px';
-        preview.title = "Нажмите для увеличения";
-
-        // Кнопка удаления
-        const deleteBtn = createElement('button', 'btn btn-delete-photo');
-        deleteBtn.innerHTML = '?';
-
-        const requestDeletePhoto = (afterDelete = null) => {
-            const url = normalizeReportPhotoUrl(photo.url);
-            openConfirmModal('Удалить фото?', () => {
-                if (url) {
-                    if (options.initialPhotoUrls?.has(url)) {
-                        options.removedInitialPhotoUrls?.add(url);
-                    } else {
-                        cleanupReportPhotoUrl(url);
-                    }
-                }
-                photos.splice(index, 1);
-                if (typeof afterDelete === 'function') afterDelete();
-                renderPhotoControls(photos, container, reportId, options);
-            });
-        };
-
-        deleteBtn.addEventListener('click', (event) => {
-            event.preventDefault();
-            event.stopImmediatePropagation();
-            requestDeletePhoto();
-        }, true);
-
-
-        deleteBtn.addEventListener('click', () => {
-            if (!confirm('Вы уверены, что хотите удалить это фото?')) return;
-            const url = normalizeReportPhotoUrl(photo.url);
-            if (url) {
-                if (options.initialPhotoUrls?.has(url)) {
-                    options.removedInitialPhotoUrls?.add(url);
-                } else {
-                    cleanupReportPhotoUrl(url);
-                }
+        openConfirmModal('Удалить фото?', () => {
+            if (options.initialPhotoUrls?.has(url)) {
+                options.removedInitialPhotoUrls?.add(url);
+            } else {
+                cleanupReportPhotoUrl(url);
             }
-            photos.splice(index, 1);
+            photos.splice(photoIndex, 1);
+            if (typeof afterDelete === 'function') afterDelete();
             renderPhotoControls(photos, container, reportId, options);
         });
+    };
 
-        // Клик по превью — открытие полного фото
+    const syncVisiblePhotoNumbers = () => {
+        Array.from(previewContainer.querySelectorAll('.report-form-photo-item')).forEach((item, index) => {
+            const label = item.querySelector('.report-form-photo-label');
+            if (label) label.textContent = `Фото ${index + 1}`;
+        });
+    };
+
+    const commitPhotoOrderFromDom = () => {
+        const orderedPhotos = Array.from(previewContainer.querySelectorAll('.report-form-photo-item'))
+            .map((item) => photos[Number(item.dataset.originalIndex)])
+            .filter(Boolean);
+        if (orderedPhotos.length !== photos.length) return;
+        photos.splice(0, photos.length, ...orderedPhotos);
+        renderPhotoControls(photos, container, reportId, options);
+    };
+
+    photos.forEach((photo, index) => {
+        if (typeof photo?.url !== 'string') return;
+        const item = createElement('div', 'report-form-photo-item');
+        item.dataset.originalIndex = String(index);
+        const preview = createElement('div', 'photo-preview-item');
+        applyOfflineMediaBackground(preview, photo.url);
+        preview.title = 'Нажмите для увеличения';
+        const label = createElement('div', 'report-form-photo-label', `Фото ${index + 1}`);
+
+        let pressTimer = 0;
+        let dragging = false;
+        let suppressClick = false;
+        let startX = 0;
+        let startY = 0;
+
+        const clearPressTimer = () => {
+            if (!pressTimer) return;
+            window.clearTimeout(pressTimer);
+            pressTimer = 0;
+        };
+        const finishDrag = (event) => {
+            clearPressTimer();
+            if (!dragging) return;
+            dragging = false;
+            suppressClick = true;
+            item.classList.remove('is-dragging');
+            try { item.releasePointerCapture?.(event.pointerId); } catch (_) {}
+            commitPhotoOrderFromDom();
+            window.setTimeout(() => { suppressClick = false; }, 80);
+        };
+
+        item.addEventListener('pointerdown', (event) => {
+            if (event.pointerType === 'mouse' && event.button !== 0) return;
+            startX = event.clientX;
+            startY = event.clientY;
+            clearPressTimer();
+            pressTimer = window.setTimeout(() => {
+                dragging = true;
+                item.classList.add('is-dragging');
+                item.setPointerCapture?.(event.pointerId);
+                navigator.vibrate?.(8);
+            }, 460);
+        });
+        item.addEventListener('pointermove', (event) => {
+            if (!dragging) {
+                if (Math.abs(event.clientX - startX) > 9 || Math.abs(event.clientY - startY) > 9) {
+                    clearPressTimer();
+                }
+                return;
+            }
+
+            event.preventDefault();
+            const target = document.elementFromPoint(event.clientX, event.clientY)
+                ?.closest?.('.report-form-photo-item');
+            if (!target || target === item || target.parentElement !== previewContainer) return;
+            const targetRect = target.getBoundingClientRect();
+            const shouldInsertAfter = event.clientY > targetRect.top + targetRect.height / 2
+                || (
+                    Math.abs(event.clientY - (targetRect.top + targetRect.height / 2)) < targetRect.height / 3
+                    && event.clientX > targetRect.left + targetRect.width / 2
+                );
+            previewContainer.insertBefore(item, shouldInsertAfter ? target.nextSibling : target);
+            syncVisiblePhotoNumbers();
+        }, { passive: false });
+        item.addEventListener('pointerup', finishDrag);
+        item.addEventListener('pointercancel', finishDrag);
+        item.addEventListener('pointerleave', (event) => {
+            if (!dragging) clearPressTimer();
+            if (dragging && event.buttons === 0) finishDrag(event);
+        });
+        item.addEventListener('contextmenu', (event) => event.preventDefault());
+
         preview.addEventListener('click', (event) => {
-            if (event.target?.closest?.('.btn-delete-photo')) return;
+            if (suppressClick || dragging) return;
             event.preventDefault();
             event.stopImmediatePropagation();
             openReportPhotoViewer(photo.url, {
-                title: photo.name,
+                title: `Фото ${index + 1}`,
+                photos,
+                index,
                 canDelete: true,
                 onDelete: requestDeletePhoto
             });
         }, true);
-        bindReportLongPress(preview, () => requestDeletePhoto());
-        preview.addEventListener('click', () => openPhotoFullScreen(photo.url, photo.name));
 
-        if (options.showInlineDeleteButton !== false) {
-            preview.append(deleteBtn);
-        }
-        previewContainer.append(preview);
+        item.append(preview, label);
+        previewContainer.append(item);
     });
 
     container.append(previewContainer);
 
-    // 2️⃣ Кнопка добавления новых фото
-    const fileInput = createElement('input', 'photo-file-input');
-    fileInput.type = 'file';
-    fileInput.accept = 'image/*';
-    fileInput.multiple = true;
-    fileInput.style.display = 'none';
+    if (photos.length > 1) {
+        container.append(
+            createElement('div', 'reports-form-photo-order-hint', 'Чтобы изменить порядок, зажмите фото и перетащите.')
+        );
+    }
 
     const addPhotoBtn = createElement('button', 'btn btn-secondary btn-small', options.addButtonText || '+');
     addPhotoBtn.addEventListener('click', async (event) => {
@@ -2132,23 +2336,17 @@ function renderPhotoControls(photos, container, reportId, options = {}) {
                     continue;
                 }
 
-                photos.push({ url: permanentUrl, name: file.name });
+                photos.push({ url: permanentUrl, name: `Фото ${photos.length + 1}` });
                 showToast(permanentUrl.startsWith('local-media://') ? 'Фото сохранено на устройстве и будет загружено, когда появится интернет.' : ('Фото ' + file.name + ' загружено.'));
             } catch (error) {
                 console.error(error);
                 showToast('Ошибка загрузки: ' + file.name, 'error');
             }
-            }
+        }
         renderPhotoControls(photos, container, reportId, options);
     };
 
-    fileInput.addEventListener('change', async (e) => {
-        await handleReportPhotoFiles(Array.from(e.target.files || []));
-        e.target.value = '';
-    });
-
     container.append(addPhotoBtn);
-    container.append(fileInput);
 }
 
 

@@ -38,3 +38,72 @@ export function queueSupplementPlanSave(cycleRef, planData, options = {}) {
         onError?.(error, errorMessage);
     });
 }
+
+function encodeSupplementIntakeKey(value) {
+    return Array.from(new TextEncoder().encode(String(value || '').trim()))
+        .map((byte) => byte.toString(16).padStart(2, '0'))
+        .join('');
+}
+
+function getSupplementIntakePathParts(dateStr, supplementName) {
+    const dateKey = `d_${String(dateStr || '').replace(/\D+/g, '')}`;
+    const supplementKey = `s_${encodeSupplementIntakeKey(supplementName)}`;
+    return { dateKey, supplementKey };
+}
+
+export function setSupplementIntakeStateValue(intakeState, dateStr, supplementName, taken) {
+    const nextState = JSON.parse(JSON.stringify(intakeState || {}));
+    const { dateKey, supplementKey } = getSupplementIntakePathParts(dateStr, supplementName);
+    if (!nextState[dateKey] || typeof nextState[dateKey] !== 'object') nextState[dateKey] = {};
+    nextState[dateKey][supplementKey] = {
+        taken: Boolean(taken),
+        updatedAt: Date.now()
+    };
+    return nextState;
+}
+
+function applyTakenFlagToDose(rawDose, taken) {
+    if (rawDose && typeof rawDose === 'object' && !Array.isArray(rawDose)) {
+        const nextDose = { ...rawDose };
+        delete nextDose.completed;
+        delete nextDose.done;
+        delete nextDose.isTaken;
+        if (taken) nextDose.taken = true;
+        else delete nextDose.taken;
+        return nextDose;
+    }
+
+    const value = rawDose == null ? '' : String(rawDose).trim();
+    if (!taken || !value) return value;
+    return { dosage: value, taken: true };
+}
+
+export function applySupplementIntakeOverlay(planData, intakeState) {
+    const plan = cloneSupplementPlanSnapshot(planData);
+    const intake = intakeState && typeof intakeState === 'object' ? intakeState : {};
+    (Array.isArray(plan.data) ? plan.data : []).forEach((dayRecord) => {
+        const { dateKey } = getSupplementIntakePathParts(dayRecord?.date, '');
+        const dayIntake = intake[dateKey];
+        if (!dayIntake || typeof dayIntake !== 'object' || !dayRecord?.doses) return;
+
+        Object.keys(dayRecord.doses).forEach((supplementName) => {
+            const { supplementKey } = getSupplementIntakePathParts(dayRecord.date, supplementName);
+            const entry = dayIntake[supplementKey];
+            if (entry == null) return;
+            const taken = typeof entry === 'object' ? Boolean(entry.taken) : Boolean(entry);
+            dayRecord.doses[supplementName] = applyTakenFlagToDose(dayRecord.doses[supplementName], taken);
+        });
+    });
+    return plan;
+}
+
+export function setSupplementDoseTakenState(cycleRef, dateStr, supplementName, taken) {
+    if (!cycleRef) return Promise.resolve();
+    const { dateKey, supplementKey } = getSupplementIntakePathParts(dateStr, supplementName);
+    return updateDoc(cycleRef, {
+        [`supplementIntake.${dateKey}.${supplementKey}`]: {
+            taken: Boolean(taken),
+            updatedAt: Date.now()
+        }
+    });
+}
