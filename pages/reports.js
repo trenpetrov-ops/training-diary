@@ -60,6 +60,7 @@ const REPORTS_SWIPE_RADIUS_RESTORE_MS = 90;
 let cleanupReportsTopBarBorder = null;
 let activeReportFormSubmit = null;
 let activeReportFormIsValid = null;
+let activeReportFormIsDirty = null;
 
 function setReportSwipeRadiusActive(swipeRoot) {
     if (!(swipeRoot instanceof HTMLElement)) return;
@@ -278,9 +279,16 @@ function syncReportFormSaveButton(button = null) {
     const isValid = typeof activeReportFormIsValid === 'function'
         ? Boolean(activeReportFormIsValid())
         : Boolean(String(state.reportFormDraft?.weight || '').trim());
+    const isEditing = Boolean(state.reportFormDraft?.id);
+    const isDirty = typeof activeReportFormIsDirty === 'function'
+        ? Boolean(activeReportFormIsDirty())
+        : !isEditing;
+    const shouldShow = !isEditing || isDirty;
 
-    btn.disabled = !isValid;
-    btn.classList.toggle('active', isValid);
+    btn.hidden = !shouldShow;
+    btn.setAttribute('aria-hidden', shouldShow ? 'false' : 'true');
+    btn.disabled = !isValid || !shouldShow;
+    btn.classList.toggle('active', isValid && shouldShow);
 }
 
 function submitReportFormPage() {
@@ -409,7 +417,6 @@ function createReportCard(report) {
 
 function createNewReportRow() {
     const row = createElement('div', 'report-summary-row report-summary-row--new');
-    const spacer = createElement('div', 'report-summary-date report-summary-date--placeholder');
     const btn = createElement('button', 'report-summary-card report-summary-card--new');
     btn.type = 'button';
     btn.innerHTML = `
@@ -417,7 +424,7 @@ function createNewReportRow() {
         <span class="report-summary-card--new__text">Новый отчет</span>
     `;
     btn.addEventListener('click', () => openReportFormPage());
-    row.append(spacer, btn);
+    row.append(btn);
     return row;
 }
 
@@ -487,6 +494,7 @@ function openReportFormPage(reportData = null, options = {}) {
     state.reportsView = 'form';
     activeReportFormSubmit = null;
     activeReportFormIsValid = null;
+    activeReportFormIsDirty = null;
     render();
 }
 
@@ -550,6 +558,7 @@ function closeReportFormPage(options = {}) {
     state.reportsView = 'list';
     activeReportFormSubmit = null;
     activeReportFormIsValid = null;
+    activeReportFormIsDirty = null;
     render();
 }
 
@@ -621,12 +630,23 @@ function openReportMetricModal(metric = null, onSave = null) {
     sync();
 }
 
+function setReportFormAddActionContent(button, label) {
+    if (!(button instanceof HTMLButtonElement)) return;
+    button.innerHTML = `
+        <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 14 14" aria-hidden="true">
+            <path fill="currentColor" fill-rule="evenodd" d="M8 1a1 1 0 0 0-2 0v5H1a1 1 0 0 0 0 2h5v5a1 1 0 1 0 2 0V8h5a1 1 0 1 0 0-2H8z" clip-rule="evenodd"></path>
+        </svg>
+        <span>${label}</span>
+    `;
+}
+
 function renderReportFormPage() {
     const root = document.getElementById('root');
     const draft = getReportFormDraft();
     const page = createElement('div', 'reports-form-page create-food create-food-form-page create-food-form-page--keyboard-padding-only');
     const title = createElement('h3', 'reports-form-title create-food-sticky-h3', draft.id ? 'Редактировать отчет' : 'Новый отчет');
     const formCard = createElement('div', 'create-food-form-card reports-form-card');
+    let syncForm = () => {};
 
     const dateBtn = createElement('button', 'create-food-input reports-form-date-btn');
     dateBtn.type = 'button';
@@ -637,6 +657,7 @@ function renderReportFormPage() {
             const [year, month, day] = String(newDate).split('-');
             draft.date = `${day}.${month}.${year}`;
             dateBtn.textContent = draft.date;
+            syncForm();
         });
     });
 
@@ -646,9 +667,9 @@ function renderReportFormPage() {
     weightInput.placeholder = '0';
     weightInput.value = draft.weight || '';
 
-    const addMeasurementBtn = createElement('button', 'meal-search-main-action reports-form-add-measurement-btn');
+    const addMeasurementBtn = createElement('button', 'meal-search-main-action reports-form-secondary-action reports-form-add-measurement-btn');
     addMeasurementBtn.type = 'button';
-    addMeasurementBtn.textContent = 'Добавить данные';
+    setReportFormAddActionContent(addMeasurementBtn, 'добавить поле');
     const measurementsAddRow = createElement('div', 'create-food-row reports-form-row reports-form-row--measurements');
     measurementsAddRow.append(addMeasurementBtn);
     let measurementRows = [];
@@ -694,6 +715,7 @@ function renderReportFormPage() {
             measurementRows.push(row);
             formCard.insertBefore(row, measurementsAddRow);
         });
+        syncForm();
     };
 
     addMeasurementBtn.addEventListener('click', () => {
@@ -708,11 +730,11 @@ function renderReportFormPage() {
         initialPhotoUrls: draft.initialPhotoUrls,
         removedInitialPhotoUrls: draft.removedInitialPhotoUrls,
         showInlineDeleteButton: false,
-        addButtonText: 'Добавить фото'
+        addButtonText: 'добавить фото',
+        addButtonClass: 'reports-form-secondary-action',
+        showAddButtonIcon: true,
+        onChange: () => syncForm()
     });
-    photosControlsDiv.querySelector('.btn.btn-secondary.btn-small')?.replaceChildren(
-        document.createTextNode('Добавить фото')
-    );
 
     const commentInput = createElement('textarea', 'create-food-input create-food-textarea reports-form-comment');
     commentInput.placeholder = 'Комментарий к отчету';
@@ -733,7 +755,35 @@ function renderReportFormPage() {
     const requiredNote = createElement('div', 'reports-form-required-note', '* обязательное поле');
     formCard.append(requiredNote);
 
+    const initialFormSnapshot = JSON.stringify({
+        date: String(draft.date || ''),
+        weight: String(draft.weight || '').trim(),
+        metrics: draft.metrics.map(metric => ({
+            name: String(metric?.name || '').trim(),
+            value: String(metric?.value || '').trim()
+        })),
+        photos: draft.photos.map(photo => ({
+            url: normalizeReportPhotoUrl(photo?.url),
+            name: String(photo?.name || '')
+        })),
+        comment: String(draft.comment || '')
+    });
+    const getCurrentFormSnapshot = () => JSON.stringify({
+        date: String(draft.date || ''),
+        weight: String(weightInput.value || '').trim(),
+        metrics: draft.metrics.map(metric => ({
+            name: String(metric?.name || '').trim(),
+            value: String(metric?.value || '').trim()
+        })),
+        photos: draft.photos.map(photo => ({
+            url: normalizeReportPhotoUrl(photo?.url),
+            name: String(photo?.name || '')
+        })),
+        comment: String(commentInput.value || '')
+    });
+
     activeReportFormIsValid = () => !isSavingReportForm && String(weightInput.value || '').trim() !== '';
+    activeReportFormIsDirty = () => getCurrentFormSnapshot() !== initialFormSnapshot;
     activeReportFormSubmit = async () => {
         if (!activeReportFormIsValid()) return;
         isSavingReportForm = true;
@@ -768,7 +818,7 @@ function renderReportFormPage() {
         closeReportFormPage({ saved: true });
     };
 
-    const syncForm = () => {
+    syncForm = () => {
         draft.weight = String(weightInput.value || '').trim();
         draft.comment = commentInput.value;
         syncReportFormSaveButton();
@@ -1193,12 +1243,13 @@ export function renderReportsPage() {
     const reportsList = createElement('div', 'reports-list');
     const reports = getSortedReports();
 
+    reportsList.append(createNewReportRow());
+
     if (!reports.length) {
         reportsList.append(createElement('div', 'reports-empty-state', 'Пока нет сохраненных отчетов.'));
     }
 
     reports.forEach(report => reportsList.append(createReportCard(report)));
-    reportsList.append(createNewReportRow());
 
     contentContainer.appendChild(reportsList);
     root.appendChild(contentContainer);
@@ -2194,6 +2245,7 @@ function renderPhotoControls(photos, container, reportId, options = {}) {
                 cleanupReportPhotoUrl(url);
             }
             photos.splice(photoIndex, 1);
+            options.onChange?.();
             if (typeof afterDelete === 'function') afterDelete();
             renderPhotoControls(photos, container, reportId, options);
         });
@@ -2212,6 +2264,7 @@ function renderPhotoControls(photos, container, reportId, options = {}) {
             .filter(Boolean);
         if (orderedPhotos.length !== photos.length) return;
         photos.splice(0, photos.length, ...orderedPhotos);
+        options.onChange?.();
         renderPhotoControls(photos, container, reportId, options);
     };
 
@@ -2229,66 +2282,161 @@ function renderPhotoControls(photos, container, reportId, options = {}) {
         let suppressClick = false;
         let startX = 0;
         let startY = 0;
+        let pointerId = null;
+        let touchId = null;
+        let windowListenersBound = false;
 
         const clearPressTimer = () => {
             if (!pressTimer) return;
             window.clearTimeout(pressTimer);
             pressTimer = 0;
         };
-        const finishDrag = (event) => {
-            clearPressTimer();
-            if (!dragging) return;
-            dragging = false;
-            suppressClick = true;
-            item.classList.remove('is-dragging');
-            try { item.releasePointerCapture?.(event.pointerId); } catch (_) {}
-            commitPhotoOrderFromDom();
-            window.setTimeout(() => { suppressClick = false; }, 80);
+
+        const moveDraggedItem = (clientX, clientY) => {
+            const target = document.elementFromPoint(clientX, clientY)
+                ?.closest?.('.report-form-photo-item');
+            if (!target || target === item || target.parentElement !== previewContainer) return;
+            const targetRect = target.getBoundingClientRect();
+            const shouldInsertAfter = clientY > targetRect.top + targetRect.height / 2
+                || (
+                    Math.abs(clientY - (targetRect.top + targetRect.height / 2)) < targetRect.height / 3
+                    && clientX > targetRect.left + targetRect.width / 2
+                );
+            previewContainer.insertBefore(item, shouldInsertAfter ? target.nextSibling : target);
+            syncVisiblePhotoNumbers();
         };
 
-        item.addEventListener('pointerdown', (event) => {
-            if (event.pointerType === 'mouse' && event.button !== 0) return;
-            startX = event.clientX;
-            startY = event.clientY;
-            clearPressTimer();
-            pressTimer = window.setTimeout(() => {
-                dragging = true;
-                item.classList.add('is-dragging');
-                item.setPointerCapture?.(event.pointerId);
-                navigator.vibrate?.(8);
-            }, 460);
-        });
-        item.addEventListener('pointermove', (event) => {
+        const beginDrag = () => {
+            dragging = true;
+            suppressClick = true;
+            container.dataset.suppressPhotoClickUntil = String(Date.now() + 500);
+            item.classList.add('is-dragging');
+            document.documentElement.classList.add('report-photo-reorder-lock');
+            document.body.classList.add('report-photo-reorder-lock');
+            navigator.vibrate?.(8);
+        };
+
+        const getTrackedTouch = (touchList) => {
+            if (touchId == null) return null;
+            return Array.from(touchList || []).find(touch => touch.identifier === touchId) || null;
+        };
+
+        const handlePointerMove = (event) => {
+            if (pointerId == null || event.pointerId !== pointerId) return;
             if (!dragging) {
                 if (Math.abs(event.clientX - startX) > 9 || Math.abs(event.clientY - startY) > 9) {
                     clearPressTimer();
                 }
                 return;
             }
+            if (event.cancelable) event.preventDefault();
+            moveDraggedItem(event.clientX, event.clientY);
+        };
 
-            event.preventDefault();
-            const target = document.elementFromPoint(event.clientX, event.clientY)
-                ?.closest?.('.report-form-photo-item');
-            if (!target || target === item || target.parentElement !== previewContainer) return;
-            const targetRect = target.getBoundingClientRect();
-            const shouldInsertAfter = event.clientY > targetRect.top + targetRect.height / 2
-                || (
-                    Math.abs(event.clientY - (targetRect.top + targetRect.height / 2)) < targetRect.height / 3
-                    && event.clientX > targetRect.left + targetRect.width / 2
-                );
-            previewContainer.insertBefore(item, shouldInsertAfter ? target.nextSibling : target);
-            syncVisiblePhotoNumbers();
-        }, { passive: false });
-        item.addEventListener('pointerup', finishDrag);
-        item.addEventListener('pointercancel', finishDrag);
-        item.addEventListener('pointerleave', (event) => {
-            if (!dragging) clearPressTimer();
-            if (dragging && event.buttons === 0) finishDrag(event);
-        });
+        const handleTouchMove = (event) => {
+            const touch = getTrackedTouch(event.touches);
+            if (!touch) return;
+            if (!dragging) {
+                if (Math.abs(touch.clientX - startX) > 9 || Math.abs(touch.clientY - startY) > 9) {
+                    clearPressTimer();
+                }
+                return;
+            }
+            if (event.cancelable) event.preventDefault();
+            moveDraggedItem(touch.clientX, touch.clientY);
+        };
+
+        const removeWindowListeners = () => {
+            if (!windowListenersBound) return;
+            windowListenersBound = false;
+            window.removeEventListener('pointermove', handlePointerMove);
+            window.removeEventListener('pointerup', handlePointerEnd);
+            window.removeEventListener('pointercancel', handlePointerCancel);
+            window.removeEventListener('touchmove', handleTouchMove);
+            window.removeEventListener('touchend', handleTouchEnd);
+            window.removeEventListener('touchcancel', handleTouchCancel);
+        };
+
+        const finishDrag = (saveOrder) => {
+            clearPressTimer();
+            removeWindowListeners();
+            pointerId = null;
+            touchId = null;
+            if (!dragging) return;
+            dragging = false;
+            suppressClick = true;
+            item.classList.remove('is-dragging');
+            document.documentElement.classList.remove('report-photo-reorder-lock');
+            document.body.classList.remove('report-photo-reorder-lock');
+            container.dataset.suppressPhotoClickUntil = String(Date.now() + 350);
+            if (saveOrder) commitPhotoOrderFromDom();
+            else renderPhotoControls(photos, container, reportId, options);
+            window.setTimeout(() => { suppressClick = false; }, 360);
+        };
+
+        function handlePointerEnd(event) {
+            if (pointerId == null || event.pointerId !== pointerId) return;
+            finishDrag(true);
+        }
+
+        function handlePointerCancel(event) {
+            if (pointerId == null || event.pointerId !== pointerId) return;
+            finishDrag(false);
+        }
+
+        function handleTouchEnd(event) {
+            const ended = touchId != null
+                && Array.from(event.changedTouches || []).some(touch => touch.identifier === touchId);
+            if (!ended) return;
+            finishDrag(true);
+        }
+
+        function handleTouchCancel(event) {
+            const cancelled = touchId != null
+                && Array.from(event.changedTouches || []).some(touch => touch.identifier === touchId);
+            if (!cancelled) return;
+            finishDrag(false);
+        }
+
+        const bindWindowListeners = () => {
+            if (windowListenersBound) return;
+            windowListenersBound = true;
+            window.addEventListener('pointermove', handlePointerMove, { passive: false });
+            window.addEventListener('pointerup', handlePointerEnd);
+            window.addEventListener('pointercancel', handlePointerCancel);
+            window.addEventListener('touchmove', handleTouchMove, { passive: false });
+            window.addEventListener('touchend', handleTouchEnd);
+            window.addEventListener('touchcancel', handleTouchCancel);
+        };
+
+        item.addEventListener('pointerdown', (event) => {
+            if (event.pointerType === 'touch') return;
+            if (event.button != null && event.button !== 0) return;
+            pointerId = event.pointerId;
+            touchId = null;
+            startX = event.clientX;
+            startY = event.clientY;
+            clearPressTimer();
+            pressTimer = window.setTimeout(beginDrag, 420);
+            bindWindowListeners();
+        }, { passive: true });
+
+        item.addEventListener('touchstart', (event) => {
+            if (event.touches.length !== 1) return;
+            const touch = event.changedTouches[0];
+            touchId = touch.identifier;
+            pointerId = null;
+            startX = touch.clientX;
+            startY = touch.clientY;
+            clearPressTimer();
+            pressTimer = window.setTimeout(beginDrag, 420);
+            bindWindowListeners();
+        }, { passive: true });
         item.addEventListener('contextmenu', (event) => event.preventDefault());
 
         preview.addEventListener('click', (event) => {
-            if (suppressClick || dragging) return;
+            const suppressUntil = Number(container.dataset.suppressPhotoClickUntil || 0);
+            if (suppressClick || dragging || Date.now() < suppressUntil) return;
             event.preventDefault();
             event.stopImmediatePropagation();
             openReportPhotoViewer(photo.url, {
@@ -2312,7 +2460,15 @@ function renderPhotoControls(photos, container, reportId, options = {}) {
         );
     }
 
-    const addPhotoBtn = createElement('button', 'btn btn-secondary btn-small', options.addButtonText || '+');
+    const addPhotoBtn = createElement(
+        'button',
+        `btn btn-secondary btn-small ${options.addButtonClass || ''}`.trim()
+    );
+    if (options.showAddButtonIcon) {
+        setReportFormAddActionContent(addPhotoBtn, options.addButtonText || 'добавить фото');
+    } else {
+        addPhotoBtn.textContent = options.addButtonText || '+';
+    }
     addPhotoBtn.addEventListener('click', async (event) => {
         const files = await openImageMediaPicker({
             anchorElement: event.currentTarget,
@@ -2343,6 +2499,7 @@ function renderPhotoControls(photos, container, reportId, options = {}) {
                 showToast('Ошибка загрузки: ' + file.name, 'error');
             }
         }
+        options.onChange?.();
         renderPhotoControls(photos, container, reportId, options);
     };
 

@@ -5234,7 +5234,7 @@ saveBtn.addEventListener('click', () => {
         .then(() => Promise.allSettled(
             Array.from(removedCommentMediaUrls)
                 .filter((url) => !media.some((item) => item?.url === url))
-                .map((url) => deleteUserFirebaseStorageFileByDownloadUrl(url))
+                .map((url) => deleteTrainingMediaStorageIfUnusedByJournal(url))
         ))
         .catch((error) => {
             console.warn('[comment-media] cleanup removed media failed:', error);
@@ -6107,6 +6107,64 @@ export async function deleteUserFirebaseStorageFileByDownloadUrl(downloadUrl, op
         void schedulePendingStorageDeleteFlush();
     }
     return deleted;
+}
+
+function normalizeTrainingMediaReferenceUrl(url) {
+    return String(url || '').trim();
+}
+
+function mediaObjectReferencesUrl(item, targetUrl) {
+    if (!item || !targetUrl) return false;
+    return normalizeTrainingMediaReferenceUrl(item.url || item.photoUrl || item.videoUrl) === targetUrl;
+}
+
+function journalExerciseReferencesMediaUrl(exercise, targetUrl) {
+    if (!exercise || !targetUrl) return false;
+
+    const exercisePhoto = normalizeExercisePhoto(exercise.photo || exercise.photoUrl);
+    if (normalizeTrainingMediaReferenceUrl(exercisePhoto?.url) === targetUrl) {
+        return true;
+    }
+
+    const media = Array.isArray(exercise.media) ? exercise.media : [];
+    return media.some((item) => mediaObjectReferencesUrl(item, targetUrl));
+}
+
+function journalRecordReferencesMediaUrl(record, targetUrl) {
+    if (!record || !targetUrl) return false;
+
+    const recordMedia = Array.isArray(record.media) ? record.media : [];
+    if (recordMedia.some((item) => mediaObjectReferencesUrl(item, targetUrl))) {
+        return true;
+    }
+
+    const trainingMedia = Array.isArray(record.trainingMedia) ? record.trainingMedia : [];
+    if (trainingMedia.some((item) => mediaObjectReferencesUrl(item, targetUrl))) {
+        return true;
+    }
+
+    const exercises = Array.isArray(record.exercises) ? record.exercises : [];
+    return exercises.some((exercise) => journalExerciseReferencesMediaUrl(exercise, targetUrl));
+}
+
+function isTrainingMediaUrlReferencedByJournal(url) {
+    const targetUrl = normalizeTrainingMediaReferenceUrl(url);
+    if (!targetUrl) return false;
+
+    const journal = Array.isArray(state?.journal) ? state.journal : [];
+    return journal.some((record) => journalRecordReferencesMediaUrl(record, targetUrl));
+}
+
+async function deleteTrainingMediaStorageIfUnusedByJournal(downloadUrl, options = {}) {
+    const u = normalizeTrainingMediaReferenceUrl(downloadUrl);
+    if (!u) return true;
+
+    if (isTrainingMediaUrlReferencedByJournal(u)) {
+        console.info('[training-media-delete] storage file preserved because completed journal references it:', u);
+        return false;
+    }
+
+    return deleteUserFirebaseStorageFileByDownloadUrl(u, options);
 }
 
 // -----------------------------------------------------------
@@ -8469,7 +8527,7 @@ exerciseHeader.addEventListener('click', () => {
                     queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, {
                         errorMessage: 'Не удалось сохранить удаление фото упражнения'
                     });
-                    await deleteUserFirebaseStorageFileByDownloadUrl(exercisePhoto.url);
+                    await deleteTrainingMediaStorageIfUnusedByJournal(exercisePhoto.url);
                     render();
                 }, {
                     message: 'Удалить фото упражнения?'
@@ -8792,7 +8850,7 @@ exerciseHeader.addEventListener('click', () => {
                             attachMediaLongPressDelete(img, async () => {
                                 const nextMedia = (exercise.media || []).filter((item) => item !== file);
                                 await saveExerciseNote(selectedProgram.id, exercise.id, exercise.note || '', nextMedia);
-                                await deleteUserFirebaseStorageFileByDownloadUrl(file.url);
+                                await deleteTrainingMediaStorageIfUnusedByJournal(file.url);
                                 render();
                             }, {
                                 message: 'Удалить фото из комментария?'
@@ -8975,7 +9033,7 @@ if (hasTrainingNote) {
         attachMediaLongPressDelete(img, async () => {
           const nextMedia = (selectedProgram.trainingMedia || []).filter((item) => item !== file);
           await saveTrainingNote(selectedProgram.id, selectedProgram.trainingNote || '', nextMedia);
-          await deleteUserFirebaseStorageFileByDownloadUrl(file.url);
+          await deleteTrainingMediaStorageIfUnusedByJournal(file.url);
           render();
         }, {
           message: 'Удалить фото из комментария тренировки?'

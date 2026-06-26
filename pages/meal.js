@@ -2837,7 +2837,16 @@ async function syncSharedFoodToGlobalCatalogIfNeeded(foodId, patch) {
         const upd = { ...(patch || {}) };
         if (upd.name != null) {
             upd.nameLower = normalizeSearchText(upd.name);
-            upd.searchTokens = buildMealSearchTokens(upd.name);
+        }
+        if (upd.name != null || upd.description != null || upd.brand != null || upd.barcode != null) {
+            const nextData = { ...data, ...upd };
+            const tokenSource = [
+                nextData.name,
+                nextData.description,
+                nextData.brand,
+                normalizeMealBarcode(nextData.barcode)
+            ].map(value => String(value || '').trim()).filter(Boolean).join(' ');
+            upd.searchTokens = buildMealSearchTokens(tokenSource);
         }
         if (upd.defaultAmount != null) upd.defaultAmount = Number(upd.defaultAmount || 0);
         await updateGlobalMealFoodRecord(gCol, sharedId, upd);
@@ -3261,10 +3270,16 @@ async function findGlobalFoodByBarcode(barcode) {
 
 function buildGlobalFoodPayloadFromFood(food = {}, foodId = '') {
     const barcode = normalizeMealBarcode(food.barcode);
+    const tokenSource = [
+        food.name,
+        food.description,
+        food.brand,
+        barcode
+    ].map(value => String(value || '').trim()).filter(Boolean).join(' ');
     const payload = {
         name: String(food.name || '').trim(),
         nameLower: normalizeSearchText(food.name),
-        searchTokens: buildMealSearchTokens(food.name),
+        searchTokens: buildMealSearchTokens(tokenSource),
         description: String(food.description || '').trim(),
         baseAmount: Number(food.baseAmount || 100),
         baseUnit: String(food.baseUnit || 'г'),
@@ -3439,7 +3454,6 @@ function openMealBarcodeScreen({
     if (mealId) state.currentMealId = mealId;
 
     const isCreate = purpose === 'create';
-    const effectiveBaseMode = baseMode === 'english' ? 'english' : 'user';
     const shouldRestoreBaseTopBarOnClose =
         !mealOverlayStack.length &&
         (!state.mealView || state.mealView === 'main');
@@ -3630,9 +3644,7 @@ function openMealBarcodeScreen({
 
     modeSwitch.append(keyboardBtn, photoBtn, scannerBtn);
 
-    const skipBtn = isCreate
-        ? createElement('button', 'meal-barcode-skip-btn', 'Продолжить без добавления штрихкода')
-        : null;
+    const skipBtn = null;
     if (skipBtn) {
         skipBtn.type = 'button';
     }
@@ -3730,14 +3742,6 @@ function openMealBarcodeScreen({
                 return;
             }
 
-            if (effectiveBaseMode === 'english') {
-                renderResult({
-                    title: 'Поиск FatSecret по штрихкоду пока не подключен',
-                    text: 'В текущем серверном API FatSecret есть поиск по названию и детали продукта, но отдельного barcode endpoint у нас нет.'
-                });
-                return;
-            }
-
             const found = await findGlobalFoodByBarcode(barcode);
             if (found) {
                 renderResult({
@@ -3748,19 +3752,15 @@ function openMealBarcodeScreen({
                 return;
             }
 
-            const fatSecretBtn = createElement('button', 'meal-barcode-secondary-btn', 'Найти в FatSecret');
-            fatSecretBtn.type = 'button';
-            fatSecretBtn.onclick = () => {
-                renderResult({
-                    title: 'FatSecret по штрихкоду пока не подключен',
-                    text: 'Сейчас можно искать FatSecret только по названию во вкладке «база».'
-                });
-            };
+            const createBtn = createElement('button', 'meal-barcode-secondary-btn', 'Создать новый продукт');
+            createBtn.type = 'button';
+            createBtn.onclick = () => openCreateFoodWithBarcode(barcode);
 
             renderResult({
                 title: 'В общей базе пользователей ничего не найдено',
                 barcode,
-                actions: [fatSecretBtn]
+                text: 'Можно добавить продукт и сохранить этот штрихкод.',
+                actions: [createBtn]
             });
         } catch (error) {
             console.error(error);
@@ -6859,6 +6859,30 @@ function createMealOverlayTopbarActionButton(config = {}) {
     const button = createElement('button', 'meal-search-topbar-action meal-search-topbar-action--text');
     syncMealOverlayTopbarActionButton(button, config);
     return button;
+}
+
+function bindMealTopbarImmediateSubmit(button, getSubmit) {
+    if (!(button instanceof HTMLElement) || typeof getSubmit !== 'function') return;
+
+    let handledAt = 0;
+    const run = (event) => {
+        if (button.disabled || button.style.display === 'none') return;
+        event.preventDefault();
+        handledAt = Date.now();
+        const active = document.activeElement;
+        if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
+            active.blur();
+        }
+        const submit = getSubmit();
+        if (typeof submit === 'function') submit();
+    };
+
+    button.addEventListener('pointerdown', run);
+    button.addEventListener('click', (event) => {
+        if (Date.now() - handledAt > 500) return;
+        event.preventDefault();
+        event.stopPropagation();
+    }, true);
 }
 
 function createMealOverlayInlineTopbar({
@@ -10734,6 +10758,7 @@ async function renderEditFood() {
         hidden: true,
         onClick: () => saveBtn?.onclick?.()
     });
+    bindMealTopbarImmediateSubmit(topBarActionBtn, () => saveBtn?.onclick);
     const { topBar } = createMealOverlayInlineTopbar({
         onBack: handleBack,
         actions: [topBarActionBtn]
@@ -14905,11 +14930,6 @@ function renderMealSearch() {
                         state.createFoodBackTarget = 'search';
                         state.mealView = 'create';
                         renderCreateFood();
-                        openMealBarcodeScreen({
-                            purpose: 'create',
-                            backTarget: 'search',
-                            preloadedCreate: true
-                        });
                     }
                 }
             ];
@@ -15500,17 +15520,6 @@ function renderMealSearch() {
     const searchProducts = buildMealTabSearchRow('Поиск продуктов', 'products');
     const searchRecipes = buildMealTabSearchRow('Поиск рецептов', 'recipes');
     const searchBase = buildMealTabSearchRow('Поиск по англ. базе', 'base');
-    const productsBarcodeBtn = createElement('button', 'meal-search-barcode-btn');
-    productsBarcodeBtn.type = 'button';
-    productsBarcodeBtn.setAttribute('aria-label', 'Поиск продукта по штрихкоду');
-    productsBarcodeBtn.innerHTML = getMealBarcodeIconMarkup();
-    productsBarcodeBtn.onclick = () => openMealBarcodeScreen({
-        purpose: 'search',
-        baseMode: 'user'
-    });
-    attachMealPressedClassEffect(productsBarcodeBtn, 'meal-control-pressed');
-    searchProducts.row.classList.add('meal-search-panel-search--with-barcode');
-    searchProducts.row.append(productsBarcodeBtn);
 
     const baseBarcodeBtn = createElement('button', 'meal-search-barcode-btn');
     baseBarcodeBtn.type = 'button';
@@ -15518,11 +15527,9 @@ function renderMealSearch() {
     baseBarcodeBtn.innerHTML = getMealBarcodeIconMarkup();
     baseBarcodeBtn.onclick = () => openMealBarcodeScreen({
         purpose: 'search',
-        baseMode: state.mealSearchBaseMode === 'english' ? 'english' : 'user'
+        baseMode: 'user'
     });
     attachMealPressedClassEffect(baseBarcodeBtn, 'meal-control-pressed');
-    searchBase.row.classList.add('meal-search-panel-search--with-barcode');
-    searchBase.row.append(baseBarcodeBtn);
 
     const inputProducts = searchProducts.input;
     const inputRecipes = searchRecipes.input;
@@ -15554,6 +15561,14 @@ function renderMealSearch() {
     function updateBaseSearchUiFromMode() {
         const isUser = state.mealSearchBaseMode === 'user';
         inputBase.placeholder = isUser ? 'Поиск по базе пользователей' : 'Поиск по англ. базе';
+        searchBase.row.classList.toggle('meal-search-panel-search--with-barcode', isUser);
+        if (isUser) {
+            if (!baseBarcodeBtn.isConnected) {
+                searchBase.row.append(baseBarcodeBtn);
+            }
+        } else {
+            baseBarcodeBtn.remove();
+        }
     }
 
     function clearMealSearchQueryForTab(tabKey) {
@@ -16251,7 +16266,8 @@ function renderMealSearch() {
     async function loadAndRenderBaseTabUserCatalog(searchText, requestId, opts = {}) {
         const append = Boolean(opts.append);
         const prefix = normalizeSearchText(searchText);
-        if (!prefix || prefix.length < 2) {
+        const primaryToken = getMealSearchPrimaryToken(prefix);
+        if (!primaryToken || primaryToken.length < 2) {
             basePager.query = '';
             basePager.page = 0;
             basePager.totalResults = null;
@@ -16293,20 +16309,15 @@ function renderMealSearch() {
             return;
         }
 
-        const end = `${prefix}\uf8ff`;
         let qy = query(
             gCol,
-            where('nameLower', '>=', prefix),
-            where('nameLower', '<=', end),
-            orderBy('nameLower'),
+            where('searchTokens', 'array-contains', primaryToken),
             limit(basePager.maxResults)
         );
         if (append && basePager.userCatalogLastDoc) {
             qy = query(
                 gCol,
-                where('nameLower', '>=', prefix),
-                where('nameLower', '<=', end),
-                orderBy('nameLower'),
+                where('searchTokens', 'array-contains', primaryToken),
                 startAfter(basePager.userCatalogLastDoc),
                 limit(basePager.maxResults)
             );
@@ -16329,11 +16340,26 @@ function renderMealSearch() {
         if (requestId !== loadRequestId) return;
 
         const docs = snap.docs || [];
-        if (!docs.length) {
+        const matchedDocs = docs.filter((dSnap) => {
+            const row = dSnap.data() || {};
+            const searchSource = [
+                row.name,
+                row.description,
+                row.brand,
+                row.barcode
+            ].map(value => String(value || '').trim()).filter(Boolean).join(' ');
+            return mealSearchTextMatchesQuery(searchSource, prefix);
+        });
+
+        if (!matchedDocs.length) {
             if (!append) {
                 listBase.innerHTML = `<div class="meal-search-empty">Ничего не найдено в общем каталоге. Сюда попадают только продукты, сохранённые в вашу библиотеку (не FatSecret). Если записей ещё нет — добавьте свой продукт во вкладке «продукты».</div>`;
             }
-            basePager.exhausted = true;
+            basePager.userCatalogLastDoc = docs[docs.length - 1] || basePager.userCatalogLastDoc;
+            basePager.exhausted = docs.length < basePager.maxResults;
+            if (!basePager.exhausted && !append) {
+                renderBasePaginationFooter(requestId);
+            }
             return;
         }
 
@@ -16342,7 +16368,7 @@ function renderMealSearch() {
         basePager.userCatalogLastDoc = docs[docs.length - 1] || basePager.userCatalogLastDoc;
         basePager.exhausted = docs.length < basePager.maxResults;
 
-        docs.forEach((dSnap) => {
+        matchedDocs.forEach((dSnap) => {
             const row = dSnap.data() || {};
             const catalogId = dSnap.id;
             const pseudoFood = {
@@ -16817,9 +16843,20 @@ async function renderRecipeFoodSearch() {
         renderMealPage();
     };
 
+    const newProductBtn = createMealOverlayTopbarActionButton({
+        text: 'Новый продукт',
+        label: 'Новый продукт',
+        onClick: () => {
+            state.createFoodBarcodeDraft = '';
+            state.createFoodBackTarget = 'recipeFoodSearch';
+            state.mealSearchReturnTab = 'products';
+            state.mealView = 'create';
+            renderMealPage();
+        }
+    });
     const { topBar: topRow } = createMealOverlayInlineTopbar({
         onBack: handleBack,
-        centerContent: createElement('div', 'meal-overlay-inline-center-title recipe-food-search-title', 'Продукты для рецепта')
+        actions: [newProductBtn]
     });
     topRow.classList.add('recipe-food-search-topbar');
 
@@ -16850,83 +16887,16 @@ async function renderRecipeFoodSearch() {
         </svg>
     `;
 
-    const sortBtn = createElement('button', 'recipe-food-search-sort-btn');
-    sortBtn.type = 'button';
-    sortBtn.setAttribute('aria-label', 'Сортировка');
-    sortBtn.innerHTML = `
-        <svg xmlns="http://www.w3.org/2000/svg" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true">
-            <path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M4 7h10m-6 5h12m-9 5h6"/>
-        </svg>
-    `;
-
-    const sortBackdrop = createElement('button', 'meal-search-tab-sort-backdrop');
-    sortBackdrop.type = 'button';
-
-    let activeSortDropdown = null;
-
-    function closeSortDropdown() {
-        activeSortDropdown?.remove();
-        activeSortDropdown = null;
-        sortBtn.classList.remove('open');
-        sortBackdrop.remove();
-    }
-
-    function positionSortDropdown(dropdown) {
-        const pad = 12;
-        const rect = sortBtn.getBoundingClientRect();
-        dropdown.style.position = 'fixed';
-        dropdown.style.top = `${rect.bottom + 8}px`;
-        dropdown.style.zIndex = '90';
-        screen.append(dropdown);
-        void dropdown.offsetWidth;
-
-        const vw = window.innerWidth || document.documentElement.clientWidth || 320;
-        const menuW = dropdown.getBoundingClientRect().width || dropdown.offsetWidth || 220;
-        const halfW = menuW / 2;
-        let centerX = rect.left + rect.width / 2;
-        centerX = Math.min(vw - pad - halfW, Math.max(pad + halfW, centerX));
-        dropdown.style.left = `${Math.round(centerX)}px`;
-        dropdown.style.transform = 'translateX(-50%)';
-    }
-
-    function buildSortDropdown() {
-        const dropdown = createElement('div', 'meal-search-tab-sort-menu');
-        const currentSort = getMealSearchSortForTab('products');
-
-        getMealSearchSortOptionsByTab('products').forEach(option => {
-            const item = createElement(
-                'button',
-                `meal-search-tab-sort-item${option.id === currentSort ? ' active' : ''}`,
-                option.label
-            );
-            item.type = 'button';
-            item.onclick = async (e) => {
-                e.stopPropagation();
-                setMealSearchCurrentSort(option.id, 'products');
-                closeSortDropdown();
-                await loadAndRenderFoods();
-            };
-            dropdown.append(item);
-        });
-
-        return dropdown;
-    }
-
-    sortBtn.onclick = (e) => {
-        e.stopPropagation();
-        if (activeSortDropdown) {
-            closeSortDropdown();
-            return;
-        }
-
-        const dropdown = buildSortDropdown();
-        activeSortDropdown = dropdown;
-        sortBtn.classList.add('open');
-        positionSortDropdown(dropdown);
-        screen.append(sortBackdrop);
-    };
-
-    sortBackdrop.onclick = closeSortDropdown;
+    const barcodeBtn = createElement('button', 'recipe-food-search-sort-btn recipe-food-search-barcode-btn');
+    barcodeBtn.type = 'button';
+    barcodeBtn.setAttribute('aria-label', 'Найти по штрихкоду');
+    barcodeBtn.innerHTML = getMealBarcodeIconMarkup();
+    barcodeBtn.onclick = () => openMealBarcodeScreen({
+        purpose: 'search',
+        backTarget: 'recipeFoodSearch',
+        baseMode: 'user'
+    });
+    attachMealPressedClassEffect(barcodeBtn, 'meal-control-pressed');
 
     function updateRecipeSearchClearBtn() {
         const hasValue = String(searchInput.value || '').trim().length > 0;
@@ -16956,7 +16926,7 @@ async function renderRecipeFoodSearch() {
 
     searchWrap.append(searchIcon, searchInput);
     searchRow.append(clearBtn, searchWrap);
-    searchControls.append(searchRow, sortBtn);
+    searchControls.append(searchRow, barcodeBtn);
     updateRecipeSearchClearBtn();
 
     const list = createElement('div', 'food-list meal-search-list recipe-food-search-list');
@@ -17667,6 +17637,7 @@ function renderCreateFood() {
         disabled: true,
         onClick: () => saveBtn?.onclick?.()
     });
+    bindMealTopbarImmediateSubmit(topBarActionBtn, () => saveBtn?.onclick);
     const { topBar } = createMealOverlayInlineTopbar({
         onBack: handleBack,
         actions: [topBarActionBtn]
@@ -18018,6 +17989,7 @@ function renderCreateFood() {
             } else if (target === 'recipeFoodSearch') {
                 if (hasUnderlyingMealSearch()) {
                     popMealOverlay();
+                    prependFoodCardToRecipeFoodSearchDOM(newFood);
                 } else {
                     state.mealView = 'recipeFoodSearch';
                     renderMealPage();
@@ -19751,6 +19723,20 @@ function prependFoodCardToSearchDOM(food) {
         list.prepend(card);
         requestAnimationFrame(() => { card.style.opacity = '1'; });
     });
+    setTimeout(() => initMealSwipe(), 0);
+}
+
+function prependFoodCardToRecipeFoodSearchDOM(food) {
+    if (!mealOverlayEl || !food) return;
+    const screen = mealOverlayEl.querySelector('.recipe-food-search-screen');
+    const list = screen?.querySelector('.recipe-food-search-list');
+    if (!list) return;
+
+    const card = createRecipeFoodSearchSwipeItem(food, null);
+    card.style.opacity = '0';
+    card.style.transition = 'opacity .3s ease';
+    list.prepend(card);
+    requestAnimationFrame(() => { card.style.opacity = '1'; });
     setTimeout(() => initMealSwipe(), 0);
 }
 
