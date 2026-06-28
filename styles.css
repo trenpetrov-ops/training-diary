@@ -1871,7 +1871,7 @@ span.exercise-header-arrow {
     display: flex;
     flex-direction: column;
     gap: 0px;
-    flex-grow: 1;
+    /* flex-grow: 1; */
     margin-left: 13px;
     min-width: 0;
 }
@@ -4970,7 +4970,6 @@ div#program-details-content h3 {
         display: block;
         display: flex;
         flex-direction: column;
-        overflow: hidden;
     }
 .summary-sets-container {
         font-size: 12px;
@@ -4986,11 +4985,13 @@ div#program-details-content h3 {
         display: flex;
     }
 .set-row {
-        padding: 0px 34px 0px 15px;
+        padding: 0px 48px 0px 15px;
         border-bottom: 0.5px solid #e5e5ea;
         font-size: 14px;
-        display: flex;
+        display: grid;
+        grid-template-columns: 69px 26px minmax(0, 1fr) 0px 30px 19px;
         align-items: center;
+        min-width: 0;
     }
     span.set-row-arrow svg {
         width: 19px;
@@ -5001,9 +5002,27 @@ div#program-details-content h3 {
         color: #96bfa0;
     }
     span.set-row-arrow {
-        margin-right: 35px;
+        grid-column: 1;
+        margin-right: 0;
         display: flex;
         align-items: center;
+    }
+    .set-row > span.set-label {
+        grid-column: 2;
+    }
+    .set-row > span.set-display {
+        grid-column: 3;
+        min-width: 0;
+        width: auto;
+        margin-left: 0;
+        padding-left: 15px;
+    }
+    .set-row > button.btn.delete-set-btn {
+        grid-column: 4;
+        margin-right: 0;
+    }
+    .set-row > .set-row-confirm {
+        grid-column: 6;
     }
 .set-row--drop-group {
         align-items: flex-start;
@@ -5020,6 +5039,10 @@ div#program-details-content h3 {
         align-self: flex-start;
         margin-top: -6px;
     }
+.set-row--drop-group .set-display-stack {
+        grid-column: 2 / 4;
+        min-width: 0;
+    }
 .set-row--drop-group .set-row__tree-cell--spacer, .set-row--drop-group .set-label {
         align-self: flex-start;
         margin-top: 2px;
@@ -5031,6 +5054,7 @@ div#program-details-content h3 {
         align-items: center;
         flex-wrap: nowrap;
         line-height: 1.35;
+        justify-content: flex-start;
     }
 .set-display-line--drop {
         gap: 0;
@@ -5061,6 +5085,8 @@ div#program-details-content h3 {
 .set-display-line__text {
         min-width: 0;
         margin-left: 7px;
+        width: auto;
+        flex: 1 1 auto;
     }
 .set-row--drop-group .set-display-stack small {
         margin-right: 6px;
@@ -5251,11 +5277,13 @@ button.modal-set-add-part-btn svg {
     }
 button.btn.delete-set-btn {
         background: none;
-        color: #ed392f;
+        color: #ed392f00;
         width: 41px;
         height: 41px;
         padding: 0;
-        margin-right: 30px;
+        margin-right: 8%;
+        font-size: 12px;
+        display: none;
     }
 button.btn.delete-set-btn svg {
         display: block;
@@ -5264,6 +5292,7 @@ button.btn.delete-set-btn svg {
        display: flex;
        align-content: center;
        align-items: center;
+       height: 41px;
    }
 .set-row-confirm svg {
         color: #e7e7e7;
@@ -5283,8 +5312,8 @@ span.set-label {
         margin-left: 2px;
     }
 span.set-display {
-        margin-left: 15px;
-        flex-grow: 1;
+        margin-left: 0;
+        width: auto;
     }
 span.set-display small {
         margin-right: 6px;
@@ -5323,7 +5352,7 @@ small.unit-label {
         color: #317ccd;
         font-size: 12px;
         border: none;
-        margin: 0px auto 0px 70px;
+        margin: 0px auto 0px 83px;
         display: flex;
         justify-content: flex-start;
         align-content: center;
@@ -8878,6 +8907,26 @@ button.delete-food-from-meal-btn {
         font-weight: 500;
         color: #111827;
         word-break: break-word;
+        width: fit-content;
+        max-width: calc(100% - 42px);
+        display: inline-flex;
+        align-items: flex-start;
+        gap: 6px;
+        vertical-align: top;
+    }
+.meal-search-item-name-text {
+        min-width: 0;
+        flex: 1 1 auto;
+        overflow-wrap: break-word;
+    }
+.meal-search-item-badges {
+        display: inline-flex;
+        align-items: flex-start;
+        justify-content: flex-start;
+        gap: 5px;
+        flex: 0 0 auto;
+        margin-top: 0;
+        white-space: nowrap;
     }
 .meal-search-item-desc {
         font-size: 12px;
@@ -13469,7 +13518,7 @@ button.action-btn.action-plan span.action-plan-text svg {
 .food-details-actions-block {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 1px;
     margin-top: 0px;
     padding: 0 16px;
 }
@@ -14545,12 +14594,26 @@ button.delete-food-from-meal-btn {
     font-weight: 500;
     color: #111827;
     word-break: break-word;
+    width: fit-content;
+    max-width: calc(100% - 42px);
     display: inline-flex;
-    align-items: center;
-    gap: 6px;
+    align-items: flex-start;
+    gap: 11px;
+    vertical-align: top;
 }
 .meal-search-item-name-text {
     min-width: 0;
+    flex: 1 1 auto;
+    overflow-wrap: break-word;
+}
+.meal-search-item-badges {
+    display: inline-flex;
+    align-items: flex-start;
+    justify-content: flex-start;
+    gap: 5px;
+    flex: 0 0 auto;
+    margin-top: 0;
+    white-space: nowrap;
 }
 .meal-search-shared-badge {
     width: 17px;
@@ -16243,10 +16306,10 @@ button#add-meal-section-btn {
     color: #3e8ce1;
     margin: 0;
     padding: 13px 15px;
-    height: 43px;
+    height: 47px;
     margin-top: 5px;
     font-weight: 600;
-    font-size: 12px;
+    font-size: 13px;
     box-shadow: 0px 1px 3px #00000030 !important;
     border: 0.5px solid #d9d9d9;
     border-radius: 8px;
@@ -22627,6 +22690,52 @@ body.meal-barcode-native-scanner-active .meal-main-layer {
     letter-spacing: 0.8px;
 }
 
+.meal-barcode-details-btn {
+    width: 100%;
+    min-height: 38px;
+    margin: 0 0 1px 0;
+    border: none;
+    background: #e5e7ea;
+    color: #585858;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 400;
+}
+
+.meal-barcode-details-btn__icon {
+    width: 16px;
+    height: 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.meal-barcode-details-btn__icon svg {
+    width: 100%;
+    height: 100%;
+}
+
+.food-details-actions-block--meal-food-delete .food-details-barcode-action-wrap {
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.food-details-actions-block--meal-food-delete .meal-barcode-details-btn {
+    width: 100%;
+}
+
+.meal-barcode-details-modal {
+    width: min(88vw, 380px);
+    padding: 16px;
+}
+
+.meal-barcode-details-modal .meal-barcode-summary-wrap {
+    margin-bottom: 0;
+}
+
 .meal-search-item-desc--barcode {
     letter-spacing: 0.04em;
 }
@@ -22843,9 +22952,10 @@ body.meal-barcode-native-scanner-active .meal-main-layer {
 .report-swipe.open .report-summary-card,
 .report-swipe.open-left .report-summary-card {
     border-radius: 0;
+    box-shadow: none!important;
 }
 button.action-btn.action-plan.report-action-duplicate {
-    background: #cccccc;
+    background: #d3d7de;
 }
 
 .report-swipe-action-slot.report-swipe-action-slot--delete {
@@ -22873,7 +22983,7 @@ button.action-btn.action-plan.report-action-duplicate {
 }
 
 .report-swipe-action-slot--delete .action-btn {
-    background: #992f29;
+    background: #cd3931;
 }
 
 .report-swipe-action-slot .action-btn svg {
@@ -22907,14 +23017,14 @@ button.action-btn.action-plan.report-action-duplicate {
 }
 
 .report-summary-date__day {
-    font-size: 18px;
+    font-size: 17px;
     line-height: 1;
     font-weight: 300;
 }
 
 .report-summary-date__weekday,
 .report-summary-date__month {
-    font-size: 12px;
+    font-size: 13px;
     line-height: 1.05;
     font-weight: 500;
 }
@@ -22925,19 +23035,25 @@ button.action-btn.action-plan.report-action-duplicate {
 }
 
 .report-summary-row--new {
-    display: block;
+    display: grid;
+    grid-template-columns: 50px minmax(0, 1fr);
+    gap: 5px;
     width: 100%;
+}
+
+.report-summary-row--new .report-summary-card--new {
+    grid-column: 2;
 }
 
 .report-summary-card {
     min-height: 76px;
     border: 0.5px solid #d8dde6;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
     background: #fff;
-    border-radius: 10px;
+    border-radius: 8px;
     padding: 10px 12px;
     box-sizing: border-box;
     color: #111827;
+    box-shadow: 0px 1px 3px #00000030!important;
 }
 
 .report-summary-card__main {
@@ -23043,30 +23159,34 @@ button.action-btn.action-plan.report-action-duplicate {
 
 .report-summary-card--new {
     width: 100%;
-    min-height: 38px;
+    min-height: 47px;
     padding: 6px 12px;
     background: rgb(255 255 255);
     color: #3e8ce1;
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 10px;
-    font-weight: 800;
+    gap: 7px;
+    font-weight: 600;
     border: 0.5px solid #d8dde6;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06)!important;
+    font-size: 13px;
+    box-shadow: 0px 1px 3px #00000030!important;
 }
 
 .report-summary-card--new:active {
     transform: scale(0.97);
     background: #f6f8fb;
+    box-shadow:none!important;
 }
 
 .report-summary-card--new__plus {
-    font-size: 20px;
-    line-height: 1;
-    font-weight: 300;
+    display: flex;
+    align-items: center;
 }
-
+.report-summary-card--new__plus svg {
+    width: 15px;
+    height: 15px;
+}
 .reports-form-page {
     height: calc(var(--app-height, 100dvh) - var(--top-bar-height));
     min-height: 0;
@@ -23390,8 +23510,8 @@ button.action-btn.action-plan.report-action-duplicate {
 }
 
 .reports-form-secondary-action svg {
-    width: 15px;
-    height: 15px;
+    width: 11px;
+    height: 11px;
     flex: 0 0 15px;
     display: block;
 }
@@ -23410,12 +23530,33 @@ button.action-btn.action-plan.report-action-duplicate {
 }
 
 .reports-form-photos-controls .report-form-photo-item.is-dragging {
-    position: relative;
-    z-index: 5;
-    transform: scale(1.06);
-    opacity: 0.82;
-    touch-action: none;
+    opacity: 0;
     pointer-events: none;
+}
+
+.report-photo-reorder-placeholder {
+    min-width: 0;
+    border: 2px dashed rgba(82, 145, 215, 0.72);
+    border-radius: 10px;
+    background: rgba(82, 145, 215, 0.13);
+    box-shadow:
+        inset 0 0 0 1px rgba(255, 255, 255, 0.72),
+        0 0 0 2px rgba(82, 145, 215, 0.08);
+    box-sizing: border-box;
+}
+
+.report-photo-reorder-ghost {
+    position: fixed;
+    left: 0;
+    top: 0;
+    z-index: 10020;
+    pointer-events: none;
+    opacity: 0.96;
+    border-radius: 10px;
+    overflow: hidden;
+    box-shadow: 0 15px 30px rgba(17, 24, 39, 0.24);
+    transform: translate3d(0, 0, 0);
+    will-change: transform;
 }
 
 html.report-photo-reorder-lock,
@@ -23677,14 +23818,30 @@ body.report-photo-reorder-lock {
 .report-photo-viewer__stage {
     position: absolute;
     inset: 0;
+    overflow: hidden;
+    touch-action: none;
+}
+
+.report-photo-viewer__track {
+    display: flex;
+    width: 100%;
+    height: 100%;
+    will-change: transform;
+}
+
+.report-photo-viewer__slide {
+    flex: 0 0 100%;
+    min-width: 0;
+    height: 100%;
     display: flex;
     align-items: center;
     justify-content: center;
-    overflow: hidden;
+    padding: 0 14px;
+    box-sizing: border-box;
 }
 
 .report-photo-viewer__image {
-    max-width: 94vw;
+    max-width: calc(94vw - 28px);
     max-height: 82vh;
     object-fit: contain;
     border-radius: 10px;
@@ -23948,4 +24105,156 @@ body.report-photo-reorder-lock {
     color: #111827;
     font-size: 28px;
     line-height: 1;
+}
+
+/* The swipe content repeats the set grid, so every existing control keeps its tuned position. */
+.set-row.set-swipe {
+    position: relative;
+    display: block;
+    min-width: 0;
+    min-height: 41px;
+    padding: 0;
+    background: #eeeff3;
+}
+
+.set-row.set-swipe .set-swipe-content {
+    position: relative;
+    z-index: 2;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 0px;
+    min-width: 0;
+    touch-action: pan-y;
+    will-change: transform;
+}
+
+.set-row.set-swipe .set-swipe-row {
+    grid-column: 1;
+    position: relative;
+    display: grid;
+    grid-template-columns: 69px 26px minmax(0, 1fr) 0px 30px 19px;
+    align-items: center;
+    min-width: 0;
+    min-height: 41px;
+    padding: 0px 48px 0px 15px;
+    box-sizing: border-box;
+    background-color: #fff;
+}
+
+.set-row.set-swipe.done .set-swipe-row {
+    background-color: #d4edda;
+}
+
+.set-row.set-swipe.set-row-pressed .set-swipe-row {
+    background: #edeef1 !important;
+}
+
+.set-row.set-swipe.set-row--drop-group .set-swipe-row {
+    align-items: flex-start;
+    padding-top: 7px;
+    padding-bottom: 7px;
+}
+
+.set-row.set-swipe .set-swipe-row > span.set-row-arrow {
+    grid-column: 1;
+    margin-right: 0;
+}
+
+.set-row.set-swipe .set-swipe-row > span.set-label {
+    grid-column: 2;
+}
+
+.set-row.set-swipe .set-swipe-row > span.set-display {
+    grid-column: 3;
+    min-width: 0;
+    width: auto;
+    margin-left: 0;
+    padding-left: 15px;
+}
+
+.set-row.set-swipe .set-swipe-row > .set-row-confirm {
+    grid-column: 6;
+}
+
+.set-row.set-swipe .set-swipe-actions {
+    display: flex;
+    grid-column: 2;
+    width: 141px;
+    min-width: 141px;
+    min-height: 41px;
+    align-items: stretch;
+    pointer-events: none;
+    margin-left: 11px;
+}
+
+.set-row.set-swipe.open .set-swipe-actions {
+    pointer-events: auto;
+}
+
+.set-row.set-swipe .set-swipe-delete-slot {
+    display: flex;
+    width: 141px;
+    height: 100%;
+    align-items: stretch;
+    justify-content: stretch;
+    background: #992f29;
+}
+
+.set-row.set-swipe .set-swipe-delete-slot .action-btn {
+    width: 100%;
+    height: 100%;
+    min-height: 41px;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: #cd3931;
+    color: #fff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding-right: 16px;
+}
+
+.set-row.set-swipe .set-swipe-delete-slot .action-btn svg {
+    width: 22px;
+    height: 22px;
+    color: #fff;
+}
+
+.media-fullscreen-overlay--carousel {
+    display: block !important;
+}
+
+.media-fullscreen-carousel-stage {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    touch-action: pan-y;
+}
+
+.media-fullscreen-carousel-track {
+    display: flex;
+    width: 100%;
+    height: 100%;
+    will-change: transform;
+}
+
+.media-fullscreen-carousel-slide {
+    flex: 0 0 100%;
+    min-width: 0;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 14px;
+    box-sizing: border-box;
+}
+
+.media-fullscreen-carousel-image {
+    max-width: calc(90vw - 28px);
+    max-height: 90vh;
+    object-fit: contain;
+    border-radius: 10px;
+    box-shadow: 0 0 20px rgba(255,255,255,0.2);
+    user-select: none;
+    -webkit-user-drag: none;
 }

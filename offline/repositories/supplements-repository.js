@@ -7,26 +7,97 @@ export function cloneSupplementPlanSnapshot(planData = { supplements: [], data: 
     return JSON.parse(JSON.stringify(planData || { supplements: [], data: [], doseMerges: [] }));
 }
 
-export function saveSupplementPlanDocument(cycleRef, planData) {
-    if (!cycleRef) return Promise.resolve();
-    void updateDoc(cycleRef, { supplementPlan: cloneSupplementPlanSnapshot(planData) }).catch((error) => {
-        console.error('[supplement-save-document] failed:', error);
-    });
-    return Promise.resolve();
+function normalizeSupplementIntakeUpdates(updates) {
+    return Array.isArray(updates)
+        ? updates
+            .map((update) => ({
+                dateStr: String(update?.dateStr || '').trim(),
+                supplementName: String(update?.supplementName || '').trim(),
+                taken: Boolean(update?.taken)
+            }))
+            .filter((update) => update.dateStr && update.supplementName)
+        : [];
 }
 
-export function queueSupplementPlanSave(cycleRef, planData, options = {}) {
-    if (!cycleRef || !planData) return;
+function buildSupplementPlanUpdatePayload(snapshot, intakeUpdates = []) {
+    const intakePatch = normalizeSupplementIntakeUpdates(intakeUpdates).reduce((patch, update) => {
+        const { dateKey, supplementKey } = getSupplementIntakePathParts(
+            update.dateStr,
+            update.supplementName
+        );
+        patch[`supplementIntake.${dateKey}.${supplementKey}`] = {
+            taken: update.taken,
+            updatedAt: Date.now()
+        };
+        return patch;
+    }, {});
 
-    const snapshot = cloneSupplementPlanSnapshot(planData);
-    const delayMs = Number.isFinite(options.delayMs) ? Math.max(0, Number(options.delayMs)) : 650;
+    return {
+        supplementPlan: snapshot,
+        ...intakePatch
+    };
+}
+
+function startSupplementPlanWrite(cycleRef, snapshot, options = {}) {
     const onError = typeof options.onError === 'function' ? options.onError : null;
     const errorMessage = options.errorMessage || 'Не удалось сохранить план добавок';
 
-    void supplementPlanWriter.schedule(
-        `${cycleRef.path}::supplementPlan`,
+    try {
+        void updateDoc(
+            cycleRef,
+            buildSupplementPlanUpdatePayload(snapshot, options.intakeUpdates)
+        ).catch((error) => {
+            console.error('[supplement-save] failed:', error);
+            onError?.(error, errorMessage);
+        });
+    } catch (error) {
+        console.error('[supplement-save] failed:', error);
+        onError?.(error, errorMessage);
+    }
+
+    return Promise.resolve();
+}
+
+export function saveSupplementPlanDocument(cycleRef, planData, options = {}) {
+    if (!cycleRef) return Promise.resolve();
+    return startSupplementPlanWrite(cycleRef, cloneSupplementPlanSnapshot(planData), {
+        ...options,
+        onError: (error, errorMessage) => {
+            console.error('[supplement-save-document] failed:', error);
+            options.onError?.(error, errorMessage);
+        }
+    });
+}
+
+export function queueSupplementPlanSave(cycleRef, planData, options = {}) {
+    if (!cycleRef || !planData) return Promise.resolve();
+
+    const snapshot = cloneSupplementPlanSnapshot(planData);
+    const intakeUpdates = normalizeSupplementIntakeUpdates(options.intakeUpdates);
+    const delayMs = Number.isFinite(options.delayMs) ? Math.max(0, Number(options.delayMs)) : 650;
+    const onError = typeof options.onError === 'function' ? options.onError : null;
+    const writerKey = `${cycleRef.path}::supplementPlan`;
+    const errorMessage = options.errorMessage || 'Не удалось сохранить план добавок';
+
+    const scheduledWrite = supplementPlanWriter.schedule(
+        writerKey,
         () => {
-            void updateDoc(cycleRef, { supplementPlan: snapshot }).catch((error) => {
+            const intakePatch = intakeUpdates.reduce((patch, update) => {
+                const { dateKey, supplementKey } = getSupplementIntakePathParts(
+                    update.dateStr,
+                    update.supplementName
+                );
+                patch[`supplementIntake.${dateKey}.${supplementKey}`] = {
+                    taken: update.taken,
+                    updatedAt: Date.now()
+                };
+                return patch;
+            }, {});
+
+            void updateDoc(cycleRef, {
+                supplementPlan: snapshot,
+                ...intakePatch
+            }).catch((error) => {
                 console.error('[supplement-save] failed:', error);
                 onError?.(error, errorMessage);
             });
@@ -37,6 +108,15 @@ export function queueSupplementPlanSave(cycleRef, planData, options = {}) {
         console.error('[supplement-save] failed:', error);
         onError?.(error, errorMessage);
     });
+
+    if (delayMs === 0 || options.flushNow === true) {
+        void supplementPlanWriter.flush(writerKey).catch((error) => {
+            console.error('[supplement-save] failed:', error);
+            onError?.(error, errorMessage);
+        });
+    }
+
+    return scheduledWrite;
 }
 
 function encodeSupplementIntakeKey(value) {

@@ -521,6 +521,9 @@ export function syncBottomNavAfterRender(currentPage) {
     navEl.style.display = 'flex';
     if (navFon) navFon.style.display = '';
 
+    // A normal page must never inherit the temporary hidden state of a subpage.
+    setMealBottomNavSuppressed(false);
+
     const mealOverlayActive = currentPage === 'meal'
         && Boolean(window.state?.mealView && window.state.mealView !== 'main');
     if (!mealOverlayActive) {

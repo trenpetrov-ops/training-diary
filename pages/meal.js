@@ -93,9 +93,25 @@ let recipesPreviewCache = null;
 let recipesPreviewCacheKey = null;
 let historyPreviewCache = null;
 let historyPreviewCacheKey = null;
+let historyPreviewSourceSignature = '';
+const mealHistoryLiveRefreshInFlight = new Map();
+let mealSearchReloadCurrent = null;
 let lastRenderedMealStructure = '';
 let mealTotalsCache = {};
 let mealSwipeDocumentBound = false;
+
+function invalidateMealHistoryPreviewCache() {
+    historyPreviewCache = null;
+    historyPreviewCacheKey = null;
+    historyPreviewSourceSignature = '';
+}
+
+function requestActiveMealSearchRefresh() {
+    invalidateMealHistoryPreviewCache();
+    if (typeof mealSearchReloadCurrent === 'function') {
+        void mealSearchReloadCurrent();
+    }
+}
 let monthMealsPresenceCache = {};
 let monthMealsPresenceCycleId = null;
 let monthMealsDailySummaryCache = {};
@@ -2714,11 +2730,14 @@ function escapeMealHtml(value) {
 }
 
 function buildMealSearchFoodNameMarkup(name, isShared = false, barcode = '') {
+    const badges = `
+        ${isShared ? getMealSearchSharedBadgeMarkup() : ''}
+        ${getMealSearchBarcodeBadgeMarkup(barcode)}
+    `.trim();
     return `
         <div class="meal-search-item-name">
             <span class="meal-search-item-name-text">${escapeMealHtml(name || 'Продукт')}</span>
-            ${isShared ? getMealSearchSharedBadgeMarkup() : ''}
-            ${getMealSearchBarcodeBadgeMarkup(barcode)}
+            ${badges ? `<span class="meal-search-item-badges">${badges}</span>` : ''}
         </div>
     `;
 }
@@ -2865,6 +2884,10 @@ function appendItemToSelectedMeal(item, mealId = state.currentMealId, options = 
     currentItems.push({ ...item });
     nextMealsData[mealId] = currentItems;
     applySelectedDateMealsData(nextMealsData, dateStr);
+    invalidateMealHistoryPreviewCache();
+    if (state.mealSearchScrollByTab && typeof state.mealSearchScrollByTab === 'object') {
+        state.mealSearchScrollByTab.all = 0;
+    }
     queueMealsDataSave(cycleRef, dateStr, nextMealsData, options);
     return true;
 }
@@ -2878,6 +2901,7 @@ function buildMealFoodItemSnapshot(food = {}, options = {}) {
     return {
         id: crypto.randomUUID(),
         foodId: resolvedFoodId,
+        addedAt: Date.now(),
         grams: resolvedGrams,
         name: food.name || '',
         description: food.description || '',
@@ -2978,6 +3002,7 @@ async function addRecipeToCurrentMeal(recipe, servings) {
         id: crypto.randomUUID(),
         recipeId: recipe.id,
         isRecipe: true,
+        addedAt: Date.now(),
         name: recipe.title || '',
         description: recipe.description || '',
         servings: currentServings,
@@ -3217,6 +3242,36 @@ function createMealBarcodeSummary(barcode) {
     const wrap = createElement('div', 'meal-barcode-summary-wrap');
     wrap.innerHTML = buildMealBarcodeSummaryMarkup(barcode);
     return wrap;
+}
+
+function openMealBarcodeDetailsModal(barcode) {
+    const safe = normalizeMealBarcode(barcode);
+    if (!safe) return;
+
+    const overlay = createElement('div', 'modal-overlay active meal-barcode-details-modal-overlay');
+    const modal = createElement('div', 'modal-content modal-compact meal-barcode-details-modal');
+    overlay.addEventListener('click', (event) => {
+        if (event.target === overlay) overlay.remove();
+    });
+
+    modal.append(createMealBarcodeSummary(safe));
+    overlay.append(modal);
+    document.body.append(overlay);
+}
+
+function createMealBarcodeDetailsButton(barcode) {
+    const safe = normalizeMealBarcode(barcode);
+    if (!safe) return null;
+
+    const button = createElement('button', 'meal-barcode-details-btn');
+    button.type = 'button';
+    button.innerHTML = `
+        <span class="meal-barcode-details-btn__icon">${getMealBarcodeIconMarkup()}</span>
+        <span class="meal-barcode-details-btn__text">Показать штрихкод</span>
+    `;
+    button.addEventListener('click', () => openMealBarcodeDetailsModal(safe));
+    attachMealPressedClassEffect(button, 'meal-control-pressed');
+    return button;
 }
 
 function createMealBarcodeFormControl(getBarcode, onRequestBarcode) {
@@ -10678,6 +10733,7 @@ async function addFoodToMealFromDetails(food, grams) {
     appendItemToSelectedMeal({
         id: crypto.randomUUID(),
         foodId: state.currentFoodId,
+        addedAt: Date.now(),
         grams: Number(grams || food.defaultAmount || food.baseAmount || 100),
         name: food.name || '',
         description: food.description || '',
@@ -11230,12 +11286,13 @@ async function renderFoodDetails() {
     if (source === 'foods') {
         const fid = String(state.currentFoodId || '').trim();
         const cached = foodsMapCache?.[fid];
+        const prefill = state.foodDetailsPrefill;
+        const matchingPrefill = prefill && String(prefill.id || '') === fid ? prefill : null;
         if (cached) {
-            food = { id: fid, ...cached };
+            food = { id: fid, ...cached, ...(matchingPrefill || {}) };
         } else {
-            const prefill = state.foodDetailsPrefill;
-            if (prefill && String(prefill.id || '') === fid) {
-                food = { ...prefill };
+            if (matchingPrefill) {
+                food = { ...matchingPrefill };
             } else {
                 const libCol = getMealLibraryFoodsCollection();
                 if (libCol && fid) {
@@ -11748,6 +11805,7 @@ async function renderFoodDetails() {
                if (hasUnderlyingMealSearch()) {
                    popMealOverlay();
                    patchSearchCardSubtitle(state.currentFoodId);
+                   requestActiveMealSearchRefresh();
                } else {
                    state.mealView = 'search';
                    renderMealSearch();
@@ -11803,6 +11861,7 @@ async function renderFoodDetails() {
                if (hasUnderlyingMealSearch()) {
                    popMealOverlay();
                    patchSearchCardSubtitle(state.currentFoodId);
+                   requestActiveMealSearchRefresh();
                } else {
                    state.mealView = 'search';
                    renderMealSearch();
@@ -11835,6 +11894,7 @@ async function renderFoodDetails() {
                if (hasUnderlyingMealSearch()) {
                    popMealOverlay();
                    patchSearchCardSubtitle(state.currentFoodId);
+                   requestActiveMealSearchRefresh();
                } else {
                    state.mealView = 'search';
                    renderMealSearch();
@@ -11937,7 +11997,7 @@ async function renderFoodDetails() {
         <div class="food-passport-bar food-passport-bar-bottom"></div>
     `;
     const barcodeDetailsBlock = normalizeMealBarcode(food.barcode)
-        ? createMealBarcodeSummary(food.barcode)
+        ? createMealBarcodeDetailsButton(food.barcode)
         : null;
 
     const amountRow = createElement('div', 'food-input-row');
@@ -12045,8 +12105,7 @@ async function renderFoodDetails() {
         ...(titleDesc ? [titleDesc] : []),
         topBlockCreateFood,
         currentValuesWrap,
-        passportBlock,
-        ...(barcodeDetailsBlock ? [barcodeDetailsBlock] : [])
+        passportBlock
     );
 
     if (isMealSource) {
@@ -12064,6 +12123,11 @@ async function renderFoodDetails() {
         deleteMealFoodBtn.onclick = () => deleteBtn.onclick?.();
 
         const actionsBlock = createElement('div', 'food-details-actions-block food-details-actions-block--meal-food-delete');
+        if (barcodeDetailsBlock) {
+            const barcodeActionWrap = createElement('div', 'food-details-barcode-action-wrap');
+            barcodeActionWrap.append(barcodeDetailsBlock);
+            actionsBlock.append(barcodeActionWrap);
+        }
         actionsBlock.append(deleteMealFoodBtn);
         contentScrollHost.append(actionsBlock);
     }
@@ -12292,6 +12356,9 @@ async function renderFoodDetails() {
 
         const actionsBlock = createElement('div', 'food-details-actions-block food-details-actions-block--product');
         const mainActionsRow = createElement('div', 'food-details-main-actions-row');
+        if (barcodeDetailsBlock) {
+            actionsBlock.append(barcodeDetailsBlock);
+        }
         if (canEditLibraryFood) {
             mainActionsRow.append(editBtn);
         }
@@ -12453,6 +12520,8 @@ async function renderFoodDetails() {
             actionsBlock.insertBefore(status, mainActionsRow);
             actionsBlock.insertBefore(shareRow, mainActionsRow);
         }
+    } else if (barcodeDetailsBlock && !isMealSource) {
+        contentScrollHost.append(barcodeDetailsBlock);
     }
 
     if (isGlobalCatalogSource) {
@@ -12581,6 +12650,16 @@ async function renderRecipeDetails() {
             id: recipeSnap.id,
             ...recipeSnap.data()
         };
+        if (
+            state.recipeDetailsPrefill &&
+            String(state.recipeDetailsPrefill.id || '') === String(recipe.id || '')
+        ) {
+            recipe = {
+                ...recipe,
+                ...state.recipeDetailsPrefill,
+                id: recipe.id
+            };
+        }
     }
 
     const recipeSource = state.recipeDetailsSource || 'search';
@@ -12694,6 +12773,7 @@ async function renderRecipeDetails() {
                 if (hasUnderlyingMealSearch()) {
                     popMealOverlay();
                     patchRecipeSearchCard(recipe.id);
+                    requestActiveMealSearchRefresh();
                 } else {
                     state.mealView = 'search';
                     renderMealPage();
@@ -16104,7 +16184,20 @@ function renderMealSearch() {
         ensureLoadingIfEmpty(listRecipes, 'Загрузка рецептов…');
         ensureLoadingIfEmpty(listBase, 'Загрузка…');
 
-        const historyPreview = await getHistoryPreview('recentlyUsed', 20);
+        const historyPreview = await getHistoryPreview('recentlyUsed', 20, {
+            onLiveRefresh: (freshPreview) => {
+                if (requestId !== loadRequestId || !listAll?.isConnected) return;
+
+                const previousScrollTop = listAll.scrollTop;
+                renderMixedFoodAndRecipes(
+                    listAll,
+                    freshPreview?.foods || [],
+                    freshPreview?.recipes || [],
+                    loadAndRender
+                );
+                listAll.scrollTop = previousScrollTop;
+            }
+        });
         if (requestId !== loadRequestId) return;
         renderMixedFoodAndRecipes(listAll, historyPreview?.foods || [], historyPreview?.recipes || [], loadAndRender);
 
@@ -16814,6 +16907,7 @@ function renderMealSearch() {
     // Тёплая загрузка кэша рецептов (getRecipes уже вызывается в loadAndRender для панелей).
     getRecipes('').catch(() => {});
 
+    mealSearchReloadCurrent = loadAndRender;
     loadAndRender();
 }
 
@@ -18890,7 +18984,11 @@ function createFoodSearchSwipeItem(food, onDeleted) {
 
             state.mealSearchReturnTab = state.mealSearchTab || 'all';
 
-            const freshFood = foodsMapCache?.[food.id] || food;
+            const freshFood = {
+                ...(foodsMapCache?.[food.id] || {}),
+                ...food,
+                id: food.id
+            };
             state.foodDetailsPrefill = { ...freshFood, id: food.id };
 
             state.currentFoodId = food.id;
@@ -18916,6 +19014,9 @@ function createFoodSearchSwipeItem(food, onDeleted) {
             await addFoodToMeal(food);
             showToast('Продукт добавлен в прием');
             await showMealSearchAddButtonConfirm(addBtn);
+            if (typeof onDeleted === 'function') {
+                void onDeleted();
+            }
         } catch (error) {
             console.error(error);
             showToast('Не удалось добавить продукт');
@@ -19041,6 +19142,7 @@ function createRecipeSearchSwipeItem(recipe, onDeleted = null) {
         state.mealSearchReturnTab = state.mealSearchTab || 'all';
 
         state.currentRecipeId = recipe.id;
+        state.recipeDetailsPrefill = { ...recipe, id: recipe.id };
         state.recipeDetailsSource = 'search';
         state.mealView = 'recipeDetails';
         renderMealPage();
@@ -19064,6 +19166,9 @@ function createRecipeSearchSwipeItem(recipe, onDeleted = null) {
             await addRecipeToCurrentMeal(recipe, Number(recipe.defaultServings || recipe.servings || 1));
             showToast('Рецепт добавлен в прием');
             await showMealSearchAddButtonConfirm(addBtn);
+            if (typeof onDeleted === 'function') {
+                void onDeleted();
+            }
         } catch (error) {
             console.error(error);
             showToast('Не удалось добавить рецепт');
@@ -20132,31 +20237,58 @@ async function getRecipesPreview(sortId, take = MEAL_SEARCH_PREVIEW_LIMIT) {
     return items;
 }
 
-async function getHistoryPreview(sortId, take = 20) {
-    const cycleRef = getCycleDocRef();
-    if (!cycleRef) return { foods: [], recipes: [] };
-    const cycleKey = getMealSearchCycleKey();
-    const libKey = getMealLibraryContextKey();
-    const cacheKey = `${cycleKey}|${libKey}|history|v11|${take}`;
-    if (historyPreviewCache && historyPreviewCacheKey === cacheKey) return historyPreviewCache;
+function getMealHistorySourceSignature(mealDocs = []) {
+    return (Array.isArray(mealDocs) ? mealDocs : [])
+        .map((docSnap) => {
+            const data = docSnap?.data?.() || {};
+            return `${String(docSnap?.id || '')}:${JSON.stringify(data)}`;
+        })
+        .sort()
+        .join('|');
+}
 
+function createMealHistoryDocSnapshot(id, data) {
+    return {
+        id: String(id || ''),
+        data: () => data || {}
+    };
+}
+
+function mergeSelectedDateMealsIntoHistoryDocs(mealDocs = []) {
+    const dateStr = String(state.selectedDate || '').trim();
+    if (!dateStr || mealsDataLoadedDate !== dateStr || !state.mealsData) {
+        return Array.isArray(mealDocs) ? mealDocs : [];
+    }
+
+    const docs = (Array.isArray(mealDocs) ? mealDocs : [])
+        .filter((docSnap) => String(docSnap?.id || '') !== dateStr);
+    docs.push(createMealHistoryDocSnapshot(dateStr, state.mealsData));
+    return docs;
+}
+
+async function buildHistoryPreviewFromMealDocs(mealDocs = [], take = 20) {
     const foodLast = new Map();
     const foodLastItem = new Map();
     const recipeLast = new Map();
     const recipeLastItem = new Map();
     let seq = 0;
 
-    let mealDocsSnap;
-    try {
-        mealDocsSnap = await getMealDocsCacheAware(collection(cycleRef, 'meals'));
-    } catch (e) {
-        console.warn('getHistoryPreview: cannot read cycle meals', e?.code);
-        historyPreviewCache = { foods: [], recipes: [] };
-        historyPreviewCacheKey = cacheKey;
-        return historyPreviewCache;
-    }
+    const getHistoryScore = (item, fallbackSeq) => {
+        const timestamp = Number(item?.addedAt || item?.usedAt || item?.createdAt || 0);
+        return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : fallbackSeq;
+    };
 
-    const dayDocs = (mealDocsSnap.docs || []).slice().sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    const rememberLatest = (lastMap, itemMap, id, item, score) => {
+        const prevScore = Number(lastMap.get(id) ?? -Infinity);
+        if (score >= prevScore) {
+            lastMap.set(id, score);
+            itemMap.set(id, item);
+        }
+    };
+
+    const dayDocs = (Array.isArray(mealDocs) ? mealDocs : [])
+        .slice()
+        .sort((a, b) => String(a.id).localeCompare(String(b.id)));
     for (const d of dayDocs) {
         const data = d.data() || {};
         const mealKeys = getMealKeysFromData(data);
@@ -20165,16 +20297,15 @@ async function getHistoryPreview(sortId, take = 20) {
             if (!Array.isArray(items)) continue;
             for (const item of items) {
                 if (!item || typeof item !== 'object') continue;
+                const historyScore = getHistoryScore(item, seq);
                 if (item.recipeId || item.isRecipe) {
                     const rid = String(item.recipeId || '').trim();
                     if (!rid) continue;
-                    recipeLast.set(rid, seq);
-                    recipeLastItem.set(rid, item);
+                    rememberLatest(recipeLast, recipeLastItem, rid, item, historyScore);
                 } else if (item.foodId) {
                     const fid = String(item.foodId).trim();
                     if (!fid) continue;
-                    foodLast.set(fid, seq);
-                    foodLastItem.set(fid, item);
+                    rememberLatest(foodLast, foodLastItem, fid, item, historyScore);
                 }
                 seq += 1;
             }
@@ -20202,10 +20333,19 @@ async function getHistoryPreview(sortId, take = 20) {
         if (count >= take) break;
         if (entry.type === 'food') {
             const meta = foodsMap[entry.id];
+            const snap = foodLastItem.get(entry.id) || null;
+            const lastAmount = Number(snap?.grams || 0);
+            const lastAmountPatch = Number.isFinite(lastAmount) && lastAmount > 0
+                ? { defaultAmount: lastAmount }
+                : {};
             if (meta) {
-                foods.push({ id: entry.id, ...meta, lastUsedAt: entry.lastSeq });
+                foods.push({
+                    id: entry.id,
+                    ...meta,
+                    ...lastAmountPatch,
+                    lastUsedAt: entry.lastSeq
+                });
             } else {
-                const snap = foodLastItem.get(entry.id) || null;
                 foods.push({
                     id: entry.id,
                     name: String(snap?.name || 'Продукт'),
@@ -20222,15 +20362,24 @@ async function getHistoryPreview(sortId, take = 20) {
             }
         } else {
             const meta = recipeById.get(entry.id);
+            const snap = recipeLastItem.get(entry.id) || null;
+            const lastServings = Number(snap?.servings || snap?.grams || 0);
+            const lastServingsPatch = Number.isFinite(lastServings) && lastServings > 0
+                ? { defaultServings: lastServings }
+                : {};
             if (meta) {
-                recipes.push({ ...meta, lastUsedAt: entry.lastSeq });
+                recipes.push({
+                    ...meta,
+                    ...lastServingsPatch,
+                    lastUsedAt: entry.lastSeq
+                });
             } else {
-                const snap = recipeLastItem.get(entry.id) || null;
                 recipes.push({
                     id: entry.id,
                     title: String(snap?.name || snap?.title || 'Рецепт'),
                     description: String(snap?.description || ''),
                     servings: Number(snap?.servings || snap?.baseServings || 1),
+                    ...lastServingsPatch,
                     ingredients: Array.isArray(snap?.ingredients) ? snap.ingredients : [],
                     lastUsedAt: entry.lastSeq
                 });
@@ -20239,9 +20388,103 @@ async function getHistoryPreview(sortId, take = 20) {
         count++;
     }
 
-    historyPreviewCache = { foods, recipes };
+    return { foods, recipes };
+}
+
+function scheduleMealHistoryLiveRefresh({ cycleRef, cycleKey, libKey, cacheKey, take, sourceSignature }) {
+    if (!cycleRef || isOfflineModeActive()) return Promise.resolve(null);
+
+    const refreshKey = `${cycleRef.path || cycleKey}|${libKey}|history|${take}`;
+    if (mealHistoryLiveRefreshInFlight.has(refreshKey)) {
+        return mealHistoryLiveRefreshInFlight.get(refreshKey);
+    }
+
+    const run = (async () => {
+        const liveSnap = await getDocs(collection(cycleRef, 'meals'));
+        const liveDocs = mergeSelectedDateMealsIntoHistoryDocs(
+            Array.isArray(liveSnap?.docs) ? liveSnap.docs : []
+        );
+        const liveSignature = getMealHistorySourceSignature(liveDocs);
+        if (liveSignature === sourceSignature) return null;
+
+        const freshPreview = await buildHistoryPreviewFromMealDocs(liveDocs, take);
+        if (
+            state.selectedCycleId !== cycleKey ||
+            getMealLibraryContextKey() !== libKey
+        ) {
+            return null;
+        }
+
+        historyPreviewCache = freshPreview;
+        historyPreviewCacheKey = cacheKey;
+        historyPreviewSourceSignature = liveSignature;
+        void primeMealCycleLocalCacheFromDocs(liveDocs, { cycleId: cycleKey });
+        return freshPreview;
+    })().catch((error) => {
+        console.warn('[meal-history] background refresh skipped:', error?.code || error);
+        return null;
+    });
+
+    mealHistoryLiveRefreshInFlight.set(refreshKey, run);
+    void run.finally(() => {
+        if (mealHistoryLiveRefreshInFlight.get(refreshKey) === run) {
+            mealHistoryLiveRefreshInFlight.delete(refreshKey);
+        }
+    });
+
+    return run;
+}
+
+async function getHistoryPreview(sortId, take = 20, options = {}) {
+    const cycleRef = getCycleDocRef();
+    if (!cycleRef) return { foods: [], recipes: [] };
+    const cycleKey = getMealSearchCycleKey();
+    const libKey = getMealLibraryContextKey();
+    const cacheKey = `${cycleKey}|${libKey}|history|v12|${take}`;
+    const onLiveRefresh = typeof options.onLiveRefresh === 'function' ? options.onLiveRefresh : null;
+
+    const refreshInBackground = (sourceSignature) => {
+        const refreshPromise = scheduleMealHistoryLiveRefresh({
+            cycleRef,
+            cycleKey,
+            libKey,
+            cacheKey,
+            take,
+            sourceSignature
+        });
+
+        if (onLiveRefresh) {
+            void refreshPromise.then((freshPreview) => {
+                if (freshPreview) onLiveRefresh(freshPreview);
+            });
+        }
+    };
+
+    if (historyPreviewCache && historyPreviewCacheKey === cacheKey) {
+        refreshInBackground(historyPreviewSourceSignature);
+        return historyPreviewCache;
+    }
+
+    let mealDocsSnap;
+    try {
+        mealDocsSnap = await getMealDocsCacheAware(collection(cycleRef, 'meals'));
+    } catch (e) {
+        console.warn('getHistoryPreview: cannot read cycle meals', e?.code);
+        historyPreviewCache = { foods: [], recipes: [] };
+        historyPreviewCacheKey = cacheKey;
+        historyPreviewSourceSignature = '';
+        return historyPreviewCache;
+    }
+
+    const mealDocs = mergeSelectedDateMealsIntoHistoryDocs(
+        Array.isArray(mealDocsSnap?.docs) ? mealDocsSnap.docs : []
+    );
+    const preview = await buildHistoryPreviewFromMealDocs(mealDocs, take);
+    historyPreviewCache = preview;
     historyPreviewCacheKey = cacheKey;
-    return historyPreviewCache;
+    historyPreviewSourceSignature = getMealHistorySourceSignature(mealDocs);
+    refreshInBackground(historyPreviewSourceSignature);
+    return preview;
 }
 
 // =================================================================

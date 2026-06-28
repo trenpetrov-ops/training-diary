@@ -81,6 +81,7 @@ export function closeSwipeRowVisual(swipeRootEl, onClosedVisual) {
  * @param {(e: PointerEvent, item: HTMLElement) => void} [opts.onPureTap]
  * @param {(item: HTMLElement) => boolean} [opts.pureTapIf]
  * @param {boolean} [opts.addDocumentClickOutside]
+ * @param {string} [opts.allowSwipeFromSelector] — исключение для интерактивных детей: тап остается тапом, но горизонтальный pan может открыть свайп.
  */
 export function attachSwipeRow({
     swipeRoot,
@@ -98,7 +99,8 @@ export function attachSwipeRow({
     edgeWidth = 0,
     edgeWidthLeft = 0,
     maxSwipeLeft = 0,
-    getMaxSwipe = null
+    getMaxSwipe = null,
+    allowSwipeFromSelector = ''
 }) {
     if (!swipeRoot || !contentEl) return;
 
@@ -234,7 +236,11 @@ export function attachSwipeRow({
 
     contentEl.addEventListener('pointerdown', (e) => {
         if (e.button != null && e.button !== 0) return;
-        if (isPointerOnSwipeExcludedTarget(e.target)) return;
+        const isAllowedInteractiveSwipeStart = allowSwipeFromSelector
+            && e.target
+            && typeof e.target.closest === 'function'
+            && e.target.closest(allowSwipeFromSelector);
+        if (isPointerOnSwipeExcludedTarget(e.target) && !isAllowedInteractiveSwipeStart) return;
 
         // Clear a stale lock if the previous gesture ended abnormally.
         disableTouchScrollLock();

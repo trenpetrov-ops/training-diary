@@ -20,7 +20,12 @@ import { renderMealsReportPage } from './pages/meal.js';
 import { destroyMealShellState, primeMealCycleLocalCacheFromDocs, resetMealsState } from './pages/meal.js';
 
 import { resolveSwipePanAxis } from './gestures.js';
-import { attachSwipeRow, closeSwipeRowVisual } from './swipe-engine.js';
+import {
+    attachSwipeRow,
+    closeSwipeRowVisual,
+    SWIPE_SPRING_EASE,
+    SWIPE_SPRING_MS
+} from './swipe-engine.js';
 
 import { renderCycleReportPage } from './pages/supplement.js';
 import { resetSupplementsListener } from './pages/supplement.js';
@@ -1692,7 +1697,7 @@ function clearModalButtonPressedState(button) {
     }
 }
 
-function attachPressedClassEffect(element, pressedClass) {
+function attachPressedClassEffect(element, pressedClass, options = {}) {
     if (!(element instanceof HTMLElement) || !pressedClass) return;
     element.classList.add('modal-button-press-ready');
     element.dataset.pressEffectClass = pressedClass;
@@ -1702,16 +1707,51 @@ function attachPressedClassEffect(element, pressedClass) {
         return;
     }
 
+    const activationDelayMs = Math.max(0, Number(options.activationDelayMs) || 0);
+    const cancelOnMove = Boolean(options.cancelOnMove);
+    const moveThreshold = Math.max(1, Number(options.moveThreshold) || 8);
+    let pressTimer = 0;
+    let startX = 0;
+    let startY = 0;
+
+    const clearPressTimer = () => {
+        if (!pressTimer) return;
+        window.clearTimeout(pressTimer);
+        pressTimer = 0;
+    };
+
     const activate = () => {
+        pressTimer = 0;
         clearModalButtonPressedState(element);
         element.classList.add(pressedClass);
     };
 
     const deactivate = () => {
+        clearPressTimer();
         clearModalButtonPressedState(element);
     };
 
-    element.addEventListener('pointerdown', activate);
+    const beginPress = (event) => {
+        startX = event.clientX;
+        startY = event.clientY;
+        clearPressTimer();
+        if (activationDelayMs > 0) {
+            pressTimer = window.setTimeout(activate, activationDelayMs);
+            return;
+        }
+        activate();
+    };
+
+    const cancelPressOnMove = (event) => {
+        if (!cancelOnMove) return;
+        if (Math.abs(event.clientX - startX) <= moveThreshold && Math.abs(event.clientY - startY) <= moveThreshold) {
+            return;
+        }
+        deactivate();
+    };
+
+    element.addEventListener('pointerdown', beginPress);
+    element.addEventListener('pointermove', cancelPressOnMove);
     element.addEventListener('pointerup', deactivate);
     element.addEventListener('pointercancel', deactivate);
     element.addEventListener('pointerleave', deactivate);
@@ -6329,9 +6369,11 @@ function renderMediaPreview(container, media, options = {}) {
 
     const openPreview = (file, index) => {
         openMediaFullScreen(file.url, file.type || 'photo', {
+            media,
+            index,
             canDelete,
             deleteMessage,
-            onDelete: canDelete ? () => options.onDelete(file, index) : null
+            onDelete: canDelete ? (activeFile, activeIndex) => options.onDelete(activeFile, activeIndex) : null
         });
     };
     container.innerHTML = ''; // Очистить контейнер
@@ -7830,7 +7872,11 @@ function attachSwipeActions(swipeRoot, selectedProgram, exercise) {
       setExerciseSwipeShadowSuppressed(root, false);
       setExerciseSwipeActiveVisual(root, false);
     },
-    onBeforeOpen: null,
+    onBeforeOpen: (root) => {
+      root.closest('.exercise-item')?.querySelectorAll('.set-swipe.open, .set-swipe.open-left').forEach((setSwipe) => {
+        closeSwipeRowVisual(setSwipe);
+      });
+    },
     addDocumentClickOutside: true,
     edgeWidth: 0,
     edgeWidthLeft: 0,
@@ -8358,8 +8404,86 @@ function createSetRowArrow() {
     return setArrow;
 }
 
+const SET_SWIPE_DELETE_WIDTH = 120;
+const SET_SWIPE_DELETE_ICON = `
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
+        <title>Удалить подход</title>
+        <path fill="currentColor" d="M16 1.75V3h5.25a.75.75 0 0 1 0 1.5H2.75a.75.75 0 0 1 0-1.5H8V1.75C8 .784 8.784 0 9.75 0h4.5C15.216 0 16 .784 16 1.75m-6.5 0V3h5V1.75a.25.25 0 0 0-.25-.25h-4.5a.25.25 0 0 0-.25.25M4.997 6.178a.75.75 0 1 0-1.493.144L4.916 20.92a1.75 1.75 0 0 0 1.742 1.58h10.684a1.75 1.75 0 0 0 1.742-1.581l1.413-14.597a.75.75 0 0 0-1.494-.144l-1.412 14.596a.25.25 0 0 1-.249.226H6.658a.25.25 0 0 1-.249-.226z"></path>
+        <path fill="currentColor" d="M9.206 7.501a.75.75 0 0 1 .793.705l.5 8.5A.75.75 0 1 1 9 16.794l-.5-8.5a.75.75 0 0 1 .705-.793Zm6.293.793A.75.75 0 1 0 14 8.206l-.5 8.5A.75.75 0 0 0 14.998 16.794l.5-8.5Z"></path>
+    </svg>`;
+
+function attachSetSwipeDelete({ setRow, selectedProgram, exercise, groupStart, groupLength }) {
+    if (!setRow || setRow.dataset.setSwipeDeleteBound === '1') return null;
+    setRow.dataset.setSwipeDeleteBound = '1';
+
+    const swipeContent = createElement('div', 'set-swipe-content swipe-content');
+    const setContent = createElement('div', 'set-swipe-row');
+    while (setRow.firstChild) {
+        setContent.append(setRow.firstChild);
+    }
+
+    const actions = createElement('div', 'set-swipe-actions swipe-actions');
+    const deleteSlot = createElement('div', 'set-swipe-delete-slot');
+    const deleteBtn = createElement('button', 'action-btn action-delete set-action-delete');
+    deleteBtn.type = 'button';
+    deleteBtn.setAttribute('aria-label', 'Удалить подход');
+    deleteBtn.innerHTML = SET_SWIPE_DELETE_ICON;
+    attachPressedClassEffect(deleteBtn, 'exercise-action-delete-pressed');
+
+    deleteBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        closeSwipeRowVisual(setRow);
+
+        const deleteMessage = groupLength > 1
+            ? 'Удалить подход со всеми сетами дропа?'
+            : 'Удалить этот подход?';
+
+        openConfirmModal(deleteMessage, () => {
+            exercise.sets.splice(groupStart, groupLength);
+
+            if (exercise.sets.length === 0) {
+                const currentProgram = state.programs.find((program) => program.id === selectedProgram.id);
+                if (currentProgram) {
+                    currentProgram.exercises = currentProgram.exercises.filter((item) => item.id !== exercise.id);
+                }
+            }
+
+            queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, {
+                errorMessage: 'Не удалось сохранить изменения тренировки'
+            });
+            render();
+        });
+    });
+
+    deleteSlot.append(deleteBtn);
+    actions.append(deleteSlot);
+    setRow.classList.add('set-swipe');
+    swipeContent.append(setContent, actions);
+    setRow.append(swipeContent);
+
+    attachSwipeRow({
+        swipeRoot: setRow,
+        contentEl: swipeContent,
+        maxSwipe: SET_SWIPE_DELETE_WIDTH,
+        rootSelectorForSameType: '.set-swipe',
+        onBeforeOpen: () => {
+            setRow
+                .closest('.exercise-item')
+                ?.querySelectorAll('.exercise-swipe.open, .exercise-swipe.open-left')
+                .forEach((exerciseSwipe) => {
+                    __closeSwipe(exerciseSwipe);
+                });
+        }
+    });
+
+    return swipeContent;
+}
+
 function enableSwipeDone(setRow, setsArg, options = {}) {
     const syncSets = Array.isArray(setsArg) ? setsArg : [setsArg];
+    const swipeContent = options.swipeContent instanceof HTMLElement
+        ? options.swipeContent
+        : setRow;
     let startX = 0;
     let startY = 0;
     let currentX = 0;
@@ -8370,6 +8494,7 @@ function enableSwipeDone(setRow, setsArg, options = {}) {
     setRow.addEventListener("touchstart", (e) => {
         if (setRow.dataset.setReorderLock === '1') return;
         if (!e.touches || !e.touches.length) return;
+        if (setRow.classList.contains('open') || setRow.classList.contains('open-left')) return;
         startX = e.touches[0].clientX;
         startY = e.touches[0].clientY;
         currentX = startX;
@@ -8397,11 +8522,18 @@ function enableSwipeDone(setRow, setsArg, options = {}) {
 
         if (panAxis !== "x") return;
 
+        // Влево работает только swipe-слой удаления. Выполнение подхода - строго вправо.
+        if (deltaX <= 0) {
+            isSwipe = false;
+            return;
+        }
+
         if (e.cancelable) e.preventDefault();
 
         const diff = deltaX;
         if (Math.abs(diff) > 10) {
-            setRow.style.transform = `translateX(${diff * 0.3}px)`;
+            swipeContent.style.transition = 'none';
+            swipeContent.style.transform = `translateX(${diff * 0.3}px)`;
             dragged = true;
         }
     }, { passive: false });
@@ -8411,7 +8543,7 @@ function enableSwipeDone(setRow, setsArg, options = {}) {
             isSwipe = false;
             dragged = false;
             panAxis = null;
-            setRow.style.transform = "translateX(0)";
+            swipeContent.style.transform = "translateX(0)";
             return;
         }
         panAxis = null;
@@ -8430,7 +8562,13 @@ function enableSwipeDone(setRow, setsArg, options = {}) {
             queueProgramSetDoneStateSave(options.programId, options.exercises);
         }
 
-        setRow.style.transform = "translateX(0)";
+        swipeContent.style.transition = `transform ${SWIPE_SPRING_MS}ms ${SWIPE_SPRING_EASE}`;
+        swipeContent.style.transform = "translateX(0)";
+        window.setTimeout(() => {
+            if (swipeContent.style.transition === `transform ${SWIPE_SPRING_MS}ms ${SWIPE_SPRING_EASE}`) {
+                swipeContent.style.transition = '';
+            }
+        }, SWIPE_SPRING_MS + 40);
 
         if (dragged) {
             setRow._preventClick = true;
@@ -8665,22 +8803,17 @@ exerciseHeader.addEventListener('click', () => {
                     const headSet = groupSets[0];
 
                     const setRow = createElement('div', `set-row ${headSet.isMain ? 'main-set' : ''}${isDropGroup ? ' set-row--drop-group' : ''}`);
-                    attachPressedClassEffect(setRow, 'set-row-pressed');
+                    attachPressedClassEffect(setRow, 'set-row-pressed', {
+                        activationDelayMs: 70,
+                        cancelOnMove: true,
+                        moveThreshold: 6
+                    });
                     const approachOrd = __getApproachOrdinalForSet(exercise.sets, gStart);
                     setRow.dataset.approachKey = `${String(exercise.id)}:${gStart}`;
                     setRow.dataset.approachOrder = String(approachOrd);
                     if (groupSets.some((s) => s.done)) {
                         setRow.classList.add('done');
                     }
-                    enableSwipeDone(setRow, groupSets, {
-                        programId: selectedProgram.id,
-                        exercises: selectedProgram.exercises
-                    });
-                    attachSetReorderLongPress({
-                        setRow,
-                        selectedProgram,
-                        exercise
-                    });
 
                     if (isDropGroup) {
                         const stack = createElement('div', 'set-display-stack');
@@ -8724,36 +8857,27 @@ exerciseHeader.addEventListener('click', () => {
                         openEditSetModal(selectedProgram.id, exercise.id, gStart, headSet);
                     });
 
-                    const deleteSetBtn = createElement('button', 'btn delete-set-btn');
-                    deleteSetBtn.innerHTML = `
-                        <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24">
-                          <path fill="currentColor" d="M18.3 5.71a1 1 0 0 0-1.41 0L12 10.59L7.11 5.7A1 1 0 1 0 5.7 7.11L10.59 12L5.7 16.89a1 1 0 1 0 1.41 1.41L12 13.41l4.89 4.89a1 1 0 0 0 1.41-1.41L13.41 12l4.89-4.89a1 1 0 0 0 0-1.4z"/>
-                        </svg>`;
-                    deleteSetBtn.addEventListener('click', (e) => {
-                        e.stopPropagation();
-                        const groupLen = gEnd - gStart + 1;
-                        const delMsg = groupLen > 1
-                            ? 'Удалить подход со всеми сетами дропа?'
-                            : 'Удалить этот подход?';
-                        openConfirmModal(delMsg, async () => {
-                            exercise.sets.splice(gStart, groupLen);
-
-                            if (exercise.sets.length === 0) {
-                                const currentProgram = state.programs.find(p => p.id === selectedProgram.id);
-                                if (currentProgram) {
-                                    currentProgram.exercises = currentProgram.exercises.filter(ex => ex.id !== exercise.id);
-                                }
-                            }
-
-                            queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, {
-                                errorMessage: 'Не удалось сохранить изменения тренировки'
-                            });
-                            render();
-                        });
-                    });
                     const confirmSetBlock = createElement('div', 'set-row-confirm');
                     renderSetRowConfirmIcon(confirmSetBlock, false);
-                    setRow.append(deleteSetBtn, confirmSetBlock);
+                    setRow.append(confirmSetBlock);
+
+                    const swipeContent = attachSetSwipeDelete({
+                        setRow,
+                        selectedProgram,
+                        exercise,
+                        groupStart: gStart,
+                        groupLength: gEnd - gStart + 1
+                    });
+                    enableSwipeDone(setRow, groupSets, {
+                        programId: selectedProgram.id,
+                        exercises: selectedProgram.exercises,
+                        swipeContent
+                    });
+                    attachSetReorderLongPress({
+                        setRow,
+                        selectedProgram,
+                        exercise
+                    });
 
                     setsContainer.append(setRow);
                     setIndex = gEnd + 1;
@@ -8832,7 +8956,7 @@ exerciseHeader.addEventListener('click', () => {
                     mediaContainer.style.gap = '8px';
                     mediaContainer.style.marginTop = '10px';
 
-                    exercise.media.forEach(file => {
+                    exercise.media.forEach((file, mediaIndex) => {
                         if (file.type === 'photo') {
                             const img = createElement('img');
                             applyOfflineMediaSource(img, file.url, 'photo');
@@ -8845,7 +8969,10 @@ exerciseHeader.addEventListener('click', () => {
                             img.style.cursor = 'pointer';
                             img.addEventListener('click', (e) => {
                                 e.stopPropagation();
-                                openMediaFullScreen(file.url, 'photo');
+                                openMediaFullScreen(file.url, 'photo', {
+                                    media: exercise.media,
+                                    index: mediaIndex
+                                });
                             });
                             attachMediaLongPressDelete(img, async () => {
                                 const nextMedia = (exercise.media || []).filter((item) => item !== file);
@@ -9015,7 +9142,7 @@ if (hasTrainingNote) {
     mediaContainer.style.gap = '8px';
     mediaContainer.style.marginTop = '5px';
 
-    selectedProgram.trainingMedia.forEach(file => {
+    selectedProgram.trainingMedia.forEach((file, mediaIndex) => {
       if (file.type === 'photo') {
         const img = createElement('img');
         applyOfflineMediaSource(img, file.url, 'photo');
@@ -9028,7 +9155,10 @@ if (hasTrainingNote) {
         });
         img.addEventListener('click', (event) => {
           event.stopPropagation();
-          openMediaFullScreen(file.url, 'photo');
+          openMediaFullScreen(file.url, 'photo', {
+            media: selectedProgram.trainingMedia,
+            index: mediaIndex
+          });
         });
         attachMediaLongPressDelete(img, async () => {
           const nextMedia = (selectedProgram.trainingMedia || []).filter((item) => item !== file);
@@ -9163,6 +9293,26 @@ contentContainer.append(commentWrapper);
 // =================================================================
 
 
+function getFullscreenPhotoItems(url, type, media) {
+    const source = Array.isArray(media) && media.length
+        ? media
+        : [{ url, type }];
+
+    return source
+        .map((item, sourceIndex) => {
+            if (typeof item === 'string') {
+                return { url: item, type: 'photo', sourceIndex, sourceItem: item };
+            }
+            return {
+                url: String(item?.url || '').trim(),
+                type: item?.type || 'photo',
+                sourceIndex,
+                sourceItem: item
+            };
+        })
+        .filter((item) => item.url && item.type === 'photo');
+}
+
 // ✅ Универсальная функция full-screen медиа (фото или видео)
 export function openMediaFullScreen(url, type = 'photo', options = {}) {
     const overlay = document.createElement('div');
@@ -9177,6 +9327,16 @@ export function openMediaFullScreen(url, type = 'photo', options = {}) {
     overlay.style.justifyContent = 'center';
     overlay.style.alignItems = 'center';
     overlay.style.zIndex = '9999';
+    overlay.style.overflow = 'hidden';
+
+    const photoItems = type === 'photo'
+        ? getFullscreenPhotoItems(url, type, options.media)
+        : [];
+    let currentPhotoIndex = Math.max(0, photoItems.findIndex((item) => item.url === String(url || '').trim()));
+    const requestedPhotoIndex = Number(options.index);
+    if (Number.isInteger(requestedPhotoIndex) && photoItems[requestedPhotoIndex]?.url === String(url || '').trim()) {
+        currentPhotoIndex = requestedPhotoIndex;
+    }
 
     const canDelete = Boolean(options.canDelete && typeof options.onDelete === 'function');
     if (canDelete) {
@@ -9187,20 +9347,103 @@ export function openMediaFullScreen(url, type = 'photo', options = {}) {
         deleteBtn.addEventListener('click', (event) => {
             event.stopPropagation();
             overlay.remove();
-            requestMediaDeleteConfirmation(options.deleteMessage || 'Удалить фото?', options.onDelete);
+            const currentPhoto = photoItems[currentPhotoIndex] || { url, type, sourceIndex: 0 };
+            requestMediaDeleteConfirmation(options.deleteMessage || 'Удалить фото?', () => {
+                options.onDelete(currentPhoto.sourceItem || currentPhoto, currentPhoto.sourceIndex);
+            });
         });
         overlay.appendChild(deleteBtn);
     }
 
     // Если фото
     if (type === 'photo') {
-        const img = document.createElement('img');
-        applyOfflineMediaSource(img, url, 'photo');
-        img.style.maxWidth = '90%';
-        img.style.maxHeight = '90%';
-        img.style.borderRadius = '10px';
-        img.style.boxShadow = '0 0 20px rgba(255,255,255,0.2)';
-        overlay.appendChild(img);
+        if (photoItems.length <= 1) {
+            const img = document.createElement('img');
+            applyOfflineMediaSource(img, url, 'photo');
+            img.style.maxWidth = '90%';
+            img.style.maxHeight = '90%';
+            img.style.borderRadius = '10px';
+            img.style.boxShadow = '0 0 20px rgba(255,255,255,0.2)';
+            overlay.appendChild(img);
+        } else {
+            overlay.classList.add('media-fullscreen-overlay--carousel');
+            const stage = document.createElement('div');
+            stage.className = 'media-fullscreen-carousel-stage';
+            const track = document.createElement('div');
+            track.className = 'media-fullscreen-carousel-track';
+
+            photoItems.forEach((photo, index) => {
+                const slide = document.createElement('div');
+                slide.className = 'media-fullscreen-carousel-slide';
+                const img = document.createElement('img');
+                img.className = 'media-fullscreen-carousel-image';
+                img.alt = `Фото ${index + 1}`;
+                applyOfflineMediaSource(img, photo.url, 'photo');
+                slide.appendChild(img);
+                track.appendChild(slide);
+            });
+
+            const setTrackPosition = (offset = 0, animate = false) => {
+                track.style.transition = animate
+                    ? 'transform 340ms cubic-bezier(0.32, 0.72, 0, 1)'
+                    : 'none';
+                track.style.transform = `translate3d(calc(${-currentPhotoIndex * 100}% + ${offset}px), 0, 0)`;
+            };
+
+            let pointerId = null;
+            let startX = 0;
+            let startY = 0;
+            let dragX = 0;
+            let dragAxis = null;
+
+            const finishCarouselSwipe = (commit) => {
+                if (pointerId == null) return;
+                if (commit && dragAxis === 'x' && Math.abs(dragX) >= 52) {
+                    const nextIndex = dragX < 0 ? currentPhotoIndex + 1 : currentPhotoIndex - 1;
+                    currentPhotoIndex = Math.max(0, Math.min(photoItems.length - 1, nextIndex));
+                }
+                setTrackPosition(0, true);
+                pointerId = null;
+                dragAxis = null;
+                dragX = 0;
+            };
+
+            stage.addEventListener('pointerdown', (event) => {
+                if (!event.isPrimary) return;
+                pointerId = event.pointerId;
+                startX = event.clientX;
+                startY = event.clientY;
+                dragX = 0;
+                dragAxis = null;
+                stage.setPointerCapture?.(event.pointerId);
+            });
+            stage.addEventListener('pointermove', (event) => {
+                if (event.pointerId !== pointerId) return;
+                const diffX = event.clientX - startX;
+                const diffY = event.clientY - startY;
+                if (!dragAxis) {
+                    if (Math.abs(diffX) < 8 && Math.abs(diffY) < 8) return;
+                    dragAxis = Math.abs(diffX) > Math.abs(diffY) * 1.25 ? 'x' : 'y';
+                }
+                if (dragAxis !== 'x') return;
+
+                event.preventDefault();
+                const pastFirst = currentPhotoIndex === 0 && diffX > 0;
+                const pastLast = currentPhotoIndex === photoItems.length - 1 && diffX < 0;
+                dragX = (pastFirst || pastLast) ? diffX * 0.24 : diffX;
+                setTrackPosition(dragX, false);
+            }, { passive: false });
+            stage.addEventListener('pointerup', (event) => {
+                if (event.pointerId === pointerId) finishCarouselSwipe(true);
+            });
+            stage.addEventListener('pointercancel', (event) => {
+                if (event.pointerId === pointerId) finishCarouselSwipe(false);
+            });
+
+            stage.appendChild(track);
+            overlay.appendChild(stage);
+            setTrackPosition(0, false);
+        }
     }
 
     // Если видео
@@ -13885,6 +14128,9 @@ const KEYBOARD_MODAL_HOST_SELECTOR = [
 const KEYBOARD_SHIFT_HOST_SELECTOR = [
     KEYBOARD_MODAL_HOST_SELECTOR,
     '.create-food-form-scroll-host--keyboard-padding-only',
+    // Report creation uses the same keyboard-safe form contract as food forms,
+    // but its top bar lives outside the form scroll container.
+    '.reports-form-page',
     '.meal-overlay-subpage',
     '.meal-overlay-layer',
     '.modal-overlay-remove-edit',

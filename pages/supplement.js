@@ -63,8 +63,10 @@ function restoreSupplementsBottomNavForMainPage() {
 
 function requestSupplementChromeSync() {
     requestAppChromeSync();
+    restoreSupplementsBottomNavForMainPage();
     requestAnimationFrame(restoreSupplementsBottomNavForMainPage);
     window.setTimeout(restoreSupplementsBottomNavForMainPage, 120);
+    window.setTimeout(restoreSupplementsBottomNavForMainPage, 360);
 }
 
 const SUPPLEMENTS_VIEW_MODE_KEY = 'trainingDiary:supplementsViewMode';
@@ -108,6 +110,7 @@ function createSupplementTableSheetDefaultState() {
         draft: null,
         initialDraft: null,
         bufferedPlanBase: null,
+        pendingIntakeMarks: {},
         history: [],
         historyIndex: -1,
         formatPanelOpen: false,
@@ -286,7 +289,7 @@ function buildSupplementDoseRangeClipboardFromSession(session, planData) {
     const rows = planData.data.slice(i0, i1 + 1);
     if (rows.length === 0) return null;
 
-    const values = rows.map((day) => cloneSupplementDoseValue(day?.doses?.[session.supplementName] || ''));
+    const values = rows.map((day) => cloneSupplementDoseForClipboard(day?.doses?.[session.supplementName] || ''));
     const merges = Array.isArray(planData.doseMerges)
         ? planData.doseMerges
             .filter((merge) => {
@@ -1109,7 +1112,7 @@ export async function renderSupplementsPage() {
         }
         title.innerHTML = `Добавки: <span>${formatDayAndMonth(state.supplementCalendarDetailDate)}</span>`;
         renderSupplementCalendarDayDetailsPage(contentContainer, activePlanData, state.supplementCalendarDetailDate);
-        requestAppChromeSync();
+        requestSupplementChromeSync();
         return;
     }
 
@@ -1661,6 +1664,7 @@ function clearSupplementTableCellSelection({ preserveMenu = false, revertPreview
     supplementTableSheetState.draft = null;
     supplementTableSheetState.initialDraft = null;
     supplementTableSheetState.bufferedPlanBase = null;
+    supplementTableSheetState.pendingIntakeMarks = {};
     supplementTableSheetState.history = [];
     supplementTableSheetState.historyIndex = -1;
     supplementTableSheetState.formatPanelOpen = false;
@@ -1778,6 +1782,10 @@ function applySupplementTableSelectionDraftLocally() {
 
     const previousPlan = cloneSupplementPlanHistoryEntry(state.supplementPlan || { supplements: [], data: [] });
     const previousRawDose = selectedCell.originalRawDose;
+    const didChangeDoseContent = hasSupplementTableDoseContentChanged(
+        supplementTableSheetState.initialDraft,
+        supplementTableSheetState.draft
+    );
     const nextRawDose = buildSupplementDoseValueFromDraft(supplementTableSheetState.draft, previousRawDose);
     const plan = JSON.parse(JSON.stringify(state.supplementPlan || { supplements: [], data: [] }));
 
@@ -1808,6 +1816,10 @@ function applySupplementTableSelectionDraftLocally() {
             plan.data[dayIndex].doses[selectedCell.supplementName] = cloneSupplementDoseValue(nextRawDose);
         });
         scope = datesToSave.length > 1 ? 'merge' : 'single';
+    }
+
+    if (didChangeDoseContent && hasSupplementDoseValue(nextRawDose)) {
+        queueSupplementTableIntakeMark(selectedCell.dateStr, selectedCell.supplementName);
     }
 
     if (!supplementTableSheetState.bufferedPlanBase) {
@@ -2960,16 +2972,16 @@ async function saveSupplementTableSheetSelection({ preserveSelection = false } =
         supplementTableSheetState.bufferedPlanBase || state.supplementPlan || { supplements: [], data: [] }
     );
     const plan = cloneSupplementPlanHistoryEntry(state.supplementPlan || { supplements: [], data: [] });
-    const currentRawDose = getSupplementDoseValueFromPlanData(
-        plan,
-        selectedCell.dateStr,
-        selectedCell.supplementName
-    );
-
     const previousSignature = getSupplementPlanSnapshotSignature(previousPlan);
     const nextSignature = getSupplementPlanSnapshotSignature(plan);
 
     if (previousSignature === nextSignature) {
+        commitSupplementTablePendingIntakeMarks();
+        const committedRawDose = getSupplementDoseValueFromPlanData(
+            state.supplementPlan,
+            selectedCell.dateStr,
+            selectedCell.supplementName
+        );
         supplementTableSheetState.saveInFlight = false;
         supplementTableSheetState.bufferedPlanBase = null;
         if (preserveSelection) {
@@ -2978,7 +2990,7 @@ async function saveSupplementTableSheetSelection({ preserveSelection = false } =
             supplementTableSheetState.timePanelOpen = false;
             supplementTableSheetState.textInputFocused = false;
             supplementTableSheetState.commitUiPinned = false;
-            syncSupplementTableSelectionCommittedRawDose(currentRawDose);
+            syncSupplementTableSelectionCommittedRawDose(committedRawDose);
             syncSupplementTableEditorShell();
             return;
         }
@@ -2990,7 +3002,11 @@ async function saveSupplementTableSheetSelection({ preserveSelection = false } =
     syncSupplementTableEditorShell();
     syncSupplementTableTopBarMenu();
 
-    const saved = await updateSupplementPlanInFirestore(plan, { previousPlanOverride: previousPlan });
+    const pendingIntakeUpdates = getSupplementTablePendingIntakeMarks();
+    const saved = await updateSupplementPlanInFirestore(plan, {
+        previousPlanOverride: previousPlan,
+        intakeUpdates: pendingIntakeUpdates
+    });
     if (!saved) {
         supplementTableSheetState.saveInFlight = false;
         if (preserveSelection) {
@@ -3004,6 +3020,12 @@ async function saveSupplementTableSheetSelection({ preserveSelection = false } =
         return;
     }
 
+    commitSupplementTablePendingIntakeMarks({ persistRemotely: false });
+    const committedRawDose = getSupplementDoseValueFromPlanData(
+        state.supplementPlan,
+        selectedCell.dateStr,
+        selectedCell.supplementName
+    );
     supplementTableSheetState.saveInFlight = false;
     supplementTableSheetState.bufferedPlanBase = null;
     if (preserveSelection) {
@@ -3012,7 +3034,7 @@ async function saveSupplementTableSheetSelection({ preserveSelection = false } =
         supplementTableSheetState.timePanelOpen = false;
         supplementTableSheetState.textInputFocused = false;
         supplementTableSheetState.commitUiPinned = false;
-        syncSupplementTableSelectionCommittedRawDose(currentRawDose);
+        syncSupplementTableSelectionCommittedRawDose(committedRawDose);
         syncSupplementTableEditorShell();
         return;
     }
@@ -4560,6 +4582,7 @@ export function closeSupplementDayDetailsPage() {
     setSupplementsViewMode('calendar');
     clearMealBottomNavOverlayMode();
     setMealBottomNavSuppressed(false);
+    requestSupplementChromeSync();
     render();
 }
 
@@ -4779,7 +4802,7 @@ function toggleSupplementDoseTaken({ dateStr, supplementName }) {
         nextTaken
     );
     state.supplementPlan = applySupplementIntakeOverlay(plan, state.supplementIntake);
-    renderSupplementsPage();
+    render();
     void setSupplementDoseTakenState(getCycleDocRef(), dateStr, supplementName, nextTaken).catch((error) => {
         console.error('Не удалось поставить отметку приема в очередь:', error);
         showToast('Не удалось сохранить отметку приема');
@@ -5298,6 +5321,81 @@ function normalizeSupplementTableCellDraftForComparison(draft) {
     };
 }
 
+function getSupplementTableDoseContentSnapshot(draft) {
+    return {
+        text: String(draft?.text || '').trim(),
+        times: normalizeSupplementTableDraftTimes(draft?.times || [])
+    };
+}
+
+function hasSupplementTableDoseContentChanged(left, right) {
+    return JSON.stringify(getSupplementTableDoseContentSnapshot(left))
+        !== JSON.stringify(getSupplementTableDoseContentSnapshot(right));
+}
+
+function queueSupplementTableIntakeMark(dateStr, supplementName) {
+    const date = String(dateStr || '').trim();
+    const name = String(supplementName || '').trim();
+    if (!date || !name) return;
+
+    supplementTableSheetState.pendingIntakeMarks[`${date}::${name}`] = {
+        dateStr: date,
+        supplementName: name,
+        taken: true
+    };
+}
+
+function getSupplementTablePendingIntakeMarks() {
+    return Object.values(supplementTableSheetState.pendingIntakeMarks || {});
+}
+
+function commitSupplementTablePendingIntakeMarks({ persistRemotely = true } = {}) {
+    const pendingMarks = getSupplementTablePendingIntakeMarks();
+    if (pendingMarks.length === 0) return false;
+
+    let nextIntakeState = state.supplementIntake || {};
+    pendingMarks.forEach(({ dateStr, supplementName, taken }) => {
+        nextIntakeState = setSupplementIntakeStateValue(
+            nextIntakeState,
+            dateStr,
+            supplementName,
+            taken
+        );
+    });
+
+    state.supplementIntake = nextIntakeState;
+    state.supplementPlan = applySupplementIntakeOverlay(
+        state.supplementPlan || { supplements: [], data: [] },
+        nextIntakeState
+    );
+    state._supplementsSkipNextRenderSignature = getSupplementPlanSnapshotSignature(state.supplementPlan);
+    syncSupplementsBottomNavBadge(state.supplementPlan);
+    supplementTableSheetState.pendingIntakeMarks = {};
+
+    if (persistRemotely) {
+        pendingMarks.forEach(({ dateStr, supplementName, taken }) => {
+            void setSupplementDoseTakenState(getCycleDocRef(), dateStr, supplementName, taken).catch((error) => {
+                console.error('Не удалось поставить отметку приема в очередь:', error);
+                showToast('Не удалось сохранить отметку приема');
+            });
+        });
+    }
+
+    return true;
+}
+
+function cloneSupplementDoseForClipboard(rawDose) {
+    const dose = parseSupplementDoseValue(rawDose);
+    return buildSupplementDoseValue({
+        text: dose.text,
+        dosage: dose.dosage,
+        tablets: dose.tablets,
+        times: dose.times,
+        taken: false,
+        style: dose.style
+    });
+}
+
 function buildSupplementDoseValueFromDraft(draft, previousRawDose = '') {
     const previousDose = parseSupplementDoseValue(previousRawDose);
     const nextText = String(draft?.text || '').trim();
@@ -5324,7 +5422,8 @@ function areSupplementTableCellDraftsEqual(left, right) {
 }
 
 function setSupplementDoseClipboardValue(rawDose, meta = {}) {
-    supplementDoseClipboard = cloneSupplementDoseValue(rawDose);
+    // "Принято" describes a fact for one date, not the dose template being copied.
+    supplementDoseClipboard = cloneSupplementDoseForClipboard(rawDose);
     supplementDoseClipboardMeta = {
         cellKey: meta.cellKey || '',
         dateStr: meta.dateStr || '',
@@ -6413,7 +6512,7 @@ function getSupplementMonthTitle(date) {
 }
 
 function queueSupplementPlanBackgroundSave(cycleRef, planData, options = {}) {
-    queueSupplementPlanSave(cycleRef, cloneSupplementPlanHistoryEntry(planData), {
+    return queueSupplementPlanSave(cycleRef, cloneSupplementPlanHistoryEntry(planData), {
         ...options,
         onError: (error, errorMessage) => {
             console.error('[supplement-save] failed:', error);
@@ -6445,6 +6544,13 @@ async function updateSupplementPlanInFirestore(newPlan, options = {}) {
                 syncSupplementPlanHistoryWithState(sanitizedPlan, state.selectedCycleId);
             }
             syncSupplementTableTopBarMenu();
+            if (Array.isArray(options.intakeUpdates) && options.intakeUpdates.length > 0) {
+                queueSupplementPlanBackgroundSave(cycleRef, sanitizedPlan, {
+                    delayMs: Number.isFinite(options.delayMs) ? Math.max(0, Number(options.delayMs)) : 0,
+                    errorMessage: options.errorMessage,
+                    intakeUpdates: options.intakeUpdates
+                });
+            }
             return true;
         }
         rememberCurrentSupplementTableScroll();
@@ -6458,7 +6564,8 @@ async function updateSupplementPlanInFirestore(newPlan, options = {}) {
         syncSupplementTableTopBarMenu();
         queueSupplementPlanBackgroundSave(cycleRef, sanitizedPlan, {
             delayMs: Number.isFinite(options.delayMs) ? Math.max(0, Number(options.delayMs)) : 0,
-            errorMessage: options.errorMessage
+            errorMessage: options.errorMessage,
+            intakeUpdates: options.intakeUpdates
         });
         // return true;
         // showToast('План добавок сохранен!');
