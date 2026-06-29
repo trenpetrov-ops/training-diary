@@ -94,7 +94,12 @@ import {
 } from "firebase/storage";
 import { initNetworkMonitoring, getNetworkStatusSnapshot, subscribeNetworkStatus, isNetworkOffline } from './offline/network-status.js';
 import { describeSyncStatus, getSyncStatusSnapshot, subscribeSyncStatus } from './offline/sync-status.js';
-import { getCachedMediaObjectUrl, preloadMediaUrls as preloadOfflineMediaUrls } from './offline/media-cache.js';
+import {
+    cacheMediaBlobForUrl,
+    deleteCachedMediaUrl,
+    getCachedMediaObjectUrl,
+    preloadMediaUrls as preloadOfflineMediaUrls
+} from './offline/media-cache.js';
 import {
     attachPendingMediaTarget,
     deletePendingMediaUpload,
@@ -2745,6 +2750,42 @@ function collectMealMediaUrls(mealDocs = []) {
     return urls;
 }
 
+function journalRecordBelongsToCycle(record = {}, cycle = {}) {
+    const cycleId = String(cycle?.id || '').trim();
+    const recordCycleId = String(record?.cycleId || '').trim();
+    if (cycleId && recordCycleId && recordCycleId === cycleId) return true;
+
+    const cycleName = String(cycle?.name || '').trim();
+    if (!cycleName) return false;
+
+    return [record?.cycleName, record?.category]
+        .map((value) => String(value || '').trim())
+        .some((value) => value && value === cycleName);
+}
+
+function collectJournalMediaUrls(records = []) {
+    const urls = [];
+    (Array.isArray(records) ? records : []).forEach((record) => {
+        (Array.isArray(record?.media) ? record.media : []).forEach((item) => {
+            const url = String(item?.url || item?.photoUrl || item?.videoUrl || '').trim();
+            if (url) urls.push(url);
+        });
+        (Array.isArray(record?.trainingMedia) ? record.trainingMedia : []).forEach((item) => {
+            const url = String(item?.url || item?.photoUrl || item?.videoUrl || '').trim();
+            if (url) urls.push(url);
+        });
+        (Array.isArray(record?.exercises) ? record.exercises : []).forEach((exercise) => {
+            const exercisePhoto = normalizeExercisePhoto(exercise?.photo || exercise?.photoUrl);
+            if (exercisePhoto?.url) urls.push(exercisePhoto.url);
+            (Array.isArray(exercise?.media) ? exercise.media : []).forEach((item) => {
+                const url = String(item?.url || item?.photoUrl || item?.videoUrl || '').trim();
+                if (url) urls.push(url);
+            });
+        });
+    });
+    return urls;
+}
+
 async function preloadSelectedCycleOfflineBundle(cycle = state.cycles?.find((item) => item.id === state.selectedCycleId), options = {}) {
     if (!cycle?.id || getAppNetworkStatus().online === false) {
         return { ok: false, skipped: 'offline-or-missing-cycle' };
@@ -2774,13 +2815,15 @@ async function preloadSelectedCycleOfflineBundle(cycle = state.cycles?.find((ite
         const mealsRef = collection(cycleRef, 'meals');
         const mealLibraryFoodsRef = getMealLibraryFoodsCollection();
         const mealLibraryRecipesRef = getMealLibraryRecipesCollection();
+        const journalRef = getUserJournalCollection();
         const tasks = [
             getDoc(cycleRef),
             programsRef ? getDocs(programsRef) : Promise.resolve(null),
             reportsRef ? getDocs(reportsRef) : Promise.resolve(null),
             mealsRef ? getDocs(mealsRef) : Promise.resolve(null),
             mealLibraryFoodsRef ? getDocs(mealLibraryFoodsRef) : Promise.resolve(null),
-            mealLibraryRecipesRef ? getDocs(mealLibraryRecipesRef) : Promise.resolve(null)
+            mealLibraryRecipesRef ? getDocs(mealLibraryRecipesRef) : Promise.resolve(null),
+            journalRef ? getDocs(journalRef) : Promise.resolve(null)
         ];
 
         const settled = await Promise.allSettled(tasks);
@@ -2799,6 +2842,11 @@ async function preloadSelectedCycleOfflineBundle(cycle = state.cycles?.find((ite
         const mealDocs = settled[3]?.status === 'fulfilled'
             ? settled[3].value.docs.map((docSnap) => ({ id: docSnap.id, data: docSnap.data() }))
             : [];
+        const journalRecords = settled[6]?.status === 'fulfilled'
+            ? settled[6].value.docs
+                .map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }))
+                .filter((record) => journalRecordBelongsToCycle(record, cycle))
+            : [];
 
         if (mealDocs.length > 0) {
             try {
@@ -2811,7 +2859,8 @@ async function preloadSelectedCycleOfflineBundle(cycle = state.cycles?.find((ite
         const mediaUrls = Array.from(new Set([
             ...collectProgramMediaUrls(programs),
             ...collectReportMediaUrls(reports),
-            ...collectMealMediaUrls(mealDocs)
+            ...collectMealMediaUrls(mealDocs),
+            ...collectJournalMediaUrls(journalRecords)
         ]));
 
         let mediaPreloadResult = { ok: true, total: 0, cached: 0, failed: 0 };
@@ -2819,7 +2868,9 @@ async function preloadSelectedCycleOfflineBundle(cycle = state.cycles?.find((ite
             mediaPreloadResult = await preloadOfflineMediaUrls(mediaUrls, { concurrency: 3 });
         }
 
-        cyclePreloadCompletedAt.set(preloadKey, Date.now());
+        if (rejected.length === 0 && mediaPreloadResult.failed === 0) {
+            cyclePreloadCompletedAt.set(preloadKey, Date.now());
+        }
 
         return {
             ok: rejected.length === 0 && mediaPreloadResult.failed === 0,
@@ -5461,7 +5512,6 @@ export function applyOfflineMediaSource(element, url, type = 'photo') {
         }
     };
 
-    assignSource(normalized);
     void resolveOfflineMediaDisplayUrl(normalized).then(assignSource).catch(() => {});
 }
 
@@ -5478,7 +5528,6 @@ export function applyOfflineMediaBackground(element, url) {
         element.style.backgroundImage = `url(${sourceUrl})`;
     };
 
-    assignBackground(normalized);
     void resolveOfflineMediaDisplayUrl(normalized).then(assignBackground).catch(() => {});
 }
 
@@ -5575,6 +5624,13 @@ export async function uploadUserMediaFileWithProgress(file, folder = 'uploads', 
             async () => {
                 try {
                     const url = await getDownloadURL(task.snapshot.ref);
+                    try {
+                        await cacheMediaBlobForUrl(url, preparedFile, {
+                            contentType: preparedFile.type || file.type || 'application/octet-stream'
+                        });
+                    } catch (cacheError) {
+                        console.warn('[media-cache] uploaded media cache failed:', cacheError);
+                    }
                     if (typeof onProgress === 'function') onProgress(100);
                     resolve(url);
                 } catch (e) {
@@ -5612,6 +5668,13 @@ async function uploadPreparedUserMediaFileToStorage(preparedFile, originalFile, 
             async () => {
                 try {
                     const url = await getDownloadURL(task.snapshot.ref);
+                    try {
+                        await cacheMediaBlobForUrl(url, preparedFile, {
+                            contentType: preparedFile.type || originalFile?.type || 'application/octet-stream'
+                        });
+                    } catch (cacheError) {
+                        console.warn('[media-cache] uploaded media cache failed:', cacheError);
+                    }
                     if (typeof onProgress === 'function') onProgress(100);
                     resolve(url);
                 } catch (error) {
@@ -5923,16 +5986,34 @@ async function processPendingMediaUploadQueue(options = {}) {
                 }
             );
             const remoteUrl = await uploadPreparedUserMediaFileToStorage(uploadFile, uploadFile, record.folder || 'uploads');
+            const cacheResult = await cacheMediaBlobForUrl(remoteUrl, record.fileBlob, {
+                contentType: record.mimeType || record.fileBlob.type || uploadFile.type || 'application/octet-stream'
+            }).catch((cacheError) => {
+                console.warn('[pending-media-queue] remote media cache bind failed:', cacheError);
+                return { ok: false, error: cacheError };
+            });
+
+            if (!cacheResult?.ok) {
+                await deleteUserFirebaseStorageFileByDownloadUrl(remoteUrl, { queueOnFailure: false });
+                await updatePendingMediaState(pendingUrl, {
+                    status: 'pending',
+                    lastError: 'remote_media_cache_failed',
+                    lastAttemptAt: Date.now()
+                });
+                failed += 1;
+                continue;
+            }
+
             const applyResult = await applyUploadedPendingMediaToTarget(record, remoteUrl);
 
             if (!applyResult.ok) {
                 await deleteUserFirebaseStorageFileByDownloadUrl(remoteUrl);
+                await deleteCachedMediaUrl(remoteUrl);
                 await deletePendingMediaUpload(pendingUrl);
                 skipped += 1;
                 continue;
             }
 
-            await preloadOfflineMediaUrls([remoteUrl], { concurrency: 1 });
             await deletePendingMediaUpload(pendingUrl);
             uploaded += 1;
         } catch (error) {
@@ -6085,6 +6166,9 @@ async function processPendingStorageDeleteQueue(options = {}) {
 
         const ok = await deleteUserFirebaseStorageFileNow(url, { silent: true });
         if (ok) {
+            void deleteCachedMediaUrl(url).catch((error) => {
+                console.warn('[media-cache] pending storage delete cache cleanup failed:', error);
+            });
             deleted += 1;
         } else {
             remainingUrls.push(url);
@@ -6138,10 +6222,18 @@ export async function deleteUserFirebaseStorageFileByDownloadUrl(downloadUrl, op
 
     if (isOfflineModeActive()) {
         queuePendingStorageDeleteUrl(u);
+        void deleteCachedMediaUrl(u).catch((error) => {
+            console.warn('[media-cache] queued delete cache cleanup failed:', error);
+        });
         return false;
     }
 
     const deleted = await deleteUserFirebaseStorageFileNow(u, options);
+    if (deleted) {
+        void deleteCachedMediaUrl(u).catch((error) => {
+            console.warn('[media-cache] delete cache cleanup failed:', error);
+        });
+    }
     if (!deleted && options.queueOnFailure !== false) {
         queuePendingStorageDeleteUrl(u);
         void schedulePendingStorageDeleteFlush();
@@ -9395,6 +9487,7 @@ export function openMediaFullScreen(url, type = 'photo', options = {}) {
             let startY = 0;
             let dragX = 0;
             let dragAxis = null;
+            const carouselTapMoveThreshold = 8;
 
             const finishCarouselSwipe = (commit) => {
                 if (pointerId == null) return;
@@ -9434,7 +9527,26 @@ export function openMediaFullScreen(url, type = 'photo', options = {}) {
                 setTrackPosition(dragX, false);
             }, { passive: false });
             stage.addEventListener('pointerup', (event) => {
-                if (event.pointerId === pointerId) finishCarouselSwipe(true);
+                if (event.pointerId !== pointerId) return;
+                const diffX = event.clientX - startX;
+                const diffY = event.clientY - startY;
+                const isTap = !dragAxis &&
+                    Math.abs(diffX) <= carouselTapMoveThreshold &&
+                    Math.abs(diffY) <= carouselTapMoveThreshold;
+                const tappedEmptyStage =
+                    event.target === stage ||
+                    event.target === track ||
+                    event.target?.classList?.contains('media-fullscreen-carousel-slide');
+
+                if (isTap && tappedEmptyStage) {
+                    pointerId = null;
+                    dragAxis = null;
+                    dragX = 0;
+                    overlay.remove();
+                    return;
+                }
+
+                finishCarouselSwipe(true);
             });
             stage.addEventListener('pointercancel', (event) => {
                 if (event.pointerId === pointerId) finishCarouselSwipe(false);

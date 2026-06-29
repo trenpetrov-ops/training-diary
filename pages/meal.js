@@ -12129,6 +12129,9 @@ async function renderFoodDetails() {
             actionsBlock.append(barcodeActionWrap);
         }
         actionsBlock.append(deleteMealFoodBtn);
+        actionsBlock.querySelectorAll('button').forEach((button) => {
+            attachMealPressedClassEffect(button, 'meal-control-pressed');
+        });
         contentScrollHost.append(actionsBlock);
     }
 
@@ -12520,6 +12523,10 @@ async function renderFoodDetails() {
             actionsBlock.insertBefore(status, mainActionsRow);
             actionsBlock.insertBefore(shareRow, mainActionsRow);
         }
+
+        actionsBlock.querySelectorAll('button').forEach((button) => {
+            attachMealPressedClassEffect(button, 'meal-control-pressed');
+        });
     } else if (barcodeDetailsBlock && !isMealSource) {
         contentScrollHost.append(barcodeDetailsBlock);
     }
@@ -13206,6 +13213,9 @@ async function renderRecipeDetails() {
 
         const actionsBlock = createElement('div', 'food-details-actions-block food-details-actions-block--meal-recipe-delete');
         actionsBlock.append(deleteMealRecipeBtn);
+        actionsBlock.querySelectorAll('button').forEach((button) => {
+            attachMealPressedClassEffect(button, 'meal-control-pressed');
+        });
         contentScrollHost.append(actionsBlock);
     } else {
         const editBtn = createElement('button', 'edit-meal-search-main-action recipe-details-action-edit');
@@ -13257,6 +13267,9 @@ async function renderRecipeDetails() {
 
         const actionsBlock = createElement('div', 'food-details-actions-block food-details-actions-block--recipe-search');
         actionsBlock.append(deleteRecipeBtn, editBtn);
+        actionsBlock.querySelectorAll('button').forEach((button) => {
+            attachMealPressedClassEffect(button, 'meal-control-pressed');
+        });
         contentScrollHost.append(actionsBlock);
     }
 
@@ -15600,6 +15613,22 @@ function renderMealSearch() {
     const searchProducts = buildMealTabSearchRow('Поиск продуктов', 'products');
     const searchRecipes = buildMealTabSearchRow('Поиск рецептов', 'recipes');
     const searchBase = buildMealTabSearchRow('Поиск по англ. базе', 'base');
+    const baseControls = createElement('div', 'meal-search-base-controls');
+    searchBase.row.classList.add('meal-search-base-panel-search');
+
+    const historyBarcodeRow = createElement('div', 'meal-search-panel-search meal-search-history-barcode-row');
+    const historyBarcodeBtn = createElement('button', 'meal-search-history-barcode-btn');
+    historyBarcodeBtn.type = 'button';
+    historyBarcodeBtn.innerHTML = `
+        <span class="meal-search-history-barcode-btn__icon">${getMealBarcodeIconMarkup()}</span>
+        <span class="meal-search-history-barcode-btn__text">поиск по штрихкоду</span>
+    `;
+    historyBarcodeBtn.onclick = () => openMealBarcodeScreen({
+        purpose: 'search',
+        baseMode: 'user'
+    });
+    attachMealPressedClassEffect(historyBarcodeBtn, 'meal-control-pressed');
+    historyBarcodeRow.append(historyBarcodeBtn);
 
     const baseBarcodeBtn = createElement('button', 'meal-search-barcode-btn');
     baseBarcodeBtn.type = 'button';
@@ -15641,10 +15670,10 @@ function renderMealSearch() {
     function updateBaseSearchUiFromMode() {
         const isUser = state.mealSearchBaseMode === 'user';
         inputBase.placeholder = isUser ? 'Поиск по базе пользователей' : 'Поиск по англ. базе';
-        searchBase.row.classList.toggle('meal-search-panel-search--with-barcode', isUser);
+        baseControls.classList.toggle('meal-search-base-controls--with-barcode', isUser);
         if (isUser) {
             if (!baseBarcodeBtn.isConnected) {
-                searchBase.row.append(baseBarcodeBtn);
+                baseControls.append(baseBarcodeBtn);
             }
         } else {
             baseBarcodeBtn.remove();
@@ -15680,10 +15709,11 @@ function renderMealSearch() {
         mealTabSearchRows[tabKey]?.syncUi?.();
     }
 
-    panelAll.append(listAll);
+    panelAll.append(historyBarcodeRow, listAll);
     panelProducts.append(searchProducts.row, listProducts);
     panelRecipes.append(searchRecipes.row, listRecipes);
-    panelBase.append(searchBase.row, listBase);
+    baseControls.append(searchBase.row);
+    panelBase.append(baseControls, listBase);
     carousel.append(panelAll, panelProducts, panelRecipes, panelBase);
 
     syncMealSearchInputsFromState();

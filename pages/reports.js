@@ -406,8 +406,9 @@ function createReportCard(report) {
         onSwipeActiveVisual: setReportSwipeRadiusActive,
         onSwipeClosedVisual: setReportSwipeRadiusClosed,
         onPureTap: (event) => {
-            if (event.target?.closest?.('.report-photo-thumb, .action-btn')) return;
+            if (event.target?.closest?.('.report-photo-thumb, .action-btn')) return false;
             openReportDetailsPage(report);
+            return true;
         },
         pureTapIf: () => true,
         allowSwipeFromSelector: '.report-photo-thumb'
@@ -993,10 +994,6 @@ function openReportPhotoViewer(url, options = {}) {
     const stage = createElement('div', 'report-photo-viewer__stage');
     const track = createElement('div', 'report-photo-viewer__track');
     const caption = createElement('div', 'report-photo-viewer__caption');
-    const closeBtn = createElement('button', 'report-photo-viewer__close');
-    closeBtn.type = 'button';
-    closeBtn.setAttribute('aria-label', 'Закрыть');
-    closeBtn.textContent = '×';
     const images = photos.map((photo, index) => {
         const slide = createElement('div', 'report-photo-viewer__slide');
         const image = createElement('img', 'report-photo-viewer__image');
@@ -1026,6 +1023,17 @@ function openReportPhotoViewer(url, options = {}) {
     let swipeStartY = 0;
     let swipeDeltaX = 0;
     let swipeAxis = null;
+    let tapPointerId = null;
+    let tapStartX = 0;
+    let tapStartY = 0;
+    let tapStartedOnEmpty = false;
+    const viewerTapMoveThreshold = 8;
+
+    const isEmptyViewerTapTarget = (target) => (
+        target === stage ||
+        target === track ||
+        target?.classList?.contains('report-photo-viewer__slide')
+    );
 
     const finishSwipe = (commit) => {
         if (swipePointerId == null) return;
@@ -1042,7 +1050,12 @@ function openReportPhotoViewer(url, options = {}) {
     };
 
     stage.addEventListener('pointerdown', (event) => {
-        if (!event.isPrimary || photos.length < 2 || zoom.isZoomed()) return;
+        if (!event.isPrimary) return;
+        tapPointerId = event.pointerId;
+        tapStartX = event.clientX;
+        tapStartY = event.clientY;
+        tapStartedOnEmpty = isEmptyViewerTapTarget(event.target);
+        if (photos.length < 2 || zoom.isZoomed()) return;
         swipePointerId = event.pointerId;
         swipeStartX = event.clientX;
         swipeStartY = event.clientY;
@@ -1067,20 +1080,39 @@ function openReportPhotoViewer(url, options = {}) {
         setTrackPosition(swipeDeltaX, false);
     }, { passive: false });
     stage.addEventListener('pointerup', (event) => {
+        if (event.pointerId === tapPointerId) {
+            const diffX = event.clientX - tapStartX;
+            const diffY = event.clientY - tapStartY;
+            const isTap = tapStartedOnEmpty &&
+                !zoom.isZoomed() &&
+                !zoom.isPinching() &&
+                !swipeAxis &&
+                Math.abs(diffX) <= viewerTapMoveThreshold &&
+                Math.abs(diffY) <= viewerTapMoveThreshold;
+            tapPointerId = null;
+            tapStartedOnEmpty = false;
+            if (isTap) {
+                overlay.remove();
+                return;
+            }
+        }
         if (event.pointerId !== swipePointerId) return;
         finishSwipe(true);
     });
     stage.addEventListener('pointercancel', (event) => {
+        if (event.pointerId === tapPointerId) {
+            tapPointerId = null;
+            tapStartedOnEmpty = false;
+        }
         if (event.pointerId !== swipePointerId) return;
         finishSwipe(false);
     });
 
-    closeBtn.addEventListener('click', () => overlay.remove());
     overlay.addEventListener('click', (event) => {
         if (event.target === overlay) overlay.remove();
     });
 
-    overlay.append(stage, caption, closeBtn);
+    overlay.append(stage, caption);
 
     if (options.canDelete && typeof options.onDelete === 'function') {
         overlay.classList.add('report-photo-viewer--editable');
@@ -2217,17 +2249,20 @@ function showComparePhotos(idBefore, idAfter, numBefore, numAfter) {
     const stage = createElement('div', 'reports-photo-compare-viewer__stage');
     const createPhoto = (photo, label, date) => {
         const figure = createElement('figure', 'reports-photo-compare-viewer__item');
+        const frame = createElement('div', 'reports-photo-compare-viewer__frame');
         const img = createElement('img', 'reports-photo-compare-viewer__image');
         applyOfflineMediaSource(img, photo.url, 'photo');
         img.alt = label;
         const caption = createElement('figcaption', 'reports-photo-compare-viewer__caption', `${label} · ${date}`);
-        figure.append(img, caption);
-        return { figure, img };
+        frame.append(img);
+        figure.append(frame, caption);
+        return { figure, frame, img };
     };
     const before = createPhoto(photo1, `Фото ${Number(numBefore) + 1}`, report1.date || '');
     const after = createPhoto(photo2, `Фото ${Number(numAfter) + 1}`, report2.date || '');
     stage.append(before.figure, after.figure);
-    bindReportPinchZoom(stage, [before.img, after.img]);
+    bindReportPinchZoom(before.frame, before.img);
+    bindReportPinchZoom(after.frame, after.img);
 
     const closeBtn = createElement('button', 'reports-photo-compare-viewer__close', '×');
     closeBtn.type = 'button';

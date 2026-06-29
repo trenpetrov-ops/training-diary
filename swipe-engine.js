@@ -412,10 +412,12 @@ export function attachSwipeRow({
                     suppressClickFollowingSwipeGesture(contentEl);
                 }
             } else if (typeof onPureTap === 'function' && typeof pureTapIf === 'function' && pureTapIf(item)) {
-                onPureTap(e, item);
-                suppressNextClickGlobally();
-                if (e && typeof e.preventDefault === 'function' && e.cancelable) {
-                    e.preventDefault();
+                const shouldKeepClick = onPureTap(e, item) === false;
+                if (!shouldKeepClick) {
+                    suppressNextClickGlobally();
+                    if (e && typeof e.preventDefault === 'function' && e.cancelable) {
+                        e.preventDefault();
+                    }
                 }
             }
             axisLocked = null;

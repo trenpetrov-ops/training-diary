@@ -14124,6 +14124,7 @@ button.delete-food-from-meal-btn {
     margin: 12px auto 7px auto;
     border: 1px solid #d1d1d1;
     justify-content: flex-end;
+    box-sizing: border-box;
 }
 .meal-search-panel-search {
     display: flex;
@@ -14631,19 +14632,19 @@ button.delete-food-from-meal-btn {
     height: 13px;
 }
 .meal-search-barcode-badge {
-    width: 17px;
+    width: 22px;
     height: 17px;
     border-radius: 5px;
-    background: rgba(38, 142, 255, 0.1);
-    color: #268eff;
+    background: rgb(129 129 129 / 8%);
+    color: #848484;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     flex: 0 0 auto;
 }
 .meal-search-barcode-badge svg {
-    width: 12px;
-    height: 12px;
+    width: 13px;
+    height: 13px;
 }
 .meal-search-item-desc {
     font-size: 12px;
@@ -14712,7 +14713,7 @@ button.delete-food-from-meal-btn {
     padding: 10px 0;
 }
 .meal-share-status--global {
-    border-radius: 8px;
+    border-radius: 0px;
     font-weight: 600;
 }
 .meal-search-back-btn svg {
@@ -17845,6 +17846,19 @@ body.exercise-library-overlay-active {
     padding: 0 12px;
     border-radius: 8px;
 }
+.food-details-actions-block--product button.meal-control-pressed {
+    transform: scale(0.97) !important;
+    color: #868686 !important;
+}
+.food-details-actions-block--meal-food-delete button.meal-control-pressed {
+    transform: scale(0.97) !important;
+    color: #868686 !important;
+}
+.food-details-actions-block--meal-recipe-delete button.meal-control-pressed,
+.food-details-actions-block--recipe-search button.meal-control-pressed {
+    transform: scale(0.97) !important;
+    color: #868686 !important;
+}
 .food-details-main-actions-row {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -17905,15 +17919,20 @@ body.exercise-library-overlay-active {
 .recipe-food-search-sort-btn {
     width: 39px;
     height: 39px;
-    flex: 0 0 43px;
+    flex: 0 0 51px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     padding: 0;
     border: 0.5px solid #bcbcbc;
-    border-radius: 14px;
+    border-radius: 18px;
     background: #fff;
     color: #111827;
+}
+.recipe-food-search-sort-btn svg {
+    width: 20px;
+    height: 20px;
+    color: #111827d1;
 }
 .recipe-food-search-sort-btn.open {
     color: #268eff;
@@ -21619,7 +21638,7 @@ html.program-reorder-lock #root {
 }
 .meal-control-pressed {
     transform: scale(0.97) !important;
-    color: #6da2dc !important;
+    color: #868686!important;
 }
 .meal-add-icon.meal-press-ready.meal-control-pressed {
    transform: scale(1) !important;
@@ -21633,6 +21652,7 @@ html.program-reorder-lock #root {
 }
 .meal-surface-pressed {
     background: #edeef1 !important;
+    transform: scale(0.97) !important;
 }
 .food-item.meal-search-item.meal-surface-pressed,
 .food-item.meal-search-item.meal-surface-pressed .food-info-header,
@@ -22575,31 +22595,35 @@ body.meal-barcode-native-scanner-active .meal-main-layer {
     margin-top: 12px;
 }
 
-.meal-search-panel-search--with-barcode {
-    position: relative;
-    padding-right: 50px;
+.meal-search-base-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 11px 18px 0;
+    background: #eeeff3;
     box-sizing: border-box;
 }
 
-.meal-search-panel-search--with-barcode .meal-search-box {
+.meal-search-base-panel-search {
+    flex: 1 1 auto;
     min-width: 0;
+    padding: 0;
+    background: transparent;
 }
 
-.meal-search-panel-search--with-barcode.meal-search-panel-search--clear-visible {
-    gap: 10px;
+.meal-search-base-panel-search .meal-search-box {
+    min-width: 0;
+    margin: 0;
 }
 
 .meal-search-barcode-btn {
-    position: absolute;
-    right: 0;
-    top: 50%;
-    transform: translateY(-50%);
-    width: 42px;
-    height: 42px;
-    border: none;
-    border-radius: 50%;
-    background: #f2f2f7;
-    color: #268eff;
+    flex: 0 0 51px;
+    width: 39px;
+    height: 39px;
+    border: 0.5px solid #bcbcbc;
+    border-radius: 18px;
+    background: #fff;
+    color: #111827d1;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -22608,13 +22632,62 @@ body.meal-barcode-native-scanner-active .meal-main-layer {
 }
 
 .meal-search-barcode-btn.meal-control-pressed {
-    transform: translateY(-50%) scale(0.97) !important;
+    transform: scale(0.97) !important;
+}
+
+.meal-search-history-barcode-row {
+    box-sizing: border-box;
+}
+
+.meal-search-history-barcode-btn {
+    width: 100%;
+    min-height: 38px;
+    border: none;
+    border-radius: 28px;
+    background: #fff;
+    color: #3e8ce1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 0 16px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transform-origin: center center;
+    border: 1px solid #d1d1d1;
+    letter-spacing: -0.02em;
+}
+
+.meal-search-history-barcode-btn.meal-control-pressed {
+    transform: scale(0.97) !important;
+    color: #868686 !important;
+}
+
+.meal-search-history-barcode-btn__icon,
+.meal-search-history-barcode-btn__icon svg {
+    width: 16px;
+    height: 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.meal-search-history-barcode-btn__text {
+    line-height: 1;
+    white-space: nowrap;
+}
+
+.meal-food-list-footer-btn--barcode.meal-surface-pressed {
+    transform: scale(0.97) !important;
 }
 
 .meal-food-list-footer-btn--barcode svg,
 .meal-search-barcode-btn svg {
-    width: 22px;
-    height: 22px;
+    width: 20px;
+    height: 20px;
+    color: #111827d1;
 }
 
 .meal-barcode-summary-wrap {
@@ -23866,7 +23939,6 @@ body.report-photo-reorder-lock {
     bottom: calc(var(--safe-bottom) + 82px);
 }
 
-.report-photo-viewer__close,
 .report-photo-viewer__delete {
     position: fixed;
     border: none;
@@ -23875,16 +23947,6 @@ body.report-photo-reorder-lock {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-}
-
-.report-photo-viewer__close {
-    top: calc(var(--safe-top-fallback) + 12px);
-    right: 18px;
-    width: 44px;
-    height: 44px;
-    border-radius: 999px;
-    font-size: 28px;
-    line-height: 1;
 }
 
 .report-photo-viewer__delete {
@@ -24075,12 +24137,20 @@ body.report-photo-reorder-lock {
     margin: 0;
 }
 
-.reports-photo-compare-viewer__image {
+.reports-photo-compare-viewer__frame {
     width: 100%;
     height: min(64vh, 620px);
+    overflow: hidden;
+    border-radius: 12px;
+    background: rgba(255,255,255,0.06);
+    touch-action: none;
+}
+
+.reports-photo-compare-viewer__image {
+    width: 100%;
+    height: 100%;
     display: block;
     object-fit: contain;
-    border-radius: 12px;
     user-select: none;
     -webkit-user-drag: none;
 }
