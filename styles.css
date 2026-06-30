@@ -13142,8 +13142,8 @@ button.action-btn.action-plan span.action-plan-text svg {
     border-bottom: 1px solid #d4d4d457;
 }
 .create-food-form-card :nth-child(3).create-food-row {
-    grid-template-columns: 117px 1fr;
-    gap: 86px;
+    grid-template-columns: 113px 1fr;
+    gap: 0px;
 }
 .create-food-form-card :nth-child(4).create-food-row {
     gap: 58px;
@@ -13971,6 +13971,11 @@ button.delete-food-from-meal-btn {
     align-items: center;
     justify-content: flex-start;
     min-width: 0;
+}
+.meal-barcode-screen.meal-overlay-subpage .meal-search-topbar.meal-search-topbar--inline-actions.meal-overlay-inline-topbar.meal-barcode-topbar .meal-search-topbar__leading
+Specificity: (0,7,0)
+ {
+    padding-left: 10px;
 }
 .meal-search-topbar__center {
     min-width: 0;
@@ -16287,7 +16292,7 @@ button.meal-goal-interval-delete-btn {
     height: 100%;
     overflow-y: auto;
     -webkit-overflow-scrolling: touch;
-    padding-top: 0;
+    padding: 0;
     box-sizing: border-box;
     background: #eeeff3;
 }
@@ -21697,11 +21702,7 @@ button.action-btn.action-edit.meal-action-stub.meal-action-stub-pressed {
 button.action-btn.action-edit.meal-action-stub.meal-action-stub-pressed svg {
     transform: scale(0.95) !important;
 }
-.meal-search-add-btn {
-    transform-origin: center center !important;
-    transition: transform 0.16s ease, background-color 0.18s ease, color 0.18s ease !important;
-    will-change: transform;
-}
+
 .meal-search-add-btn svg {
     display: block;
     flex: 0 0 auto;
@@ -22704,17 +22705,18 @@ body.meal-barcode-native-scanner-active .meal-main-layer {
 
 .create-food-barcode-form-action {
     width: 100%;
-    min-height: 46px;
-    border: 1px dashed #cdd5e2;
-    border-radius: 14px;
+    min-height: 41px;
+    border-radius: 10px;
     background: #f7f8fb;
-    color: #2f8be6;
+    color: #3e8ce1;
     display: flex;
     align-items: center;
     justify-content: center;
     gap: 8px;
-    font-size: 14px;
-    font-weight: 800;
+    font-size: 13px;
+    font-weight: 600;
+    border: 1px solid #d6d8dd;
+    letter-spacing: -0.01em;
 }
 
 .create-food-barcode-form-action.has-barcode {
@@ -23031,6 +23033,22 @@ button.action-btn.action-plan.report-action-duplicate {
     background: #d3d7de;
 }
 
+button.action-btn.action-plan.report-action-duplicate.report-action-duplicate-pressed {
+    background: #b4b8bd !important;
+}
+
+button.action-btn.action-plan.report-action-duplicate.report-action-duplicate-pressed svg {
+    transform: scale(0.95) !important;
+}
+
+button.action-btn.action-delete.report-action-delete.report-action-delete-pressed {
+    background: #992f29 !important;
+}
+
+button.action-btn.action-delete.report-action-delete.report-action-delete-pressed svg {
+    transform: scale(0.95) !important;
+}
+
 .report-swipe-action-slot.report-swipe-action-slot--delete {
     width: 102px;
     margin-left: 0px;
@@ -23250,6 +23268,12 @@ button.action-btn.action-plan.report-action-duplicate {
     transform: scale(0.97);
     background: #f6f8fb;
     box-shadow:none!important;
+}
+
+.report-summary-card--new.report-new-card-pressed {
+    transform: scale(0.97) !important;
+    background: #f6f8fb !important;
+    box-shadow: none !important;
 }
 
 .report-summary-card--new__plus {

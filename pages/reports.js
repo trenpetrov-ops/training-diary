@@ -56,11 +56,104 @@ const REPORTS_MONTH_SHORT_NAMES = ['янв', 'фев', 'мар', 'апр', 'ма
 const REPORTS_SWIPE_RIGHT = 164;
 const REPORTS_SWIPE_RADIUS_CLASS = 'report-swipe--active';
 const REPORTS_SWIPE_RADIUS_RESTORE_MS = 90;
+const REPORTS_PRESS_FEEDBACK_DELAY_MS = 130;
+const REPORT_PRESS_CLASSES = [
+    'report-action-duplicate-pressed',
+    'report-action-delete-pressed',
+    'report-new-card-pressed'
+];
 
 let cleanupReportsTopBarBorder = null;
 let activeReportFormSubmit = null;
 let activeReportFormIsValid = null;
 let activeReportFormIsDirty = null;
+
+function clearReportPressedState(element) {
+    if (!(element instanceof HTMLElement)) return;
+    REPORT_PRESS_CLASSES.forEach((className) => element.classList.remove(className));
+    const currentPressClass = element.dataset.reportPressClass;
+    if (currentPressClass) element.classList.remove(currentPressClass);
+}
+
+function attachReportPressedClassEffect(element, pressedClass, options = {}) {
+    if (!(element instanceof HTMLElement) || !pressedClass) return;
+
+    element.classList.add('modal-button-press-ready');
+    element.dataset.reportPressClass = pressedClass;
+
+    if (element.dataset.reportPressBound === '1') {
+        clearReportPressedState(element);
+        return;
+    }
+
+    const moveThreshold = Math.max(1, Number(options.moveThreshold) || 8);
+    const releaseDelayMs = Math.max(0, Number(options.releaseDelayMs) || 0);
+    let startX = 0;
+    let startY = 0;
+    let releaseTimer = 0;
+
+    const clearReleaseTimer = () => {
+        if (!releaseTimer) return;
+        window.clearTimeout(releaseTimer);
+        releaseTimer = 0;
+    };
+
+    const activate = (event) => {
+        if (element.disabled || element.getAttribute('aria-disabled') === 'true') return;
+        if (event?.button != null && event.button !== 0) return;
+        startX = event?.clientX ?? 0;
+        startY = event?.clientY ?? 0;
+        clearReleaseTimer();
+        clearReportPressedState(element);
+        element.classList.add(element.dataset.reportPressClass || pressedClass);
+    };
+
+    const deactivate = () => {
+        clearReleaseTimer();
+        if (releaseDelayMs > 0) {
+            releaseTimer = window.setTimeout(() => {
+                releaseTimer = 0;
+                clearReportPressedState(element);
+            }, releaseDelayMs);
+            return;
+        }
+        clearReportPressedState(element);
+    };
+
+    const cancelOnMove = (event) => {
+        if (Math.abs((event?.clientX ?? 0) - startX) <= moveThreshold && Math.abs((event?.clientY ?? 0) - startY) <= moveThreshold) {
+            return;
+        }
+        deactivate();
+    };
+
+    element.addEventListener('pointerdown', activate);
+    element.addEventListener('pointermove', cancelOnMove);
+    element.addEventListener('pointerup', deactivate);
+    element.addEventListener('pointercancel', deactivate);
+    element.addEventListener('pointerleave', deactivate);
+    element.addEventListener('blur', deactivate);
+    element.addEventListener('dragstart', deactivate);
+    element.addEventListener('click', () => {
+        requestAnimationFrame(deactivate);
+    });
+
+    element.dataset.reportPressBound = '1';
+}
+
+function runWithReportPressFeedback(element, pressedClass, callback, delayMs = REPORTS_PRESS_FEEDBACK_DELAY_MS) {
+    if (!(element instanceof HTMLElement) || typeof callback !== 'function') return;
+    if (element.dataset.reportPressActionPending === '1') return;
+
+    element.dataset.reportPressActionPending = '1';
+    clearReportPressedState(element);
+    element.classList.add(pressedClass);
+
+    window.setTimeout(() => {
+        delete element.dataset.reportPressActionPending;
+        callback();
+    }, Math.max(0, Number(delayMs) || 0));
+}
 
 function setReportSwipeRadiusActive(swipeRoot) {
     if (!(swipeRoot instanceof HTMLElement)) return;
@@ -341,6 +434,7 @@ function createReportCard(report) {
     duplicateBtn.type = 'button';
     duplicateBtn.setAttribute('aria-label', 'Дублировать отчет');
     duplicateBtn.innerHTML = `<span class="action-plan-text"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 512 512" aria-hidden="true"><title>Copy-outline SVG Icon</title><rect width="336" height="336" x="128" y="128" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="32" rx="57" ry="57"></rect><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="32" d="m383.5 128l.5-24a56.16 56.16 0 0 0-56-56H112a64.19 64.19 0 0 0-64 64v216a56.16 56.16 0 0 0 56 56h24"></path></svg></span>`;
+    attachReportPressedClassEffect(duplicateBtn, 'report-action-duplicate-pressed');
     duplicateBtn.addEventListener('click', (event) => {
         event.stopPropagation();
         closeSwipeRowVisual(swipeRoot, setReportSwipeRadiusClosed);
@@ -353,6 +447,7 @@ function createReportCard(report) {
     deleteBtn.type = 'button';
     deleteBtn.setAttribute('aria-label', 'Удалить отчет');
     deleteBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M16 1.75V3h5.25a.75.75 0 0 1 0 1.5H2.75a.75.75 0 0 1 0-1.5H8V1.75C8 .784 8.784 0 9.75 0h4.5C15.216 0 16 .784 16 1.75m-6.5 0V3h5V1.75a.25.25 0 0 0-.25-.25h-4.5a.25.25 0 0 0-.25.25M4.997 6.178a.75.75 0 1 0-1.493.144L4.916 20.92a1.75 1.75 0 0 0 1.742 1.58h10.684a1.75 1.75 0 0 0 1.742-1.581l1.413-14.597a.75.75 0 0 0-1.494-.144l-1.412 14.596a.25.25 0 0 1-.249.226H6.658a.25.25 0 0 1-.249-.226z"></path><path fill="currentColor" d="M9.206 7.501a.75.75 0 0 1 .793.705l.5 8.5A.75.75 0 1 1 9 16.794l-.5-8.5a.75.75 0 0 1 .705-.793Zm6.293.793A.75.75 0 1 0 14 8.206l-.5 8.5A.75.75 0 0 0 14.998 16.794l.5-8.5Z"></path></svg>`;
+    attachReportPressedClassEffect(deleteBtn, 'report-action-delete-pressed');
     deleteBtn.addEventListener('click', (event) => {
         event.stopPropagation();
         closeSwipeRowVisual(swipeRoot, setReportSwipeRadiusClosed);
@@ -426,7 +521,14 @@ function createNewReportRow() {
         <span class="report-summary-card--new__text">новый отчет</span>
     `;
     btn.textContent = 'добавить отчет';
-    btn.addEventListener('click', () => openReportFormPage());
+    attachReportPressedClassEffect(btn, 'report-new-card-pressed', {
+        releaseDelayMs: REPORTS_PRESS_FEEDBACK_DELAY_MS + 60
+    });
+    btn.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        runWithReportPressFeedback(btn, 'report-new-card-pressed', () => openReportFormPage());
+    });
     row.append(btn);
     return row;
 }

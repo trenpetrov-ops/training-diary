@@ -96,6 +96,7 @@ import { initNetworkMonitoring, getNetworkStatusSnapshot, subscribeNetworkStatus
 import { describeSyncStatus, getSyncStatusSnapshot, subscribeSyncStatus } from './offline/sync-status.js';
 import {
     cacheMediaBlobForUrl,
+    cacheRemoteMediaUrl,
     deleteCachedMediaUrl,
     getCachedMediaObjectUrl,
     preloadMediaUrls as preloadOfflineMediaUrls
@@ -5469,6 +5470,28 @@ async function prepareUserMediaFileForUpload(file) {
 }
 
 const offlineMediaSourceBindings = new WeakMap();
+const offlineMediaCacheInFlight = new Set();
+
+function normalizeRemoteMediaCacheUrl(url) {
+    const normalized = String(url || '').trim();
+    if (!/^https?:\/\//i.test(normalized)) return '';
+    return normalized;
+}
+
+function scheduleRemoteMediaCache(url, reason = 'view') {
+    const normalized = normalizeRemoteMediaCacheUrl(url);
+    if (!normalized || getAppNetworkStatus().online === false) return;
+    if (offlineMediaCacheInFlight.has(normalized)) return;
+
+    offlineMediaCacheInFlight.add(normalized);
+    void cacheRemoteMediaUrl(normalized)
+        .catch((error) => {
+            console.warn(`[media-cache] background ${reason} cache failed:`, normalized, error);
+        })
+        .finally(() => {
+            offlineMediaCacheInFlight.delete(normalized);
+        });
+}
 
 export async function resolveOfflineMediaDisplayUrl(url) {
     const normalized = String(url || '').trim();
@@ -5487,9 +5510,12 @@ export async function resolveOfflineMediaDisplayUrl(url) {
 
     try {
         const cachedUrl = await getCachedMediaObjectUrl(normalized);
-        return cachedUrl || normalized;
+        if (cachedUrl) return cachedUrl;
+        scheduleRemoteMediaCache(normalized, 'display');
+        return normalized;
     } catch (error) {
         console.warn('[media-cache] resolve display url failed:', error);
+        scheduleRemoteMediaCache(normalized, 'display-after-error');
         return normalized;
     }
 }
@@ -13262,6 +13288,12 @@ function attachCycleDataListeners() {
         if (reportsRef) {
             reportsUnsubscribe = onSnapshot(reportsRef, (snapshot) => {
                 state.reports = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+                const reportMediaUrls = collectReportMediaUrls(state.reports);
+                if (reportMediaUrls.length > 0 && getAppNetworkStatus().online !== false) {
+                    void preloadOfflineMediaUrls(reportMediaUrls, { concurrency: 3 }).catch((error) => {
+                        console.warn('[reports] media cache preload failed:', error);
+                    });
+                }
                 if (state.currentPage === 'reports') render();
             });
         }
