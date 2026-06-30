@@ -1188,6 +1188,11 @@ body .btn-timer.floating {
     opacity: 1;
     pointer-events: all;
 }
+
+.modal-overlay.modal-overlay--above-report-photo-viewer {
+    z-index: 7000;
+}
+
 .modal-content {
     background-color: white;
     padding: 20px;
@@ -4605,6 +4610,34 @@ button.btn.delete-media-btn svg {
     border-radius: 6px;
     cursor: pointer;
 }
+
+.media-upload-placeholder {
+    width: 60px;
+    height: 60px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1.5px dashed rgba(62, 140, 225, 0.42);
+    border-radius: 6px;
+    background:
+        linear-gradient(135deg, rgba(255, 255, 255, 0.78), rgba(238, 240, 244, 0.92)),
+        #f4f6f9;
+    box-shadow:
+        inset 0 0 0 1px rgba(255, 255, 255, 0.8),
+        0 1px 4px rgba(0, 0, 0, 0.05);
+    box-sizing: border-box;
+}
+
+.media-upload-loader {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    border: 3px solid rgba(62, 140, 225, 0.18);
+    border-top-color: #3e8ce1;
+    animation: report-photo-upload-spin 0.72s linear infinite;
+    box-sizing: border-box;
+}
+
 .exercise-photo-picker__progress {
     flex: 0 0 100%;
     align-self: stretch;
@@ -13972,9 +14005,7 @@ button.delete-food-from-meal-btn {
     justify-content: flex-start;
     min-width: 0;
 }
-.meal-barcode-screen.meal-overlay-subpage .meal-search-topbar.meal-search-topbar--inline-actions.meal-overlay-inline-topbar.meal-barcode-topbar .meal-search-topbar__leading
-Specificity: (0,7,0)
- {
+.meal-barcode-screen.meal-overlay-subpage .meal-search-topbar.meal-search-topbar--inline-actions.meal-overlay-inline-topbar.meal-barcode-topbar .meal-search-topbar__leading {
     padding-left: 10px;
 }
 .meal-search-topbar__center {
@@ -23626,6 +23657,10 @@ button.action-btn.action-delete.report-action-delete.report-action-delete-presse
     transition: transform 0.18s ease, opacity 0.18s ease;
 }
 
+.reports-form-photos-controls .report-form-photo-item--uploading {
+    pointer-events: none;
+}
+
 .reports-form-photos-controls .report-form-photo-item.is-dragging {
     opacity: 0;
     pointer-events: none;
@@ -23672,6 +23707,35 @@ body.report-photo-reorder-lock {
     box-shadow: 0 1px 4px rgba(0,0,0,0.08);
     background-position: center;
     background-size: cover;
+}
+
+.reports-form-photos-controls .photo-preview-item--uploading {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1.5px dashed rgba(62, 140, 225, 0.42);
+    background:
+        linear-gradient(135deg, rgba(255, 255, 255, 0.78), rgba(238, 240, 244, 0.92)),
+        #f4f6f9;
+    box-shadow:
+        inset 0 0 0 1px rgba(255, 255, 255, 0.8),
+        0 1px 4px rgba(0, 0, 0, 0.05);
+}
+
+.report-photo-upload-loader {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    border: 3px solid rgba(62, 140, 225, 0.18);
+    border-top-color: #3e8ce1;
+    animation: report-photo-upload-spin 0.72s linear infinite;
+    box-sizing: border-box;
+}
+
+@keyframes report-photo-upload-spin {
+    to {
+        transform: rotate(360deg);
+    }
 }
 
 .report-form-photo-label {

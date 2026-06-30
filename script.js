@@ -99,12 +99,14 @@ import {
     cacheRemoteMediaUrl,
     deleteCachedMediaUrl,
     getCachedMediaObjectUrl,
+    getCachedMediaObjectUrlSync,
     preloadMediaUrls as preloadOfflineMediaUrls
 } from './offline/media-cache.js';
 import {
     attachPendingMediaTarget,
     deletePendingMediaUpload,
     getPendingMediaObjectUrl,
+    getPendingMediaObjectUrlSync,
     isPendingMediaUrl as isPendingMediaUrlFromQueue,
     listPendingMediaUploads,
     queuePendingMediaFile,
@@ -2866,7 +2868,7 @@ async function preloadSelectedCycleOfflineBundle(cycle = state.cycles?.find((ite
 
         let mediaPreloadResult = { ok: true, total: 0, cached: 0, failed: 0 };
         if (mediaUrls.length > 0) {
-            mediaPreloadResult = await preloadOfflineMediaUrls(mediaUrls, { concurrency: 3 });
+            mediaPreloadResult = await preloadOfflineMediaUrls(mediaUrls, { concurrency: 3, warmObjectUrl: true });
         }
 
         if (rejected.length === 0 && mediaPreloadResult.failed === 0) {
@@ -5127,7 +5129,7 @@ function openEditSetModal(programId, exerciseId, setIndex, currentSet) {
                 delayMs: 280,
                 errorMessage: 'Не удалось сохранить подходы'
             });
-            render();
+            refreshProgramDetailsExerciseSets(fresh.id, exerciseId);
         } catch (err) {
             console.error(err);
             showToast('Ошибка сохранения');
@@ -5184,6 +5186,8 @@ function openCommentModal(exerciseId, currentNote, titleText, onSave) {
     }
     const addedCommentPendingUrls = new Set();
     const removedCommentMediaUrls = new Set();
+    let commentMediaUploadsInFlight = 0;
+    let syncCommentSaveButton = () => {};
     const removeCommentMedia = async (targetFile, targetIndex = -1) => {
         const index = media.indexOf(targetFile) !== -1
             ? media.indexOf(targetFile)
@@ -5243,24 +5247,14 @@ const handleCommentMediaFile = async (file) => {
     return;
   }
 
-  // === Создаём прогресс-бар ===
-  const progressWrap = document.createElement('div');
-  progressWrap.className = 'upload-progress-wrap';
-  progressWrap.dataset.progress = '0%';
-  const progressBar = document.createElement('div');
-  progressBar.className = 'upload-progress-bar';
-  progressWrap.append(progressBar);
-  mediaContainer.append(progressWrap);
+  // === Создаём временную рамку загрузки ===
+  const uploadPlaceholder = createMediaUploadPlaceholder('comment-media-upload-placeholder');
+  mediaContainer.append(uploadPlaceholder);
+  commentMediaUploadsInFlight += 1;
+  syncCommentSaveButton();
 
   try {
-    const url = await uploadUserMediaFileOrQueueWithProgress(file, 'training-media', (percent) => {
-      progressBar.style.width = percent + '%';
-      progressWrap.dataset.progress = percent + '%';
-      progressBar.textContent = percent + '%'; // можно убрать, если не хочешь текст
-      console.log('🟢 Реальный прогресс:', percent);
-    });
-
-    // === Добавляем медиа ===
+    const url = await uploadUserMediaFileOrQueueWithProgress(file, 'training-media');
     media.push({ url, type: 'photo' });
     if (isPendingMediaUrl(url)) addedCommentPendingUrls.add(url);
     syncCommentMediaContainer();
@@ -5272,12 +5266,15 @@ const handleCommentMediaFile = async (file) => {
         : 'Фото загружено'
     );
 
-    // === Удаляем прогресс после короткой паузы ===
-    setTimeout(() => progressWrap.remove(), 1000);
+    // === Убираем временную рамку после успешной загрузки ===
+    uploadPlaceholder.remove();
   } catch (err) {
     console.error('❌ Ошибка загрузки:', err);
     showToast('Не удалось сохранить фото', 'error');
-    progressWrap.remove();
+    uploadPlaceholder.remove();
+  } finally {
+    commentMediaUploadsInFlight = Math.max(0, commentMediaUploadsInFlight - 1);
+    syncCommentSaveButton();
   }
 };
 fileInput.addEventListener('change', async (e) => {
@@ -5298,6 +5295,11 @@ attachModalButtonPressEffects({
     neutral: cancelBtn,
     primary: saveBtn
 });
+syncCommentSaveButton = () => {
+    saveBtn.disabled = commentMediaUploadsInFlight > 0;
+    saveBtn.classList.toggle('disabled', saveBtn.disabled);
+};
+syncCommentSaveButton();
 controls.append(cancelBtn, saveBtn);
 
 // ✅ Закрытие модалки по клику на фон (overlay)
@@ -5320,6 +5322,7 @@ cancelBtn.addEventListener('click', () => {
 
 // ✅ Сохранение данных
 saveBtn.addEventListener('click', () => {
+    if (saveBtn.disabled || commentMediaUploadsInFlight > 0) return;
     commentModalSaved = true;
     const saveResult = onSave(textarea.value.trim(), media);
     void Promise.resolve(saveResult)
@@ -5484,7 +5487,7 @@ function scheduleRemoteMediaCache(url, reason = 'view') {
     if (offlineMediaCacheInFlight.has(normalized)) return;
 
     offlineMediaCacheInFlight.add(normalized);
-    void cacheRemoteMediaUrl(normalized)
+    void cacheRemoteMediaUrl(normalized, { warmObjectUrl: true })
         .catch((error) => {
             console.warn(`[media-cache] background ${reason} cache failed:`, normalized, error);
         })
@@ -5520,10 +5523,22 @@ export async function resolveOfflineMediaDisplayUrl(url) {
     }
 }
 
+function getSynchronousOfflineMediaDisplayUrl(url) {
+    const normalized = String(url || '').trim();
+    if (!normalized) return '';
+    if (/^(blob:|data:)/i.test(normalized)) return normalized;
+    if (isPendingMediaUrl(normalized)) {
+        return getPendingMediaObjectUrlSync(normalized) || '';
+    }
+    return getCachedMediaObjectUrlSync(normalized) || '';
+}
+
 export function applyOfflineMediaSource(element, url, type = 'photo') {
     if (!element) return;
     const normalized = String(url || '').trim();
     if (!normalized) return;
+    element.dataset.offlineMediaUrl = normalized;
+    element.dataset.offlineMediaType = type || 'photo';
 
     const token = {};
     offlineMediaSourceBindings.set(element, token);
@@ -5537,6 +5552,11 @@ export function applyOfflineMediaSource(element, url, type = 'photo') {
             }
         }
     };
+
+    const synchronousSource = getSynchronousOfflineMediaDisplayUrl(normalized);
+    if (synchronousSource) {
+        assignSource(synchronousSource);
+    }
 
     void resolveOfflineMediaDisplayUrl(normalized).then(assignSource).catch(() => {});
 }
@@ -5553,6 +5573,11 @@ export function applyOfflineMediaBackground(element, url) {
         if (offlineMediaSourceBindings.get(element) !== token || !sourceUrl) return;
         element.style.backgroundImage = `url(${sourceUrl})`;
     };
+
+    const synchronousSource = getSynchronousOfflineMediaDisplayUrl(normalized);
+    if (synchronousSource) {
+        assignBackground(synchronousSource);
+    }
 
     void resolveOfflineMediaDisplayUrl(normalized).then(assignBackground).catch(() => {});
 }
@@ -5652,7 +5677,8 @@ export async function uploadUserMediaFileWithProgress(file, folder = 'uploads', 
                     const url = await getDownloadURL(task.snapshot.ref);
                     try {
                         await cacheMediaBlobForUrl(url, preparedFile, {
-                            contentType: preparedFile.type || file.type || 'application/octet-stream'
+                            contentType: preparedFile.type || file.type || 'application/octet-stream',
+                            warmObjectUrl: true
                         });
                     } catch (cacheError) {
                         console.warn('[media-cache] uploaded media cache failed:', cacheError);
@@ -5696,7 +5722,8 @@ async function uploadPreparedUserMediaFileToStorage(preparedFile, originalFile, 
                     const url = await getDownloadURL(task.snapshot.ref);
                     try {
                         await cacheMediaBlobForUrl(url, preparedFile, {
-                            contentType: preparedFile.type || originalFile?.type || 'application/octet-stream'
+                            contentType: preparedFile.type || originalFile?.type || 'application/octet-stream',
+                            warmObjectUrl: true
                         });
                     } catch (cacheError) {
                         console.warn('[media-cache] uploaded media cache failed:', cacheError);
@@ -6013,7 +6040,8 @@ async function processPendingMediaUploadQueue(options = {}) {
             );
             const remoteUrl = await uploadPreparedUserMediaFileToStorage(uploadFile, uploadFile, record.folder || 'uploads');
             const cacheResult = await cacheMediaBlobForUrl(remoteUrl, record.fileBlob, {
-                contentType: record.mimeType || record.fileBlob.type || uploadFile.type || 'application/octet-stream'
+                contentType: record.mimeType || record.fileBlob.type || uploadFile.type || 'application/octet-stream',
+                warmObjectUrl: true
             }).catch((cacheError) => {
                 console.warn('[pending-media-queue] remote media cache bind failed:', cacheError);
                 return { ok: false, error: cacheError };
@@ -6424,6 +6452,12 @@ function requestMediaDeleteConfirmation(message, onDelete) {
     });
 }
 
+function createMediaUploadPlaceholder(extraClass = '') {
+    const item = createElement('div', `media-item media-upload-placeholder ${extraClass}`.trim());
+    item.append(createElement('span', 'media-upload-loader'));
+    return item;
+}
+
 function attachMediaLongPressDelete(target, onDelete, options = {}) {
     if (!(target instanceof HTMLElement) || typeof onDelete !== 'function') return;
 
@@ -6624,9 +6658,16 @@ function createExercisePhotoPicker(initialPhoto = null) {
     const draftPendingUrls = new Set();
     const removedPendingUrls = new Set();
     let activeUploadPromise = null;
+    let isUploadingPhoto = false;
 
     const render = () => {
         root.replaceChildren();
+
+        if (isUploadingPhoto) {
+            const item = createMediaUploadPlaceholder('exercise-photo-picker__preview exercise-photo-picker__uploading');
+            root.append(item, input);
+            return;
+        }
 
         if (currentPhoto?.url) {
             const item = createElement('div', 'exercise-photo-picker__preview media-item');
@@ -6689,19 +6730,12 @@ function createExercisePhotoPicker(initialPhoto = null) {
             return;
         }
 
-        const progressWrap = createElement('div', 'upload-progress-wrap exercise-photo-picker__progress');
-        progressWrap.dataset.progress = '0%';
-        const progressBar = createElement('div', 'upload-progress-bar');
-        progressWrap.append(progressBar);
-        root.append(progressWrap);
+        isUploadingPhoto = true;
+        render();
 
         const uploadPromise = (async () => {
             try {
-                const url = await uploadUserMediaFileOrQueueWithProgress(file, 'training-media', (percent) => {
-                    progressBar.style.width = `${percent}%`;
-                    progressWrap.dataset.progress = `${percent}%`;
-                    progressBar.textContent = `${percent}%`;
-                });
+                const url = await uploadUserMediaFileOrQueueWithProgress(file, 'training-media');
                 currentPhoto = {
                     url,
                     type: 'photo',
@@ -6710,13 +6744,17 @@ function createExercisePhotoPicker(initialPhoto = null) {
                 if (isPendingMediaUrl(url) && url !== initialUrl) {
                     draftPendingUrls.add(url);
                 }
+                isUploadingPhoto = false;
                 showToast(isPendingMediaUrl(url) ? getOfflineMediaQueuedMessage() : 'Фото добавлено');
                 render();
             } catch (error) {
                 console.error('[exercise-photo] upload failed:', error);
                 showToast('Не удалось сохранить фото', 'error');
-                progressWrap.remove();
+                currentPhoto = null;
+                isUploadingPhoto = false;
+                render();
             } finally {
+                isUploadingPhoto = false;
                 input.value = '';
             }
         })();
@@ -7144,12 +7182,12 @@ async function finishSetReorder(saveChanges = true) {
       delayMs: 240,
       errorMessage: 'Не удалось сохранить порядок подходов'
     });
-    render();
+    refreshProgramDetailsExerciseSets(active.selectedProgram.id, active.exercise.id);
   } catch (error) {
     console.error('Не удалось сохранить порядок подходов:', error);
     active.exercise.sets = JSON.parse(JSON.stringify(active.originalSets));
     showToast('Не удалось сохранить порядок подходов');
-    render();
+    refreshProgramDetailsExerciseSets(active.selectedProgram.id, active.exercise.id);
   }
 }
 function attachSetReorderLongPress({ setRow, selectedProgram, exercise }) {
@@ -8569,7 +8607,11 @@ function attachSetSwipeDelete({ setRow, selectedProgram, exercise, groupStart, g
             queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, {
                 errorMessage: 'Не удалось сохранить изменения тренировки'
             });
-            render();
+            if (exercise.sets.length === 0) {
+                render();
+            } else {
+                refreshProgramDetailsExerciseSets(selectedProgram.id, exercise.id);
+            }
         });
     });
 
@@ -8702,6 +8744,237 @@ function enableSwipeDone(setRow, setsArg, options = {}) {
 // =================================================================
 // 🌟 ФУНКЦИЯ: Отображение деталей программы с упражнениями (исправлено)
 // =================================================================
+function createProgramDetailsSummarySetsContainer(exercise, isExpanded) {
+    const summarySetsContainer = createElement('div', `summary-sets-container ${!isExpanded ? 'visible' : ''}`);
+    if (!Array.isArray(exercise?.sets) || !exercise.sets.length) return summarySetsContainer;
+
+    let si = 0;
+    while (si < exercise.sets.length) {
+        if (exercise.sets[si].continuation) {
+            si++;
+            continue;
+        }
+        const [gs, ge] = __getDropSetGroupBounds(exercise, si);
+        const groupSlice = exercise.sets.slice(gs, ge + 1);
+        const nonEmptyParts = groupSlice.filter((st) => (st.weight && st.weight.trim() !== '') || (st.reps && st.reps.trim() !== ''));
+        if (nonEmptyParts.length) {
+            const chipOrd = __getApproachOrdinalForSet(exercise.sets, gs);
+            const chipText = `${chipOrd}. ${nonEmptyParts.map((st) => `${st.weight || '0'} кг x ${st.reps || '0'} пов`).join(' · ')}`;
+            const isMainChip = groupSlice.some((st) => st.isMain);
+            const summarySpan = createElement('span', isMainChip ? 'main-set' : '', chipText);
+            summarySetsContainer.append(summarySpan);
+        }
+        si = ge + 1;
+    }
+
+    return summarySetsContainer;
+}
+
+function appendProgramDetailsSetRows(setsContainer, selectedProgram, exercise) {
+    if (!setsContainer || !selectedProgram || !exercise || !Array.isArray(exercise.sets)) return;
+
+    let setIndex = 0;
+    while (setIndex < exercise.sets.length) {
+        if (exercise.sets[setIndex].continuation) {
+            setIndex++;
+            continue;
+        }
+        const [gStart, gEnd] = __getDropSetGroupBounds(exercise, setIndex);
+        const groupSets = exercise.sets.slice(gStart, gEnd + 1);
+        const isDropGroup = groupSets.length > 1;
+        const headSet = groupSets[0];
+
+        const setRow = createElement('div', `set-row ${headSet.isMain ? 'main-set' : ''}${isDropGroup ? ' set-row--drop-group' : ''}`);
+        attachPressedClassEffect(setRow, 'set-row-pressed', {
+            activationDelayMs: 70,
+            cancelOnMove: true,
+            moveThreshold: 6
+        });
+        const approachOrd = __getApproachOrdinalForSet(exercise.sets, gStart);
+        setRow.dataset.approachKey = `${String(exercise.id)}:${gStart}`;
+        setRow.dataset.approachOrder = String(approachOrd);
+        if (groupSets.some((s) => s.done)) {
+            setRow.classList.add('done');
+        }
+
+        if (isDropGroup) {
+            const stack = createElement('div', 'set-display-stack');
+            groupSets.forEach((part, j) => {
+                const line = createElement(
+                    'div',
+                    j === 0
+                        ? 'set-display-line set-display-line--drop set-display-line--drop-root'
+                        : 'set-display-line set-display-line--drop'
+                );
+                const displayWeight = part.weight || '...';
+                const displayReps = part.reps || '...';
+                const fullHtml = __formatSetDisplayKgReps(displayWeight, displayReps);
+                const isLastInDrop = j === groupSets.length - 1;
+                const treeCell = createElement('span', 'set-display-line__tree');
+                treeCell.innerHTML = j === 0 ? __DROP_SET_TREE_ROOT_SVG : __dropSetTreeSvg(isLastInDrop);
+                const ordSpan = createElement(
+                    'span',
+                    j === 0 ? 'set-display-line__ord' : 'set-display-line__ord set-display-line__ord--phantom'
+                );
+                ordSpan.textContent = `${approachOrd}.`;
+                if (j !== 0) ordSpan.setAttribute('aria-hidden', 'true');
+                const text = createElement('span', 'set-display-line__text');
+                text.innerHTML = fullHtml;
+                line.append(treeCell, ordSpan, text);
+                stack.append(line);
+            });
+            setRow.append(createSetRowArrow(), stack);
+        } else {
+            const ordLabel = createElement('span', 'set-label', `${approachOrd}.`);
+            const setText = createElement('span', 'set-display');
+            const displayWeight = headSet.weight || '...';
+            const displayReps = headSet.reps || '...';
+            setText.innerHTML = __formatSetDisplayKgReps(displayWeight, displayReps);
+            setRow.append(createSetRowArrow(), ordLabel, setText);
+        }
+
+        setRow.addEventListener('click', (e) => {
+            if (setRow._preventClick) return;
+            e.stopPropagation();
+            openEditSetModal(selectedProgram.id, exercise.id, gStart, headSet);
+        });
+
+        const confirmSetBlock = createElement('div', 'set-row-confirm');
+        renderSetRowConfirmIcon(confirmSetBlock, false);
+        setRow.append(confirmSetBlock);
+
+        const swipeContent = attachSetSwipeDelete({
+            setRow,
+            selectedProgram,
+            exercise,
+            groupStart: gStart,
+            groupLength: gEnd - gStart + 1
+        });
+        enableSwipeDone(setRow, groupSets, {
+            programId: selectedProgram.id,
+            exercises: selectedProgram.exercises,
+            swipeContent
+        });
+        attachSetReorderLongPress({
+            setRow,
+            selectedProgram,
+            exercise
+        });
+
+        setsContainer.append(setRow);
+        setIndex = gEnd + 1;
+    }
+}
+
+function refreshProgramDetailsExerciseSets(programId, exerciseId) {
+    if (state.currentPage !== 'programDetails' || state.selectedProgramIdForDetails !== programId) {
+        render();
+        return;
+    }
+
+    const selectedProgram = state.programs.find((program) => program.id === programId);
+    const exercise = selectedProgram?.exercises?.find((item) => item.id === exerciseId);
+    if (!selectedProgram || !exercise) {
+        render();
+        return;
+    }
+
+    const content = document.getElementById('program-details-content');
+    const exerciseItem = content
+        ? [...content.querySelectorAll('.exercise-item')].find((item) => item.dataset.exId === String(exerciseId))
+        : null;
+    if (!exerciseItem) {
+        render();
+        return;
+    }
+
+    const isExpanded = state.expandedExerciseId === exercise.id;
+    const oldSummary = [...exerciseItem.children].find((item) => item.classList?.contains('summary-sets-container'));
+    const newSummary = createProgramDetailsSummarySetsContainer(exercise, isExpanded);
+    if (oldSummary) {
+        oldSummary.replaceWith(newSummary);
+    } else {
+        const setsContainerForInsert = [...exerciseItem.children].find((item) => item.classList?.contains('sets-container'));
+        exerciseItem.insertBefore(newSummary, setsContainerForInsert || null);
+    }
+
+    const setsContainer = [...exerciseItem.children].find((item) => item.classList?.contains('sets-container'));
+    if (!setsContainer) {
+        render();
+        return;
+    }
+
+    [...setsContainer.children]
+        .filter((child) => child.classList?.contains('set-row'))
+        .forEach((child) => child.remove());
+
+    const firstStaticChild = [...setsContainer.children]
+        .find((child) => !child.classList?.contains('set-reorder-placeholder'));
+    const rowsFragment = document.createDocumentFragment();
+    appendProgramDetailsSetRows(rowsFragment, selectedProgram, exercise);
+    setsContainer.insertBefore(rowsFragment, firstStaticChild || null);
+}
+
+function getProgramDetailsMediaPreserveKey(element) {
+    if (!(element instanceof HTMLElement)) return '';
+    const url = String(element.dataset.offlineMediaUrl || '').trim();
+    if (!url) return '';
+    return [
+        element.tagName,
+        String(element.dataset.offlineMediaType || ''),
+        url,
+        String(element.className || '')
+    ].join('|');
+}
+
+function collectProgramDetailsMediaNodesForPreserve() {
+    const content = document.getElementById('program-details-content');
+    const mediaMap = new Map();
+    if (!content) return mediaMap;
+
+    content.querySelectorAll('img[data-offline-media-url], video[data-offline-media-url]').forEach((element) => {
+        const key = getProgramDetailsMediaPreserveKey(element);
+        if (!key) return;
+        const list = mediaMap.get(key) || [];
+        list.push(element);
+        mediaMap.set(key, list);
+    });
+
+    return mediaMap;
+}
+
+function restoreProgramDetailsMediaNodes(mediaMap) {
+    if (!(mediaMap instanceof Map) || mediaMap.size === 0) return;
+    const content = document.getElementById('program-details-content');
+    if (!content) return;
+
+    content.querySelectorAll('img[data-offline-media-url], video[data-offline-media-url]').forEach((element) => {
+        const key = getProgramDetailsMediaPreserveKey(element);
+        const list = key ? mediaMap.get(key) : null;
+        const preserved = Array.isArray(list) ? list.shift() : null;
+        if (!preserved || preserved === element || preserved.tagName !== element.tagName) return;
+
+        preserved.className = element.className;
+        preserved.style.cssText = element.style.cssText;
+        preserved.dataset.offlineMediaUrl = element.dataset.offlineMediaUrl || '';
+        preserved.dataset.offlineMediaType = element.dataset.offlineMediaType || '';
+        if (element instanceof HTMLImageElement && preserved instanceof HTMLImageElement) {
+            preserved.alt = element.alt || preserved.alt || '';
+        }
+        element.replaceWith(preserved);
+    });
+}
+
+function renderProgramDetailsPreservingMedia() {
+    if (state.currentPage !== 'programDetails') {
+        render();
+        return;
+    }
+    const mediaMap = collectProgramDetailsMediaNodesForPreserve();
+    render();
+    restoreProgramDetailsMediaNodes(mediaMap);
+}
+
 function renderProgramDetailsPage() {
 
 
@@ -8750,7 +9023,7 @@ exerciseHeader.addEventListener('click', () => {
     state.expandedExerciseId =
         state.expandedExerciseId === exercise.id ? null : exercise.id;
 
-    render();
+    renderProgramDetailsPreservingMedia();
 });
 
 
@@ -9008,6 +9281,39 @@ exerciseHeader.addEventListener('click', () => {
             addSetBtn.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 14 14"><title>Add-1-solid SVG Icon</title><path fill="currentColor" fill-rule="evenodd" d="M8 1a1 1 0 0 0-2 0v5H1a1 1 0 0 0 0 2h5v5a1 1 0 1 0 2 0V8h5a1 1 0 1 0 0-2H8z" clip-rule="evenodd"></path></svg><span>добавить подход</span>';
 
             addSetBtn.addEventListener('click', (e) => {
+                e.stopImmediatePropagation();
+                e.stopPropagation();
+                const currentExercise = selectedProgram.exercises.find(ex => ex.id === exercise.id);
+                if (!currentExercise) return;
+                currentExercise.sets = currentExercise.sets || [];
+
+                const queueAndRefresh = () => {
+                    queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, { errorMessage: 'Не удалось сохранить изменения тренировки' });
+                    refreshProgramDetailsExerciseSets(selectedProgram.id, currentExercise.id);
+                };
+
+                if (currentExercise.sets.length === 0) {
+                    currentExercise.sets.push({ weight: '', reps: '', isMain: false });
+                    queueAndRefresh();
+                    return;
+                }
+
+                openDuplicateSetModal('Дублировать предыдущий подход?', async () => {
+                    const lastSet = currentExercise.sets[currentExercise.sets.length - 1];
+                    currentExercise.sets.push({
+                        weight: lastSet.weight || '',
+                        reps: lastSet.reps || '',
+                        isMain: lastSet.isMain || false,
+                        continuation: false
+                    });
+                    queueAndRefresh();
+                }, async () => {
+                    currentExercise.sets.push({ weight: '', reps: '', isMain: false });
+                    queueAndRefresh();
+                });
+            }, { capture: true });
+
+            addSetBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
                 const currentExercise = selectedProgram.exercises.find(ex => ex.id === exercise.id);
                 currentExercise.sets = currentExercise.sets || [];
@@ -9029,7 +9335,7 @@ exerciseHeader.addEventListener('click', () => {
                         continuation: false
                     });
                     queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, { errorMessage: 'Не удалось сохранить изменения тренировки' });
-                    render();
+                    refreshProgramDetailsExerciseSets(selectedProgram.id, currentExercise.id);
                 }, async () => {
                     currentExercise.sets.push({ weight: '', reps: '', isMain: false });
                     queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, { errorMessage: 'Не удалось сохранить изменения тренировки' });
@@ -13290,7 +13596,7 @@ function attachCycleDataListeners() {
                 state.reports = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
                 const reportMediaUrls = collectReportMediaUrls(state.reports);
                 if (reportMediaUrls.length > 0 && getAppNetworkStatus().online !== false) {
-                    void preloadOfflineMediaUrls(reportMediaUrls, { concurrency: 3 }).catch((error) => {
+                    void preloadOfflineMediaUrls(reportMediaUrls, { concurrency: 3, warmObjectUrl: true }).catch((error) => {
                         console.warn('[reports] media cache preload failed:', error);
                     });
                 }
@@ -13380,9 +13686,16 @@ function setupDynamicListeners() {
 // универсальную функция подтверждения удаления
 // -----------------------------------------------------------
 
-export function openConfirmModal(message, onConfirm) {
-    const modal = createElement('div', 'modal-overlay');
+export function openConfirmModal(message, onConfirm, options = {}) {
+    const extraClass = String(options?.overlayClass || options?.className || '').trim();
+    const modal = createElement('div', `modal-overlay ${extraClass}`.trim());
+    if (options?.zIndex != null) {
+        modal.style.zIndex = String(options.zIndex);
+    }
     const modalContent = createElement('div', 'modal-content modal-compact');
+    if (options?.contentZIndex != null) {
+        modalContent.style.zIndex = String(options.contentZIndex);
+    }
     modalContent.innerHTML = `
         <p>${message}</p>
         <div class="modal-controls">

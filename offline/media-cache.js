@@ -105,6 +105,26 @@ function revokeCachedObjectUrl(url) {
     mediaObjectUrlCache.delete(normalized);
 }
 
+function rememberCachedObjectUrl(url, blob, options = {}) {
+    const normalized = normalizeCacheUrl(url);
+    if (!normalized || !(blob instanceof Blob)) return null;
+    if (options.replace !== true && mediaObjectUrlCache.has(normalized)) {
+        return mediaObjectUrlCache.get(normalized);
+    }
+
+    revokeCachedObjectUrl(normalized);
+    const objectUrl = URL.createObjectURL(blob);
+    mediaObjectUrlCache.set(normalized, objectUrl);
+    return objectUrl;
+}
+
+export function getCachedMediaObjectUrlSync(url) {
+    const normalized = normalizeCacheUrl(url);
+    if (!normalized) return null;
+    if (/^(blob:|data:)/i.test(normalized)) return normalized;
+    return mediaObjectUrlCache.get(normalized) || null;
+}
+
 async function isFilesystemCacheAvailable() {
     if (filesystemCacheAvailablePromise) return filesystemCacheAvailablePromise;
 
@@ -311,7 +331,11 @@ async function writeMediaBlobToCache(url, blob, options = {}) {
                 await deleteFilesystemMediaBlob(filePath);
                 return { ok: false, skipped: 'index-unavailable' };
             }
-            revokeCachedObjectUrl(normalized);
+            if (options.warmObjectUrl === true) {
+                rememberCachedObjectUrl(normalized, blob, { replace: true });
+            } else {
+                revokeCachedObjectUrl(normalized);
+            }
             return {
                 ok: true,
                 cached: true,
@@ -335,7 +359,11 @@ async function writeMediaBlobToCache(url, blob, options = {}) {
     if (!indexed) {
         return { ok: false, skipped: 'index-unavailable' };
     }
-    revokeCachedObjectUrl(normalized);
+    if (options.warmObjectUrl === true) {
+        rememberCachedObjectUrl(normalized, blob, { replace: true });
+    } else {
+        revokeCachedObjectUrl(normalized);
+    }
 
     return {
         ok: true,
@@ -359,9 +387,7 @@ export async function getCachedMediaObjectUrl(url) {
     const blob = await readCachedMediaBlob(record);
     if (!blob) return null;
 
-    const objectUrl = URL.createObjectURL(blob);
-    mediaObjectUrlCache.set(normalized, objectUrl);
-    return objectUrl;
+    return rememberCachedObjectUrl(normalized, blob);
 }
 
 export async function cacheMediaBlobForUrl(url, blob, options = {}) {
@@ -378,6 +404,9 @@ export async function cacheRemoteMediaUrl(url, options = {}) {
         const existing = await readCachedMediaRecord(normalized);
         const cachedBlob = await readCachedMediaBlob(existing);
         if (cachedBlob) {
+            if (options.warmObjectUrl === true && !mediaObjectUrlCache.has(normalized)) {
+                rememberCachedObjectUrl(normalized, cachedBlob);
+            }
             return {
                 ok: true,
                 cached: true,
@@ -408,7 +437,8 @@ export async function cacheRemoteMediaUrl(url, options = {}) {
     }
 
     return writeMediaBlobToCache(normalized, blob, {
-        contentType: String(blob.type || response.headers.get('content-type') || '').trim()
+        contentType: String(blob.type || response.headers.get('content-type') || '').trim(),
+        warmObjectUrl: options.warmObjectUrl === true
     });
 }
 

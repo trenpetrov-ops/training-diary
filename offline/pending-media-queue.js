@@ -244,6 +244,12 @@ export async function getPendingMediaObjectUrl(idOrUrl) {
     return objectUrl;
 }
 
+export function getPendingMediaObjectUrlSync(idOrUrl) {
+    const pendingUrl = createPendingMediaUrl(idOrUrl);
+    if (!pendingUrl) return null;
+    return pendingMediaObjectUrlCache.get(pendingUrl) || null;
+}
+
 export function releasePendingMediaObjectUrls() {
     Array.from(pendingMediaObjectUrlCache.keys()).forEach((key) => revokePendingMediaObjectUrl(key));
 }

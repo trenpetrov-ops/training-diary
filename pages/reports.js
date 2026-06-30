@@ -33,6 +33,16 @@ function isLocalPendingReportPhotoUrl(url) {
     return normalizeReportPhotoUrl(url).startsWith('local-media://');
 }
 
+function isReportPhotoUploading(photo) {
+    return Boolean(photo?.__uploading);
+}
+
+function getReadyReportPhotos(photos = []) {
+    return (Array.isArray(photos) ? photos : [])
+        .filter((photo) => !isReportPhotoUploading(photo) && normalizeReportPhotoUrl(photo?.url))
+        .map((photo) => ({ ...photo }));
+}
+
 function cleanupReportPhotoUrl(url) {
     const normalizedUrl = normalizeReportPhotoUrl(url);
     if (!normalizedUrl) return;
@@ -867,7 +877,7 @@ function renderReportFormPage() {
             name: String(metric?.name || '').trim(),
             value: String(metric?.value || '').trim()
         })),
-        photos: draft.photos.map(photo => ({
+        photos: getReadyReportPhotos(draft.photos).map(photo => ({
             url: normalizeReportPhotoUrl(photo?.url),
             name: String(photo?.name || '')
         })),
@@ -880,14 +890,16 @@ function renderReportFormPage() {
             name: String(metric?.name || '').trim(),
             value: String(metric?.value || '').trim()
         })),
-        photos: draft.photos.map(photo => ({
+        photos: getReadyReportPhotos(draft.photos).map(photo => ({
             url: normalizeReportPhotoUrl(photo?.url),
             name: String(photo?.name || '')
         })),
         comment: String(commentInput.value || '')
     });
 
-    activeReportFormIsValid = () => !isSavingReportForm && String(weightInput.value || '').trim() !== '';
+    activeReportFormIsValid = () => !isSavingReportForm
+        && String(weightInput.value || '').trim() !== ''
+        && !(Array.isArray(draft.photos) ? draft.photos : []).some(isReportPhotoUploading);
     activeReportFormIsDirty = () => getCurrentFormSnapshot() !== initialFormSnapshot;
     activeReportFormSubmit = async () => {
         if (!activeReportFormIsValid()) return;
@@ -908,7 +920,7 @@ function renderReportFormPage() {
             date: draft.date || getTodayDateString(),
             comment: commentInput.value.trim(),
             metrics: finalMetrics,
-            photos: draft.photos,
+            photos: getReadyReportPhotos(draft.photos),
             metricTemplate: finalMetrics.map(metric => ({ name: metric.name }))
         };
 
@@ -1250,7 +1262,7 @@ function removeReportPhotoWithConfirm(report, photoIndex, afterDelete = null) {
         cleanupReportPhotoUrl(url);
         if (typeof afterDelete === 'function') afterDelete();
         render();
-    });
+    }, { overlayClass: 'modal-overlay--above-report-photo-viewer' });
 }
 
 function openReportDetailsModal(report) {
@@ -2438,7 +2450,7 @@ function renderPhotoControls(photos, container, reportId, options = {}) {
             options.onChange?.();
             if (typeof afterDelete === 'function') afterDelete();
             renderPhotoControls(photos, container, reportId, options);
-        });
+        }, { overlayClass: 'modal-overlay--above-report-photo-viewer' });
     };
 
     const syncVisiblePhotoNumbers = (draggedItem = null) => {
@@ -2461,13 +2473,24 @@ function renderPhotoControls(photos, container, reportId, options = {}) {
     };
 
     photos.forEach((photo, index) => {
-        if (typeof photo?.url !== 'string') return;
-        const item = createElement('div', 'report-form-photo-item');
+        const isUploading = isReportPhotoUploading(photo);
+        if (!isUploading && typeof photo?.url !== 'string') return;
+        const item = createElement('div', `report-form-photo-item${isUploading ? ' report-form-photo-item--uploading' : ''}`);
         item.dataset.originalIndex = String(index);
-        const preview = createElement('div', 'photo-preview-item');
-        applyOfflineMediaBackground(preview, photo.url);
+        const preview = createElement('div', `photo-preview-item${isUploading ? ' photo-preview-item--uploading' : ''}`);
+        if (isUploading) {
+            preview.append(createElement('span', 'report-photo-upload-loader'));
+        } else {
+            applyOfflineMediaBackground(preview, photo.url);
+        }
         preview.title = 'Нажмите для увеличения';
         const label = createElement('div', 'report-form-photo-label', `Фото ${index + 1}`);
+
+        if (isUploading) {
+            item.append(preview, label);
+            previewContainer.append(item);
+            return;
+        }
 
         let pressTimer = 0;
         let dragging = false;
@@ -2729,22 +2752,52 @@ function renderPhotoControls(photos, container, reportId, options = {}) {
     });
 
     const handleReportPhotoFiles = async (files = []) => {
-        for (const file of files) {
+        const selectedFiles = Array.from(files || []).filter(Boolean);
+        if (!selectedFiles.length) return;
+
+        const pendingUploads = selectedFiles.map((file) => ({
+            file,
+            photo: {
+                __uploading: true,
+                __tempId: typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+                    ? crypto.randomUUID()
+                    : `report-photo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                name: file.name || `Фото ${photos.length + 1}`
+            }
+        }));
+
+        photos.push(...pendingUploads.map((item) => item.photo));
+        options.onChange?.();
+        renderPhotoControls(photos, container, reportId, options);
+
+        for (const { file, photo: pendingPhoto } of pendingUploads) {
             try {
                 const permanentUrl = await uploadUserMediaFileOrQueueWithProgress(file, 'reports', (pct) => {
                     if (pct >= 99) showToast(file.name + ': почти готово...');
                 });
 
+                const pendingIndex = photos.findIndex((photo) => photo?.__tempId === pendingPhoto.__tempId);
                 if (typeof permanentUrl !== 'string') {
                     console.error('Invalid report media URL:', permanentUrl);
                     showToast('Некорректный URL для ' + file.name, 'error');
+                    if (pendingIndex >= 0) photos.splice(pendingIndex, 1);
                     continue;
                 }
 
-                photos.push({ url: permanentUrl, name: `Фото ${photos.length + 1}` });
+                const readyPhoto = { url: permanentUrl, name: `Фото ${Math.max(0, pendingIndex) + 1}` };
+                if (pendingIndex >= 0) {
+                    photos.splice(pendingIndex, 1, readyPhoto);
+                } else {
+                    photos.push(readyPhoto);
+                }
                 showToast(permanentUrl.startsWith('local-media://') ? 'Фото сохранено на устройстве и будет загружено, когда появится интернет.' : ('Фото ' + file.name + ' загружено.'));
+                options.onChange?.();
+                renderPhotoControls(photos, container, reportId, options);
+                continue;
             } catch (error) {
                 console.error(error);
+                const pendingIndex = photos.findIndex((photo) => photo?.__tempId === pendingPhoto.__tempId);
+                if (pendingIndex >= 0) photos.splice(pendingIndex, 1);
                 showToast('Ошибка загрузки: ' + file.name, 'error');
             }
         }
