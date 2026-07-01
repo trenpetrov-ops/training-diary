@@ -100,7 +100,8 @@ import {
     deleteCachedMediaUrl,
     getCachedMediaObjectUrl,
     getCachedMediaObjectUrlSync,
-    preloadMediaUrls as preloadOfflineMediaUrls
+    preloadMediaUrls as preloadOfflineMediaUrls,
+    warmCachedMediaUrls as warmOfflineMediaUrls
 } from './offline/media-cache.js';
 import {
     attachPendingMediaTarget,
@@ -460,6 +461,9 @@ let pendingMediaUploadFlushPromise = null;
 let pendingStorageDeleteFlushPromise = null;
 const cyclePreloadInFlight = new Map();
 const cyclePreloadCompletedAt = new Map();
+const localMediaWarmInFlight = new Set();
+const localMediaWarmCompletedAt = new Map();
+const LOCAL_MEDIA_WARM_TTL_MS = 30_000;
 
 const EXCLUSIVE_SESSION_TAKEOVER_TITLE = 'Аккаунт уже открыт на другом устройстве';
 const EXCLUSIVE_SESSION_SIGNED_OUT_MESSAGE = 'Вход выполнен на другом устройстве. Это устройство вышло из аккаунта, чтобы уменьшить риск перезаписи данных.';
@@ -2706,6 +2710,32 @@ function getCyclePreloadKey(cycleRef = getCycleDocRef()) {
     return String(cycleRef.path).trim();
 }
 
+function warmMediaUrlsFromLocalCache(urls = [], reason = 'media') {
+    const normalizedUrls = Array.from(new Set(
+        (Array.isArray(urls) ? urls : [])
+            .map((url) => String(url || '').trim())
+            .filter((url) => /^https?:\/\//i.test(url))
+    ));
+    if (!normalizedUrls.length) return;
+
+    const key = `${reason}|${normalizedUrls.length}|${normalizedUrls.join('|')}`;
+    const now = Date.now();
+    if (localMediaWarmInFlight.has(key)) return;
+    if (now - Number(localMediaWarmCompletedAt.get(key) || 0) < LOCAL_MEDIA_WARM_TTL_MS) return;
+
+    localMediaWarmInFlight.add(key);
+    void warmOfflineMediaUrls(normalizedUrls, { concurrency: 4 })
+        .then(() => {
+            localMediaWarmCompletedAt.set(key, Date.now());
+        })
+        .catch((error) => {
+            console.warn(`[media-cache] ${reason} local warm failed:`, error);
+        })
+        .finally(() => {
+            localMediaWarmInFlight.delete(key);
+        });
+}
+
 function collectProgramMediaUrls(programs = []) {
     const urls = [];
     (Array.isArray(programs) ? programs : []).forEach((program) => {
@@ -2723,6 +2753,11 @@ function collectProgramMediaUrls(programs = []) {
         });
     });
     return urls;
+}
+
+function warmProgramMediaFromLocalCache(programs = [], reason = 'programs') {
+    const urls = collectProgramMediaUrls(programs);
+    warmMediaUrlsFromLocalCache(urls, reason);
 }
 
 function collectReportMediaUrls(reports = []) {
@@ -2751,6 +2786,11 @@ function collectMealMediaUrls(mealDocs = []) {
         });
     });
     return urls;
+}
+
+function warmReportMediaFromLocalCache(reports = [], reason = 'reports') {
+    const urls = collectReportMediaUrls(reports);
+    warmMediaUrlsFromLocalCache(urls, reason);
 }
 
 function journalRecordBelongsToCycle(record = {}, cycle = {}) {
@@ -2787,6 +2827,11 @@ function collectJournalMediaUrls(records = []) {
         });
     });
     return urls;
+}
+
+function warmJournalMediaFromLocalCache(records = [], reason = 'journal') {
+    const urls = collectJournalMediaUrls(records);
+    warmMediaUrlsFromLocalCache(urls, reason);
 }
 
 async function preloadSelectedCycleOfflineBundle(cycle = state.cycles?.find((item) => item.id === state.selectedCycleId), options = {}) {
@@ -5474,6 +5519,9 @@ async function prepareUserMediaFileForUpload(file) {
 
 const offlineMediaSourceBindings = new WeakMap();
 const offlineMediaCacheInFlight = new Set();
+const offlineMediaDisplayUrlMemoryCache = new Map();
+const PROGRAM_DETAILS_DETACHED_MEDIA_LIMIT = 80;
+const programDetailsDetachedMediaNodes = new Map();
 
 function normalizeRemoteMediaCacheUrl(url) {
     const normalized = String(url || '').trim();
@@ -5530,7 +5578,7 @@ function getSynchronousOfflineMediaDisplayUrl(url) {
     if (isPendingMediaUrl(normalized)) {
         return getPendingMediaObjectUrlSync(normalized) || '';
     }
-    return getCachedMediaObjectUrlSync(normalized) || '';
+    return getCachedMediaObjectUrlSync(normalized) || offlineMediaDisplayUrlMemoryCache.get(normalized) || '';
 }
 
 export function applyOfflineMediaSource(element, url, type = 'photo') {
@@ -5545,6 +5593,7 @@ export function applyOfflineMediaSource(element, url, type = 'photo') {
 
     const assignSource = (sourceUrl) => {
         if (offlineMediaSourceBindings.get(element) !== token || !sourceUrl) return;
+        offlineMediaDisplayUrlMemoryCache.set(normalized, sourceUrl);
         if (element.src !== sourceUrl) {
             element.src = sourceUrl;
             if (type === 'video' && typeof element.load === 'function') {
@@ -5571,6 +5620,7 @@ export function applyOfflineMediaBackground(element, url) {
 
     const assignBackground = (sourceUrl) => {
         if (offlineMediaSourceBindings.get(element) !== token || !sourceUrl) return;
+        offlineMediaDisplayUrlMemoryCache.set(normalized, sourceUrl);
         element.style.backgroundImage = `url(${sourceUrl})`;
     };
 
@@ -8919,12 +8969,53 @@ function getProgramDetailsMediaPreserveKey(element) {
     if (!(element instanceof HTMLElement)) return '';
     const url = String(element.dataset.offlineMediaUrl || '').trim();
     if (!url) return '';
+    const exerciseId = element.closest('.exercise-item')?.dataset?.exId || 'training';
     return [
+        String(state.selectedProgramIdForDetails || ''),
+        exerciseId,
         element.tagName,
         String(element.dataset.offlineMediaType || ''),
         url,
         String(element.className || '')
     ].join('|');
+}
+
+function takeProgramDetailsPreservedMediaNode(key, renderMap) {
+    const renderList = key && renderMap instanceof Map ? renderMap.get(key) : null;
+    if (Array.isArray(renderList) && renderList.length) {
+        return renderList.shift();
+    }
+
+    const detachedList = key ? programDetailsDetachedMediaNodes.get(key) : null;
+    if (Array.isArray(detachedList) && detachedList.length) {
+        const node = detachedList.shift();
+        if (detachedList.length === 0) {
+            programDetailsDetachedMediaNodes.delete(key);
+        }
+        return node;
+    }
+
+    return null;
+}
+
+function rememberProgramDetailsDetachedMediaNodes(mediaMap) {
+    if (!(mediaMap instanceof Map) || mediaMap.size === 0) return;
+
+    mediaMap.forEach((list, key) => {
+        if (!Array.isArray(list) || !key) return;
+        list.forEach((node) => {
+            if (!(node instanceof HTMLElement) || node.isConnected) return;
+            const stored = programDetailsDetachedMediaNodes.get(key) || [];
+            stored.push(node);
+            programDetailsDetachedMediaNodes.set(key, stored);
+        });
+    });
+
+    while (programDetailsDetachedMediaNodes.size > PROGRAM_DETAILS_DETACHED_MEDIA_LIMIT) {
+        const firstKey = programDetailsDetachedMediaNodes.keys().next().value;
+        if (!firstKey) break;
+        programDetailsDetachedMediaNodes.delete(firstKey);
+    }
 }
 
 function collectProgramDetailsMediaNodesForPreserve() {
@@ -8944,14 +9035,12 @@ function collectProgramDetailsMediaNodesForPreserve() {
 }
 
 function restoreProgramDetailsMediaNodes(mediaMap) {
-    if (!(mediaMap instanceof Map) || mediaMap.size === 0) return;
     const content = document.getElementById('program-details-content');
     if (!content) return;
 
     content.querySelectorAll('img[data-offline-media-url], video[data-offline-media-url]').forEach((element) => {
         const key = getProgramDetailsMediaPreserveKey(element);
-        const list = key ? mediaMap.get(key) : null;
-        const preserved = Array.isArray(list) ? list.shift() : null;
+        const preserved = takeProgramDetailsPreservedMediaNode(key, mediaMap);
         if (!preserved || preserved === element || preserved.tagName !== element.tagName) return;
 
         preserved.className = element.className;
@@ -8963,6 +9052,8 @@ function restoreProgramDetailsMediaNodes(mediaMap) {
         }
         element.replaceWith(preserved);
     });
+
+    rememberProgramDetailsDetachedMediaNodes(mediaMap);
 }
 
 function renderProgramDetailsPreservingMedia() {
@@ -8990,6 +9081,8 @@ function renderProgramDetailsPage() {
         render();
         return;
     }
+
+    warmProgramMediaFromLocalCache([selectedProgram], 'program-details');
 
     const contentContainer = createElement('div', 'program-details-page');
     contentContainer.id = 'program-details-content';
@@ -13511,6 +13604,7 @@ function attachCycleDataListeners() {
                 ? nextPrograms.sort((a, b) => (a.order ?? Number.POSITIVE_INFINITY) - (b.order ?? Number.POSITIVE_INFINITY))
                 : nextPrograms;
             state.isProgramsLoading = false;
+            warmProgramMediaFromLocalCache(state.programs, 'programs-listener');
             if (['programsInCycle', 'programDetails', 'supplements', 'journal', 'meal', 'reports'].includes(state.currentPage)) render();
         });
     } else {
@@ -13521,6 +13615,13 @@ function attachCycleDataListeners() {
     if (journalRef) {
         journalUnsubscribe = onSnapshot(journalRef, (snapshot) => {
             state.journal = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+            const selectedCycle = state.cycles?.find((cycle) => cycle.id === state.selectedCycleId);
+            if (selectedCycle) {
+                warmJournalMediaFromLocalCache(
+                    state.journal.filter((record) => journalRecordBelongsToCycle(record, selectedCycle)),
+                    'journal-listener'
+                );
+            }
 
             if (state.currentMode === 'personal' && state.selectedClientId && state.journal.length > 0 && !state.selectedCycleId) {
                 const linked = getActiveLinkedClientUid();
@@ -13595,6 +13696,7 @@ function attachCycleDataListeners() {
             reportsUnsubscribe = onSnapshot(reportsRef, (snapshot) => {
                 state.reports = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
                 const reportMediaUrls = collectReportMediaUrls(state.reports);
+                warmReportMediaFromLocalCache(state.reports, 'reports-listener');
                 if (reportMediaUrls.length > 0 && getAppNetworkStatus().online !== false) {
                     void preloadOfflineMediaUrls(reportMediaUrls, { concurrency: 3, warmObjectUrl: true }).catch((error) => {
                         console.warn('[reports] media cache preload failed:', error);

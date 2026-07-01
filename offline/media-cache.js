@@ -1,12 +1,16 @@
+import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 
 const MEDIA_CACHE_DB_NAME = 'training-diary-media-cache-v1';
 const MEDIA_CACHE_STORE_NAME = 'mediaFiles';
 const MEDIA_CACHE_DIR = 'media-cache';
+const MEDIA_CACHE_FAST_INDEX_KEY = 'trainingDiary:mediaCacheFastIndex:v1';
+const MEDIA_CACHE_FAST_INDEX_LIMIT = 1500;
 
 const mediaObjectUrlCache = new Map();
 let mediaCacheDbPromise = null;
 let filesystemCacheAvailablePromise = null;
+let mediaFastIndexMemory = null;
 
 function canUseIndexDb() {
     return typeof indexedDB !== 'undefined';
@@ -22,6 +26,82 @@ function normalizeCacheUrl(url) {
     if (/^(blob:|data:)/i.test(normalized)) return normalized;
     if (!/^https?:\/\//i.test(normalized)) return '';
     return normalized;
+}
+
+function readMediaFastIndex() {
+    if (mediaFastIndexMemory && typeof mediaFastIndexMemory === 'object') {
+        return mediaFastIndexMemory;
+    }
+
+    if (typeof localStorage === 'undefined') {
+        mediaFastIndexMemory = {};
+        return mediaFastIndexMemory;
+    }
+
+    try {
+        const parsed = JSON.parse(localStorage.getItem(MEDIA_CACHE_FAST_INDEX_KEY) || '{}');
+        mediaFastIndexMemory = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch (_) {
+        mediaFastIndexMemory = {};
+    }
+
+    return mediaFastIndexMemory;
+}
+
+function writeMediaFastIndex(index) {
+    const source = index && typeof index === 'object' && !Array.isArray(index) ? index : {};
+    const entries = Object.entries(source)
+        .filter(([url, entry]) => normalizeCacheUrl(url) && entry && typeof entry === 'object')
+        .sort((a, b) => Number(b[1]?.updatedAt || 0) - Number(a[1]?.updatedAt || 0))
+        .slice(0, MEDIA_CACHE_FAST_INDEX_LIMIT);
+
+    mediaFastIndexMemory = Object.fromEntries(entries);
+
+    if (typeof localStorage === 'undefined') return;
+
+    try {
+        localStorage.setItem(MEDIA_CACHE_FAST_INDEX_KEY, JSON.stringify(mediaFastIndexMemory));
+    } catch (_) {}
+}
+
+function setMediaFastIndexEntry(url, entry = {}) {
+    const normalized = normalizeCacheUrl(url);
+    if (!normalized || /^(blob:|data:)/i.test(normalized)) return;
+
+    const webPath = String(entry.webPath || '').trim();
+    const filePath = String(entry.filePath || '').trim();
+    if (!webPath && !filePath) return;
+
+    const index = readMediaFastIndex();
+    index[normalized] = {
+        url: normalized,
+        storage: String(entry.storage || 'filesystem'),
+        filePath,
+        webPath,
+        size: Number(entry.size || 0),
+        contentType: String(entry.contentType || ''),
+        updatedAt: Number(entry.updatedAt || Date.now())
+    };
+    writeMediaFastIndex(index);
+}
+
+function deleteMediaFastIndexEntry(url) {
+    const normalized = normalizeCacheUrl(url);
+    if (!normalized) return;
+
+    const index = readMediaFastIndex();
+    if (!Object.prototype.hasOwnProperty.call(index, normalized)) return;
+    delete index[normalized];
+    writeMediaFastIndex(index);
+}
+
+function getMediaFastIndexEntry(url) {
+    const normalized = normalizeCacheUrl(url);
+    if (!normalized || /^(blob:|data:)/i.test(normalized)) return null;
+
+    const entry = readMediaFastIndex()[normalized];
+    if (!entry || typeof entry !== 'object') return null;
+    return entry;
 }
 
 function wrapRequest(request) {
@@ -98,11 +178,26 @@ function revokeCachedObjectUrl(url) {
     const cached = mediaObjectUrlCache.get(normalized);
     if (!cached) return;
 
-    try {
-        URL.revokeObjectURL(cached);
-    } catch (_) {}
+    if (String(cached || '').startsWith('blob:')) {
+        try {
+            URL.revokeObjectURL(cached);
+        } catch (_) {}
+    }
 
     mediaObjectUrlCache.delete(normalized);
+}
+
+function rememberCachedDisplayUrl(url, displayUrl, options = {}) {
+    const normalized = normalizeCacheUrl(url);
+    const source = String(displayUrl || '').trim();
+    if (!normalized || !source) return null;
+    if (options.replace !== true && mediaObjectUrlCache.has(normalized)) {
+        return mediaObjectUrlCache.get(normalized);
+    }
+
+    revokeCachedObjectUrl(normalized);
+    mediaObjectUrlCache.set(normalized, source);
+    return source;
 }
 
 function rememberCachedObjectUrl(url, blob, options = {}) {
@@ -122,7 +217,10 @@ export function getCachedMediaObjectUrlSync(url) {
     const normalized = normalizeCacheUrl(url);
     if (!normalized) return null;
     if (/^(blob:|data:)/i.test(normalized)) return normalized;
-    return mediaObjectUrlCache.get(normalized) || null;
+    const memoryUrl = mediaObjectUrlCache.get(normalized);
+    if (memoryUrl) return memoryUrl;
+    const fastEntry = getMediaFastIndexEntry(normalized);
+    return String(fastEntry?.webPath || '').trim() || null;
 }
 
 async function isFilesystemCacheAvailable() {
@@ -241,7 +339,49 @@ async function writeFilesystemMediaBlob(url, blob, contentType = '') {
         directory: Directory.Data,
         recursive: true
     });
-    return path;
+    return {
+        path,
+        webPath: await getFilesystemMediaWebPath(path).catch(() => '')
+    };
+}
+
+async function getFilesystemMediaWebPath(filePath) {
+    if (!filePath || !(await isFilesystemCacheAvailable())) {
+        return '';
+    }
+
+    const result = await Filesystem.getUri({
+        path: filePath,
+        directory: Directory.Data
+    });
+    const uri = String(result?.uri || '').trim();
+    if (!uri) return '';
+
+    try {
+        return Capacitor?.convertFileSrc ? Capacitor.convertFileSrc(uri) : uri;
+    } catch (_) {
+        return uri;
+    }
+}
+
+async function filesystemMediaExists(filePath) {
+    if (!filePath || !(await isFilesystemCacheAvailable())) {
+        return false;
+    }
+
+    if (!Filesystem?.stat) {
+        return true;
+    }
+
+    try {
+        await Filesystem.stat({
+            path: filePath,
+            directory: Directory.Data
+        });
+        return true;
+    } catch (_) {
+        return false;
+    }
 }
 
 async function readFilesystemMediaBlob(filePath, contentType = '') {
@@ -299,6 +439,44 @@ async function readCachedMediaBlob(record) {
     return null;
 }
 
+async function prepareFilesystemMediaRecord(record) {
+    if (!record?.filePath) return record || null;
+
+    const normalized = normalizeCacheUrl(record.url);
+    const fileExists = await filesystemMediaExists(record.filePath);
+    if (!fileExists) {
+        if (normalized) {
+            deleteMediaFastIndexEntry(normalized);
+            await deleteCachedMediaRecord(normalized).catch(() => false);
+            revokeCachedObjectUrl(normalized);
+        }
+        return null;
+    }
+
+    const webPath = String(record.webPath || '').trim()
+        || await getFilesystemMediaWebPath(record.filePath).catch(() => '');
+    const prepared = webPath && webPath !== record.webPath
+        ? { ...record, webPath }
+        : record;
+
+    if (normalized && webPath) {
+        if (prepared !== record) {
+            await writeCachedMediaRecord(prepared).catch(() => false);
+        }
+        setMediaFastIndexEntry(normalized, {
+            storage: 'filesystem',
+            filePath: prepared.filePath,
+            webPath,
+            size: prepared.size,
+            contentType: prepared.contentType,
+            updatedAt: prepared.updatedAt || Date.now()
+        });
+        rememberCachedDisplayUrl(normalized, webPath, { replace: true });
+    }
+
+    return prepared;
+}
+
 async function writeMediaBlobToCache(url, blob, options = {}) {
     const normalized = normalizeCacheUrl(url);
     if (!normalized || /^(blob:|data:)/i.test(normalized)) {
@@ -312,7 +490,9 @@ async function writeMediaBlobToCache(url, blob, options = {}) {
     const now = Date.now();
 
     try {
-        const filePath = await writeFilesystemMediaBlob(normalized, blob, contentType);
+        const filesystemEntry = await writeFilesystemMediaBlob(normalized, blob, contentType);
+        const filePath = String(filesystemEntry?.path || '').trim();
+        const webPath = String(filesystemEntry?.webPath || '').trim();
         if (filePath) {
             const previous = await readCachedMediaRecord(normalized);
             if (previous?.filePath && previous.filePath !== filePath) {
@@ -323,6 +503,7 @@ async function writeMediaBlobToCache(url, blob, options = {}) {
                 url: normalized,
                 storage: 'filesystem',
                 filePath,
+                webPath,
                 size: Number(blob.size || 0),
                 contentType,
                 updatedAt: now
@@ -331,7 +512,17 @@ async function writeMediaBlobToCache(url, blob, options = {}) {
                 await deleteFilesystemMediaBlob(filePath);
                 return { ok: false, skipped: 'index-unavailable' };
             }
-            if (options.warmObjectUrl === true) {
+            if (webPath) {
+                setMediaFastIndexEntry(normalized, {
+                    storage: 'filesystem',
+                    filePath,
+                    webPath,
+                    size: Number(blob.size || 0),
+                    contentType,
+                    updatedAt: now
+                });
+                rememberCachedDisplayUrl(normalized, webPath, { replace: true });
+            } else if (options.warmObjectUrl === true) {
                 rememberCachedObjectUrl(normalized, blob, { replace: true });
             } else {
                 revokeCachedObjectUrl(normalized);
@@ -341,7 +532,8 @@ async function writeMediaBlobToCache(url, blob, options = {}) {
                 cached: true,
                 storage: 'filesystem',
                 url: normalized,
-                size: Number(blob.size || 0)
+                size: Number(blob.size || 0),
+                webPath
             };
         }
     } catch (error) {
@@ -359,6 +551,7 @@ async function writeMediaBlobToCache(url, blob, options = {}) {
     if (!indexed) {
         return { ok: false, skipped: 'index-unavailable' };
     }
+    deleteMediaFastIndexEntry(normalized);
     if (options.warmObjectUrl === true) {
         rememberCachedObjectUrl(normalized, blob, { replace: true });
     } else {
@@ -383,7 +576,9 @@ export async function getCachedMediaObjectUrl(url) {
         return mediaObjectUrlCache.get(normalized);
     }
 
-    const record = await readCachedMediaRecord(normalized);
+    const record = await prepareFilesystemMediaRecord(await readCachedMediaRecord(normalized));
+    if (record?.webPath) return record.webPath;
+
     const blob = await readCachedMediaBlob(record);
     if (!blob) return null;
 
@@ -401,7 +596,17 @@ export async function cacheRemoteMediaUrl(url, options = {}) {
     }
 
     if (options.force !== true) {
-        const existing = await readCachedMediaRecord(normalized);
+        const existing = await prepareFilesystemMediaRecord(await readCachedMediaRecord(normalized));
+        if (existing?.webPath) {
+            return {
+                ok: true,
+                cached: true,
+                storage: existing.storage || 'filesystem',
+                url: normalized,
+                size: Number(existing.size || 0),
+                webPath: existing.webPath
+            };
+        }
         const cachedBlob = await readCachedMediaBlob(existing);
         if (cachedBlob) {
             if (options.warmObjectUrl === true && !mediaObjectUrlCache.has(normalized)) {
@@ -448,11 +653,51 @@ export async function deleteCachedMediaUrl(url) {
 
     const record = await readCachedMediaRecord(normalized);
     revokeCachedObjectUrl(normalized);
+    deleteMediaFastIndexEntry(normalized);
     await deleteCachedMediaRecord(normalized);
     if (record?.filePath) {
         await deleteFilesystemMediaBlob(record.filePath);
     }
     return true;
+}
+
+export async function warmCachedMediaUrls(urls = [], options = {}) {
+    const normalizedUrls = Array.from(new Set(
+        (Array.isArray(urls) ? urls : [])
+            .map((url) => normalizeCacheUrl(url))
+            .filter((url) => url && /^https?:\/\//i.test(url))
+    ));
+
+    if (!normalizedUrls.length) {
+        return { ok: true, total: 0, warmed: 0, missing: 0 };
+    }
+
+    const concurrency = Math.max(1, Math.min(6, Number(options.concurrency) || 4));
+    let cursor = 0;
+    let warmed = 0;
+    let missing = 0;
+
+    async function worker() {
+        while (cursor < normalizedUrls.length) {
+            const currentIndex = cursor;
+            cursor += 1;
+            const cachedUrl = await getCachedMediaObjectUrl(normalizedUrls[currentIndex]).catch(() => null);
+            if (cachedUrl) {
+                warmed += 1;
+            } else {
+                missing += 1;
+            }
+        }
+    }
+
+    await Promise.all(Array.from({ length: Math.min(concurrency, normalizedUrls.length) }, () => worker()));
+
+    return {
+        ok: missing === 0,
+        total: normalizedUrls.length,
+        warmed,
+        missing
+    };
 }
 
 export async function preloadMediaUrls(urls = [], options = {}) {
@@ -501,9 +746,11 @@ export async function preloadMediaUrls(urls = [], options = {}) {
 
 export function releaseMediaObjectUrls() {
     mediaObjectUrlCache.forEach((objectUrl) => {
-        try {
-            URL.revokeObjectURL(objectUrl);
-        } catch (_) {}
+        if (String(objectUrl || '').startsWith('blob:')) {
+            try {
+                URL.revokeObjectURL(objectUrl);
+            } catch (_) {}
+        }
     });
     mediaObjectUrlCache.clear();
 }
