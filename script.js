@@ -470,11 +470,9 @@ const LOCAL_MEDIA_WARM_TTL_MS = 30_000;
 const OFFLINE_MEDIA_DECODE_CACHE_LIMIT = 240;
 const offlineMediaDecodedImageCache = new Map();
 const offlineMediaDecodeInFlight = new Set();
-const MEDIA_PREVIEW_PAGE_PREPARE_TIMEOUT_MS = 3200;
-const MEDIA_PREVIEW_PAGE_PREPARE_MIN_MS = 320;
+const MEDIA_PREVIEW_PAGE_PREPARE_TIMEOUT_MS = 950;
 const mediaPreviewPagePrepareInFlight = new Map();
 const mediaPreviewPagePrepareCompleted = new Set();
-const mediaPreviewPagePrepareTimedOut = new Set();
 
 const EXCLUSIVE_SESSION_TAKEOVER_TITLE = 'Аккаунт уже открыт на другом устройстве';
 const EXCLUSIVE_SESSION_SIGNED_OUT_MESSAGE = 'Вход выполнен на другом устройстве. Это устройство вышло из аккаунта, чтобы уменьшить риск перезаписи данных.';
@@ -2802,7 +2800,6 @@ function getMediaPreviewPagePrepareKey(scope, ownerId, urls = []) {
     const normalizedUrls = Array.from(new Set(
         (Array.isArray(urls) ? urls : [])
             .map((url) => normalizeRemoteMediaCacheUrl(url))
-            .filter((url) => url && !isLikelyVideoMediaUrl(url))
             .filter(Boolean)
     )).sort();
     return [
@@ -2828,83 +2825,43 @@ function waitForMediaPreviewTimeout(ms = MEDIA_PREVIEW_PAGE_PREPARE_TIMEOUT_MS) 
     });
 }
 
-function waitForMediaPreviewMinimumDelay(startedAt) {
-    const elapsed = Date.now() - Number(startedAt || Date.now());
-    const remaining = MEDIA_PREVIEW_PAGE_PREPARE_MIN_MS - elapsed;
-    if (remaining <= 0) return Promise.resolve();
-    return waitForMediaPreviewTimeout(remaining);
-}
-
-function areMediaPreviewThumbnailsReady(urls = []) {
-    return (Array.isArray(urls) ? urls : [])
-        .every((url) => Boolean(getCachedMediaThumbnailUrlSync(url)));
-}
-
 function ensureMediaPreviewPagePrepared(key, urls = [], options = {}) {
     const normalizedUrls = Array.from(new Set(
         (Array.isArray(urls) ? urls : [])
             .map((url) => normalizeRemoteMediaCacheUrl(url))
-            .filter((url) => url && !isLikelyVideoMediaUrl(url))
             .filter(Boolean)
     ));
-    if (!key || normalizedUrls.length === 0) {
-        return true;
-    }
-
-    if (areMediaPreviewThumbnailsReady(normalizedUrls)) {
-        mediaPreviewPagePrepareCompleted.add(key);
-        mediaPreviewPagePrepareTimedOut.delete(key);
-        return true;
-    }
-
-    if (mediaPreviewPagePrepareCompleted.has(key) || mediaPreviewPagePrepareTimedOut.has(key)) {
+    if (!key || normalizedUrls.length === 0 || mediaPreviewPagePrepareCompleted.has(key)) {
         return true;
     }
 
     if (!mediaPreviewPagePrepareInFlight.has(key)) {
-        const startedAt = Date.now();
-        const online = getAppNetworkStatus().online !== false;
-        let timeoutId = 0;
-
         const prepare = (async () => {
             await warmOfflineMediaUrls(normalizedUrls, { concurrency: 4 }).catch((error) => {
                 console.warn(`[media-preview] ${options.reason || 'page'} warm failed:`, error);
             });
-            if (online && !areMediaPreviewThumbnailsReady(normalizedUrls)) {
-                await preloadOfflineMediaUrls(normalizedUrls, {
-                    concurrency: 3,
-                    warmObjectUrl: true
-                }).catch((error) => {
-                    console.warn(`[media-preview] ${options.reason || 'page'} originals failed:`, error);
-                });
-            }
             await preloadOfflineMediaThumbnails(normalizedUrls, {
                 concurrency: 3,
-                allowFetchOriginal: online
+                allowFetchOriginal: false
             }).catch((error) => {
                 console.warn(`[media-preview] ${options.reason || 'page'} thumbnails failed:`, error);
             });
             predecodeOfflineMediaUrls(normalizedUrls);
-            await waitForMediaPreviewMinimumDelay(startedAt);
+        })();
+
+        const run = Promise.race([
+            prepare,
+            waitForMediaPreviewTimeout(options.timeoutMs)
+        ]).then(() => {
             mediaPreviewPagePrepareCompleted.add(key);
-            mediaPreviewPagePrepareTimedOut.delete(key);
             if (typeof options.onReady === 'function') {
                 options.onReady();
             }
         }).finally(() => {
-            if (timeoutId) window.clearTimeout(timeoutId);
             mediaPreviewPagePrepareInFlight.delete(key);
         });
 
-        timeoutId = window.setTimeout(() => {
-            if (mediaPreviewPagePrepareCompleted.has(key)) return;
-            mediaPreviewPagePrepareTimedOut.add(key);
-            if (typeof options.onReady === 'function') {
-                options.onReady();
-            }
-        }, Math.max(600, Number(options.timeoutMs) || MEDIA_PREVIEW_PAGE_PREPARE_TIMEOUT_MS));
-
-        mediaPreviewPagePrepareInFlight.set(key, prepare);
+        mediaPreviewPagePrepareInFlight.set(key, run);
     }
 
     return false;
