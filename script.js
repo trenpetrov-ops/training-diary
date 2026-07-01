@@ -464,6 +464,9 @@ const cyclePreloadCompletedAt = new Map();
 const localMediaWarmInFlight = new Set();
 const localMediaWarmCompletedAt = new Map();
 const LOCAL_MEDIA_WARM_TTL_MS = 30_000;
+const OFFLINE_MEDIA_DECODE_CACHE_LIMIT = 240;
+const offlineMediaDecodedImageCache = new Map();
+const offlineMediaDecodeInFlight = new Set();
 
 const EXCLUSIVE_SESSION_TAKEOVER_TITLE = 'Аккаунт уже открыт на другом устройстве';
 const EXCLUSIVE_SESSION_SIGNED_OUT_MESSAGE = 'Вход выполнен на другом устройстве. Это устройство вышло из аккаунта, чтобы уменьшить риск перезаписи данных.';
@@ -2710,6 +2713,83 @@ function getCyclePreloadKey(cycleRef = getCycleDocRef()) {
     return String(cycleRef.path).trim();
 }
 
+function isLikelyVideoMediaUrl(url) {
+    return /\.(mp4|mov|m4v|webm)(?:[?#].*)?$/i.test(String(url || '').trim());
+}
+
+function rememberDecodedOfflineMediaImage(url, sourceUrl, image) {
+    const normalized = normalizeRemoteMediaCacheUrl(url);
+    const source = String(sourceUrl || '').trim();
+    if (!normalized || !source || !(image instanceof HTMLImageElement)) return;
+
+    offlineMediaDecodedImageCache.delete(normalized);
+    offlineMediaDecodedImageCache.set(normalized, {
+        sourceUrl: source,
+        image,
+        at: Date.now()
+    });
+
+    while (offlineMediaDecodedImageCache.size > OFFLINE_MEDIA_DECODE_CACHE_LIMIT) {
+        const firstKey = offlineMediaDecodedImageCache.keys().next().value;
+        if (!firstKey) break;
+        offlineMediaDecodedImageCache.delete(firstKey);
+    }
+}
+
+function predecodeOfflineMediaUrl(url) {
+    const normalized = normalizeRemoteMediaCacheUrl(url);
+    if (!normalized || isLikelyVideoMediaUrl(normalized)) return;
+
+    const sourceUrl = getSynchronousOfflineMediaDisplayUrl(normalized);
+    if (!sourceUrl) return;
+
+    const existing = offlineMediaDecodedImageCache.get(normalized);
+    if (existing?.sourceUrl === sourceUrl) return;
+    if (offlineMediaDecodeInFlight.has(normalized)) return;
+
+    offlineMediaDecodeInFlight.add(normalized);
+    const image = new Image();
+    image.decoding = 'async';
+    image.onload = () => {
+        offlineMediaDecodeInFlight.delete(normalized);
+        rememberDecodedOfflineMediaImage(normalized, sourceUrl, image);
+    };
+    image.onerror = () => {
+        offlineMediaDecodeInFlight.delete(normalized);
+    };
+    image.src = sourceUrl;
+
+    if (typeof image.decode === 'function') {
+        void image.decode()
+            .then(() => {
+                offlineMediaDecodeInFlight.delete(normalized);
+                rememberDecodedOfflineMediaImage(normalized, sourceUrl, image);
+            })
+            .catch(() => {
+                offlineMediaDecodeInFlight.delete(normalized);
+            });
+    }
+}
+
+function predecodeOfflineMediaUrls(urls = []) {
+    const normalizedUrls = Array.from(new Set(
+        (Array.isArray(urls) ? urls : [])
+            .map((url) => normalizeRemoteMediaCacheUrl(url))
+            .filter(Boolean)
+    ));
+    if (!normalizedUrls.length) return;
+
+    const run = () => {
+        normalizedUrls.forEach(predecodeOfflineMediaUrl);
+    };
+
+    if (typeof window.requestIdleCallback === 'function') {
+        window.requestIdleCallback(run, { timeout: 500 });
+    } else {
+        window.setTimeout(run, 0);
+    }
+}
+
 function warmMediaUrlsFromLocalCache(urls = [], reason = 'media') {
     const normalizedUrls = Array.from(new Set(
         (Array.isArray(urls) ? urls : [])
@@ -2717,6 +2797,8 @@ function warmMediaUrlsFromLocalCache(urls = [], reason = 'media') {
             .filter((url) => /^https?:\/\//i.test(url))
     ));
     if (!normalizedUrls.length) return;
+
+    predecodeOfflineMediaUrls(normalizedUrls);
 
     const key = `${reason}|${normalizedUrls.length}|${normalizedUrls.join('|')}`;
     const now = Date.now();
@@ -2727,6 +2809,7 @@ function warmMediaUrlsFromLocalCache(urls = [], reason = 'media') {
     void warmOfflineMediaUrls(normalizedUrls, { concurrency: 4 })
         .then(() => {
             localMediaWarmCompletedAt.set(key, Date.now());
+            predecodeOfflineMediaUrls(normalizedUrls);
         })
         .catch((error) => {
             console.warn(`[media-cache] ${reason} local warm failed:`, error);
@@ -2914,6 +2997,7 @@ async function preloadSelectedCycleOfflineBundle(cycle = state.cycles?.find((ite
         let mediaPreloadResult = { ok: true, total: 0, cached: 0, failed: 0 };
         if (mediaUrls.length > 0) {
             mediaPreloadResult = await preloadOfflineMediaUrls(mediaUrls, { concurrency: 3, warmObjectUrl: true });
+            predecodeOfflineMediaUrls(mediaUrls);
         }
 
         if (rejected.length === 0 && mediaPreloadResult.failed === 0) {
@@ -5522,6 +5606,9 @@ const offlineMediaCacheInFlight = new Set();
 const offlineMediaDisplayUrlMemoryCache = new Map();
 const PROGRAM_DETAILS_DETACHED_MEDIA_LIMIT = 80;
 const programDetailsDetachedMediaNodes = new Map();
+let isProgramDetailsMediaPreserveRender = false;
+const REPORTS_DETACHED_MEDIA_LIMIT = 120;
+const reportsDetachedMediaNodes = new Map();
 
 function normalizeRemoteMediaCacheUrl(url) {
     const normalized = String(url || '').trim();
@@ -5630,6 +5717,98 @@ export function applyOfflineMediaBackground(element, url) {
     }
 
     void resolveOfflineMediaDisplayUrl(normalized).then(assignBackground).catch(() => {});
+}
+
+function getReportsMediaPreserveKey(element) {
+    if (!(element instanceof HTMLElement)) return '';
+    const url = String(element.dataset.offlineMediaUrl || '').trim();
+    if (!url) return '';
+
+    const reportScope = element.closest('.reports-details-page')
+        ? 'details'
+        : element.closest('.reports-page')
+            ? 'list'
+            : '';
+    if (!reportScope) return '';
+
+    return [
+        'reports',
+        reportScope,
+        String(element.dataset.reportMediaKey || ''),
+        element.tagName,
+        String(element.dataset.offlineMediaType || ''),
+        url,
+        String(element.className || '')
+    ].join('|');
+}
+
+function collectReportsMediaNodesForPreserve() {
+    const root = document.getElementById('root');
+    const mediaMap = new Map();
+    if (!root) return mediaMap;
+
+    root.querySelectorAll('.reports-page img[data-offline-media-url], .reports-page video[data-offline-media-url], .reports-details-page img[data-offline-media-url], .reports-details-page video[data-offline-media-url]').forEach((element) => {
+        const key = getReportsMediaPreserveKey(element);
+        if (!key) return;
+        const list = mediaMap.get(key) || [];
+        list.push(element);
+        mediaMap.set(key, list);
+    });
+
+    return mediaMap;
+}
+
+function rememberReportsDetachedMediaNodes(mediaMap) {
+    if (!(mediaMap instanceof Map) || mediaMap.size === 0) return;
+
+    mediaMap.forEach((list, key) => {
+        if (!Array.isArray(list) || !key) return;
+        list.forEach((node) => {
+            if (!(node instanceof HTMLElement) || node.isConnected) return;
+            const stored = reportsDetachedMediaNodes.get(key) || [];
+            stored.push(node);
+            reportsDetachedMediaNodes.set(key, stored);
+        });
+    });
+
+    while (reportsDetachedMediaNodes.size > REPORTS_DETACHED_MEDIA_LIMIT) {
+        const firstKey = reportsDetachedMediaNodes.keys().next().value;
+        if (!firstKey) break;
+        reportsDetachedMediaNodes.delete(firstKey);
+    }
+}
+
+function takeReportsPreservedMediaNode(key) {
+    const detachedList = key ? reportsDetachedMediaNodes.get(key) : null;
+    if (Array.isArray(detachedList) && detachedList.length) {
+        const node = detachedList.shift();
+        if (detachedList.length === 0) {
+            reportsDetachedMediaNodes.delete(key);
+        }
+        return node;
+    }
+    return null;
+}
+
+function restoreReportsMediaNodes() {
+    const root = document.getElementById('root');
+    if (!root) return;
+
+    root.querySelectorAll('.reports-page img[data-offline-media-url], .reports-page video[data-offline-media-url], .reports-details-page img[data-offline-media-url], .reports-details-page video[data-offline-media-url]').forEach((element) => {
+        const key = getReportsMediaPreserveKey(element);
+        const preserved = takeReportsPreservedMediaNode(key);
+        if (!preserved || preserved === element || preserved.tagName !== element.tagName) return;
+
+        preserved.className = element.className;
+        preserved.style.cssText = element.style.cssText;
+        preserved.dataset.offlineMediaUrl = element.dataset.offlineMediaUrl || '';
+        preserved.dataset.offlineMediaType = element.dataset.offlineMediaType || '';
+        preserved.dataset.reportMediaKey = element.dataset.reportMediaKey || '';
+        if (element instanceof HTMLImageElement && preserved instanceof HTMLImageElement) {
+            preserved.alt = element.alt || preserved.alt || '';
+        }
+        element.replaceWith(preserved);
+    });
 }
 
 function isExclusiveSessionWriteBlocked() {
@@ -6569,10 +6748,11 @@ function renderMediaPreview(container, media, options = {}) {
     const canDelete = options.canDelete !== false && typeof options.onDelete === 'function';
     const deleteMessage = options.deleteMessage || 'Удалить фото?';
 
-    const openPreview = (file, index) => {
+    const openPreview = (file, index, initialDisplayUrl = '') => {
         openMediaFullScreen(file.url, file.type || 'photo', {
             media,
             index,
+            initialDisplayUrl,
             canDelete,
             deleteMessage,
             onDelete: canDelete ? (activeFile, activeIndex) => options.onDelete(activeFile, activeIndex) : null
@@ -6597,7 +6777,7 @@ function renderMediaPreview(container, media, options = {}) {
             img.style.cursor = 'pointer';
             img.addEventListener('click', (event) => {
                 event.stopPropagation();
-                openPreview(file, index);
+                openPreview(file, index, event.currentTarget?.currentSrc || event.currentTarget?.src || '');
             });
             if (canDelete) {
                 attachMediaLongPressDelete(img, () => options.onDelete(file, index), {
@@ -6734,6 +6914,7 @@ function createExercisePhotoPicker(initialPhoto = null) {
             img.addEventListener('click', (event) => {
                 event.stopPropagation();
                 openMediaFullScreen(currentPhoto.url, 'photo', {
+                    initialDisplayUrl: img.currentSrc || img.src || '',
                     canDelete: true,
                     deleteMessage: 'Удалить фото упражнения?',
                     onDelete: removeCurrentPhoto
@@ -9062,7 +9243,12 @@ function renderProgramDetailsPreservingMedia() {
         return;
     }
     const mediaMap = collectProgramDetailsMediaNodesForPreserve();
-    render();
+    isProgramDetailsMediaPreserveRender = true;
+    try {
+        render();
+    } finally {
+        isProgramDetailsMediaPreserveRender = false;
+    }
     restoreProgramDetailsMediaNodes(mediaMap);
 }
 
@@ -9141,7 +9327,9 @@ exerciseHeader.addEventListener('click', () => {
                 photoBtn.append(photoImg);
                 photoBtn.addEventListener('click', (event) => {
                     event.stopPropagation();
-                    openMediaFullScreen(exercisePhoto.url, 'photo');
+                    openMediaFullScreen(exercisePhoto.url, 'photo', {
+                        initialDisplayUrl: photoImg.currentSrc || photoImg.src || ''
+                    });
                 });
                 attachMediaLongPressDelete(photoBtn, async () => {
                     delete exercise.photo;
@@ -9488,7 +9676,8 @@ exerciseHeader.addEventListener('click', () => {
                                 e.stopPropagation();
                                 openMediaFullScreen(file.url, 'photo', {
                                     media: exercise.media,
-                                    index: mediaIndex
+                                    index: mediaIndex,
+                                    initialDisplayUrl: img.currentSrc || img.src || ''
                                 });
                             });
                             attachMediaLongPressDelete(img, async () => {
@@ -9674,7 +9863,8 @@ if (hasTrainingNote) {
           event.stopPropagation();
           openMediaFullScreen(file.url, 'photo', {
             media: selectedProgram.trainingMedia,
-            index: mediaIndex
+            index: mediaIndex,
+            initialDisplayUrl: img.currentSrc || img.src || ''
           });
         });
         attachMediaLongPressDelete(img, async () => {
@@ -9831,6 +10021,24 @@ function getFullscreenPhotoItems(url, type, media) {
 }
 
 // ✅ Универсальная функция full-screen медиа (фото или видео)
+function getInitialFullscreenDisplayUrl(url, options = {}) {
+    const initialUrl = String(options.initialDisplayUrl || '').trim();
+    if (initialUrl && !/^about:/i.test(initialUrl)) return initialUrl;
+    return getSynchronousOfflineMediaDisplayUrl(url);
+}
+
+function applyFullscreenPhotoSource(img, url, options = {}) {
+    if (!(img instanceof HTMLImageElement)) return;
+    img.decoding = 'async';
+    img.loading = options.loading || 'eager';
+
+    const initialDisplayUrl = getInitialFullscreenDisplayUrl(url, options);
+    if (initialDisplayUrl && img.src !== initialDisplayUrl) {
+        img.src = initialDisplayUrl;
+    }
+    applyOfflineMediaSource(img, url, 'photo');
+}
+
 export function openMediaFullScreen(url, type = 'photo', options = {}) {
     const overlay = document.createElement('div');
     overlay.className = 'media-fullscreen-overlay';
@@ -9854,6 +10062,7 @@ export function openMediaFullScreen(url, type = 'photo', options = {}) {
     if (Number.isInteger(requestedPhotoIndex) && photoItems[requestedPhotoIndex]?.url === String(url || '').trim()) {
         currentPhotoIndex = requestedPhotoIndex;
     }
+    const initialPhotoIndex = currentPhotoIndex;
 
     const canDelete = Boolean(options.canDelete && typeof options.onDelete === 'function');
     if (canDelete) {
@@ -9876,7 +10085,7 @@ export function openMediaFullScreen(url, type = 'photo', options = {}) {
     if (type === 'photo') {
         if (photoItems.length <= 1) {
             const img = document.createElement('img');
-            applyOfflineMediaSource(img, url, 'photo');
+            applyFullscreenPhotoSource(img, url, options);
             img.style.maxWidth = '90%';
             img.style.maxHeight = '90%';
             img.style.borderRadius = '10px';
@@ -9888,6 +10097,8 @@ export function openMediaFullScreen(url, type = 'photo', options = {}) {
             stage.className = 'media-fullscreen-carousel-stage';
             const track = document.createElement('div');
             track.className = 'media-fullscreen-carousel-track';
+            const slideImages = [];
+            const hydratedSlideIndexes = new Set();
 
             photoItems.forEach((photo, index) => {
                 const slide = document.createElement('div');
@@ -9895,10 +10106,36 @@ export function openMediaFullScreen(url, type = 'photo', options = {}) {
                 const img = document.createElement('img');
                 img.className = 'media-fullscreen-carousel-image';
                 img.alt = `Фото ${index + 1}`;
-                applyOfflineMediaSource(img, photo.url, 'photo');
+                img.loading = index === currentPhotoIndex ? 'eager' : 'lazy';
+                img.decoding = 'async';
+                slideImages[index] = img;
                 slide.appendChild(img);
                 track.appendChild(slide);
             });
+
+            const hydrateSlide = (index, hydrateOptions = {}) => {
+                if (index < 0 || index >= photoItems.length || hydratedSlideIndexes.has(index)) return;
+                const img = slideImages[index];
+                const photo = photoItems[index];
+                if (!img || !photo?.url) return;
+                hydratedSlideIndexes.add(index);
+                applyFullscreenPhotoSource(img, photo.url, {
+                    loading: index === currentPhotoIndex ? 'eager' : 'lazy',
+                    initialDisplayUrl: hydrateOptions.initialDisplayUrl || ''
+                });
+            };
+
+            const hydrateAroundCurrent = () => {
+                hydrateSlide(currentPhotoIndex, {
+                    initialDisplayUrl: currentPhotoIndex === initialPhotoIndex ? options.initialDisplayUrl : ''
+                });
+                hydrateSlide(currentPhotoIndex - 1);
+                hydrateSlide(currentPhotoIndex + 1);
+            };
+
+            const hydrateRemainingSlides = () => {
+                photoItems.forEach((_, index) => hydrateSlide(index));
+            };
 
             const setTrackPosition = (offset = 0, animate = false) => {
                 track.style.transition = animate
@@ -9920,6 +10157,7 @@ export function openMediaFullScreen(url, type = 'photo', options = {}) {
                     const nextIndex = dragX < 0 ? currentPhotoIndex + 1 : currentPhotoIndex - 1;
                     currentPhotoIndex = Math.max(0, Math.min(photoItems.length - 1, nextIndex));
                 }
+                hydrateAroundCurrent();
                 setTrackPosition(0, true);
                 pointerId = null;
                 dragAxis = null;
@@ -9980,6 +10218,10 @@ export function openMediaFullScreen(url, type = 'photo', options = {}) {
             stage.appendChild(track);
             overlay.appendChild(stage);
             setTrackPosition(0, false);
+            hydrateAroundCurrent();
+            window.requestAnimationFrame(() => {
+                window.setTimeout(hydrateRemainingSlides, 80);
+            });
         }
     }
 
@@ -15320,7 +15562,13 @@ void Promise.resolve()
 applyAppConnectivityState();
 
 export function render() {
+    if (state.currentPage === 'programDetails' && !isProgramDetailsMediaPreserveRender) {
+        renderProgramDetailsPreservingMedia();
+        return;
+    }
+
     const root = document.getElementById('root');
+    const reportsMediaMap = collectReportsMediaNodesForPreserve();
     ensureAppViewportHeightBinding();
     ensureNativeKeyboardBottomNavBinding();
     ensureRootScrollLockBinding();
@@ -15335,6 +15583,7 @@ export function render() {
     }
 
     root.innerHTML = '';
+    rememberReportsDetachedMediaNodes(reportsMediaMap);
     root.classList.remove('root-programs-list-contained-scroll');
     root.classList.remove('root-supplement-day-contained-scroll');
 
@@ -15395,6 +15644,7 @@ export function render() {
         renderAccountSecurityPage();
     } else if (state.currentPage === 'reports') {
         renderReportsPage();
+        restoreReportsMediaNodes();
     } else if (state.currentPage === 'cycleReport') {
         renderCycleReportPage(state.reportHtmlCache);
         syncBottomNavAfterRender(state.currentPage);

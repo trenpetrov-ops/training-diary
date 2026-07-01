@@ -3,6 +3,7 @@ import {
     deleteReportDocument,
     updateReport
 } from '../offline/repositories/reports-repository.js';
+import { getCachedMediaObjectUrlSync } from '../offline/media-cache.js';
 import {
     attachSwipeRow,
     closeSwipeRowVisual
@@ -77,6 +78,56 @@ let cleanupReportsTopBarBorder = null;
 let activeReportFormSubmit = null;
 let activeReportFormIsValid = null;
 let activeReportFormIsDirty = null;
+const reportPhotoDisplayUrlMemoryCache = new Map();
+
+function rememberReportPhotoDisplayUrl(url, displayUrl) {
+    const normalizedUrl = normalizeReportPhotoUrl(url);
+    const source = String(displayUrl || '').trim();
+    if (!normalizedUrl || !source || /^about:/i.test(source)) return;
+    reportPhotoDisplayUrlMemoryCache.set(normalizedUrl, source);
+}
+
+function getReportPhotoFastDisplayUrl(url, fallback = '') {
+    const normalizedUrl = normalizeReportPhotoUrl(url);
+    if (!normalizedUrl) return '';
+
+    const fallbackUrl = String(fallback || '').trim();
+    if (fallbackUrl && !/^about:/i.test(fallbackUrl)) return fallbackUrl;
+
+    const memoryUrl = reportPhotoDisplayUrlMemoryCache.get(normalizedUrl);
+    if (memoryUrl) return memoryUrl;
+
+    return getCachedMediaObjectUrlSync(normalizedUrl) || '';
+}
+
+function applyReportPhotoSource(img, url, options = {}) {
+    if (!(img instanceof HTMLImageElement)) return;
+    const normalizedUrl = normalizeReportPhotoUrl(url);
+    if (!normalizedUrl) return;
+
+    if (options.mediaKey) {
+        img.dataset.reportMediaKey = String(options.mediaKey);
+    }
+
+    img.decoding = 'async';
+    img.loading = options.loading || 'eager';
+
+    const initialDisplayUrl = getReportPhotoFastDisplayUrl(normalizedUrl, options.initialDisplayUrl);
+    if (initialDisplayUrl && img.src !== initialDisplayUrl) {
+        img.src = initialDisplayUrl;
+        rememberReportPhotoDisplayUrl(normalizedUrl, initialDisplayUrl);
+    }
+
+    const rememberLoadedSource = () => {
+        rememberReportPhotoDisplayUrl(normalizedUrl, img.currentSrc || img.src || '');
+    };
+    img.addEventListener('load', rememberLoadedSource);
+    if (img.complete) {
+        window.requestAnimationFrame(rememberLoadedSource);
+    }
+
+    applyOfflineMediaSource(img, normalizedUrl, 'photo');
+}
 
 function clearReportPressedState(element) {
     if (!(element instanceof HTMLElement)) return;
@@ -406,16 +457,20 @@ function createReportPhotoThumb(photo, index, options = {}) {
     btn.setAttribute('aria-label', photo?.url ? `Фото ${index + 1}` : 'Нет фото');
 
     if (photo?.url) {
+        const photoUrl = normalizeReportPhotoUrl(photo.url);
         const img = createElement('img');
-        applyOfflineMediaSource(img, photo.url, 'photo');
+        applyReportPhotoSource(img, photoUrl, {
+            mediaKey: `${options.reportId || ''}:${index}:${photoUrl}`
+        });
         img.alt = photo.name || `Фото ${index + 1}`;
         btn.append(img);
         btn.addEventListener('click', (event) => {
             event.stopPropagation();
-            openReportPhotoViewer(photo.url, {
+            openReportPhotoViewer(photoUrl, {
                 title: `Фото ${index + 1}`,
                 photos: options.photos,
                 index,
+                initialDisplayUrl: img.currentSrc || img.src || '',
                 canDelete: Boolean(options.canDelete),
                 onDelete: options.onDelete
             });
@@ -496,7 +551,7 @@ function createReportCard(report) {
 
     const thumbs = card.querySelector('.report-summary-card__photos');
     for (let i = 0; i < 4; i += 1) {
-        thumbs.append(createReportPhotoThumb(photos[i], i, { photos }));
+        thumbs.append(createReportPhotoThumb(photos[i], i, { photos, reportId: report.id }));
     }
 
     row.append(dateBlock, card);
@@ -1103,21 +1158,50 @@ function openReportPhotoViewer(url, options = {}) {
     let currentIndex = Number.isInteger(options.index)
         ? Math.min(Math.max(0, options.index), Math.max(0, photos.length - 1))
         : Math.max(0, photos.findIndex((photo) => normalizeReportPhotoUrl(photo?.url) === normalizedUrl));
+    const initialPhotoIndex = currentIndex;
 
     const overlay = createElement('div', 'report-photo-viewer');
     const stage = createElement('div', 'report-photo-viewer__stage');
     const track = createElement('div', 'report-photo-viewer__track');
     const caption = createElement('div', 'report-photo-viewer__caption');
+    const hydratedImageIndexes = new Set();
     const images = photos.map((photo, index) => {
         const slide = createElement('div', 'report-photo-viewer__slide');
         const image = createElement('img', 'report-photo-viewer__image');
-        applyOfflineMediaSource(image, photo.url, 'photo');
+        image.loading = index === currentIndex ? 'eager' : 'lazy';
+        image.decoding = 'async';
         image.alt = `Фото ${index + 1}`;
         slide.append(image);
         track.append(slide);
         return image;
     });
     stage.append(track);
+
+    const hydrateImage = (index, hydrateOptions = {}) => {
+        if (index < 0 || index >= photos.length || hydratedImageIndexes.has(index)) return;
+        const image = images[index];
+        const photo = photos[index];
+        const photoUrl = normalizeReportPhotoUrl(photo?.url);
+        if (!image || !photoUrl) return;
+        hydratedImageIndexes.add(index);
+        applyReportPhotoSource(image, photoUrl, {
+            loading: index === currentIndex ? 'eager' : 'lazy',
+            initialDisplayUrl: hydrateOptions.initialDisplayUrl || '',
+            mediaKey: `viewer:${index}:${photoUrl}`
+        });
+    };
+
+    const hydrateAroundCurrent = () => {
+        hydrateImage(currentIndex, {
+            initialDisplayUrl: currentIndex === initialPhotoIndex ? options.initialDisplayUrl : ''
+        });
+        hydrateImage(currentIndex - 1);
+        hydrateImage(currentIndex + 1);
+    };
+
+    const hydrateRemainingImages = () => {
+        photos.forEach((_, index) => hydrateImage(index));
+    };
 
     const zoom = bindReportPinchZoom(stage, () => [images[currentIndex]]);
     const setTrackPosition = (offset = 0, animate = false) => {
@@ -1157,6 +1241,7 @@ function openReportPhotoViewer(url, options = {}) {
             currentIndex = Math.max(0, Math.min(photos.length - 1, nextIndex));
             caption.textContent = `Фото ${currentIndex + 1}`;
         }
+        hydrateAroundCurrent();
         setTrackPosition(0, true);
         swipePointerId = null;
         swipeAxis = null;
@@ -1240,8 +1325,12 @@ function openReportPhotoViewer(url, options = {}) {
         overlay.append(deleteBtn);
     }
 
-    renderCurrent(false);
     document.body.append(overlay);
+    renderCurrent(false);
+    hydrateAroundCurrent();
+    window.requestAnimationFrame(() => {
+        window.setTimeout(hydrateRemainingImages, 80);
+    });
 }
 
 function removeReportPhotoWithConfirm(report, photoIndex, afterDelete = null) {
@@ -1300,7 +1389,7 @@ function openReportDetailsModal(report) {
         const photosGrid = createElement('div', 'report-details-photos');
         photos.forEach((photo, index) => {
             if (!photo?.url) return;
-            photosGrid.append(createReportPhotoThumb(photo, index, { photos }));
+            photosGrid.append(createReportPhotoThumb(photo, index, { photos, reportId: latestReport.id }));
         });
         body.append(photosGrid);
     }
@@ -1366,7 +1455,7 @@ function renderReportDetailsPage() {
         const photosGrid = createElement('div', 'report-details-photos');
         photos.forEach((photo, index) => {
             if (!photo?.url) return;
-            photosGrid.append(createReportPhotoThumb(photo, index, { photos }));
+            photosGrid.append(createReportPhotoThumb(photo, index, { photos, reportId: report.id }));
         });
         body.append(photosGrid);
     }
