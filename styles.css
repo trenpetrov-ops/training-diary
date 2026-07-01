@@ -4638,6 +4638,36 @@ button.btn.delete-media-btn svg {
     box-sizing: border-box;
 }
 
+.media-preview-page-loader {
+    min-height: 168px;
+    margin: 18px 10px 0;
+    border-radius: 18px;
+    background: rgba(255, 255, 255, 0.72);
+    box-shadow: 0 8px 24px rgba(17, 24, 39, 0.06);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    color: #68707a;
+    font-size: 13px;
+    font-weight: 650;
+}
+
+.media-preview-page-loader__spinner {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    border: 3px solid rgba(62, 140, 225, 0.16);
+    border-top-color: #3e8ce1;
+    animation: report-photo-upload-spin 0.72s linear infinite;
+    box-sizing: border-box;
+}
+
+.media-preview-page-loader__text {
+    line-height: 1.25;
+}
+
 .exercise-photo-picker__progress {
     flex: 0 0 100%;
     align-self: stretch;

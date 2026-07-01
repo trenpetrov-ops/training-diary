@@ -100,7 +100,10 @@ import {
     deleteCachedMediaUrl,
     getCachedMediaObjectUrl,
     getCachedMediaObjectUrlSync,
+    getCachedMediaThumbnailUrl,
+    getCachedMediaThumbnailUrlSync,
     preloadMediaUrls as preloadOfflineMediaUrls,
+    preloadMediaThumbnails as preloadOfflineMediaThumbnails,
     warmCachedMediaUrls as warmOfflineMediaUrls
 } from './offline/media-cache.js';
 import {
@@ -467,6 +470,9 @@ const LOCAL_MEDIA_WARM_TTL_MS = 30_000;
 const OFFLINE_MEDIA_DECODE_CACHE_LIMIT = 240;
 const offlineMediaDecodedImageCache = new Map();
 const offlineMediaDecodeInFlight = new Set();
+const MEDIA_PREVIEW_PAGE_PREPARE_TIMEOUT_MS = 950;
+const mediaPreviewPagePrepareInFlight = new Map();
+const mediaPreviewPagePrepareCompleted = new Set();
 
 const EXCLUSIVE_SESSION_TAKEOVER_TITLE = 'Аккаунт уже открыт на другом устройстве';
 const EXCLUSIVE_SESSION_SIGNED_OUT_MESSAGE = 'Вход выполнен на другом устройстве. Это устройство вышло из аккаунта, чтобы уменьшить риск перезаписи данных.';
@@ -2790,6 +2796,77 @@ function predecodeOfflineMediaUrls(urls = []) {
     }
 }
 
+function getMediaPreviewPagePrepareKey(scope, ownerId, urls = []) {
+    const normalizedUrls = Array.from(new Set(
+        (Array.isArray(urls) ? urls : [])
+            .map((url) => normalizeRemoteMediaCacheUrl(url))
+            .filter(Boolean)
+    )).sort();
+    return [
+        scope,
+        String(ownerId || ''),
+        normalizedUrls.length,
+        normalizedUrls.join('|')
+    ].join('::');
+}
+
+function createMediaPreviewPageLoader(text = 'Подготавливаем фото...') {
+    const block = createElement('div', 'media-preview-page-loader');
+    block.append(
+        createElement('span', 'media-preview-page-loader__spinner'),
+        createElement('span', 'media-preview-page-loader__text', text)
+    );
+    return block;
+}
+
+function waitForMediaPreviewTimeout(ms = MEDIA_PREVIEW_PAGE_PREPARE_TIMEOUT_MS) {
+    return new Promise((resolve) => {
+        window.setTimeout(resolve, Math.max(120, Number(ms) || MEDIA_PREVIEW_PAGE_PREPARE_TIMEOUT_MS));
+    });
+}
+
+function ensureMediaPreviewPagePrepared(key, urls = [], options = {}) {
+    const normalizedUrls = Array.from(new Set(
+        (Array.isArray(urls) ? urls : [])
+            .map((url) => normalizeRemoteMediaCacheUrl(url))
+            .filter(Boolean)
+    ));
+    if (!key || normalizedUrls.length === 0 || mediaPreviewPagePrepareCompleted.has(key)) {
+        return true;
+    }
+
+    if (!mediaPreviewPagePrepareInFlight.has(key)) {
+        const prepare = (async () => {
+            await warmOfflineMediaUrls(normalizedUrls, { concurrency: 4 }).catch((error) => {
+                console.warn(`[media-preview] ${options.reason || 'page'} warm failed:`, error);
+            });
+            await preloadOfflineMediaThumbnails(normalizedUrls, {
+                concurrency: 3,
+                allowFetchOriginal: false
+            }).catch((error) => {
+                console.warn(`[media-preview] ${options.reason || 'page'} thumbnails failed:`, error);
+            });
+            predecodeOfflineMediaUrls(normalizedUrls);
+        })();
+
+        const run = Promise.race([
+            prepare,
+            waitForMediaPreviewTimeout(options.timeoutMs)
+        ]).then(() => {
+            mediaPreviewPagePrepareCompleted.add(key);
+            if (typeof options.onReady === 'function') {
+                options.onReady();
+            }
+        }).finally(() => {
+            mediaPreviewPagePrepareInFlight.delete(key);
+        });
+
+        mediaPreviewPagePrepareInFlight.set(key, run);
+    }
+
+    return false;
+}
+
 function warmMediaUrlsFromLocalCache(urls = [], reason = 'media') {
     const normalizedUrls = Array.from(new Set(
         (Array.isArray(urls) ? urls : [])
@@ -2807,9 +2884,15 @@ function warmMediaUrlsFromLocalCache(urls = [], reason = 'media') {
 
     localMediaWarmInFlight.add(key);
     void warmOfflineMediaUrls(normalizedUrls, { concurrency: 4 })
-        .then(() => {
+        .then(async () => {
             localMediaWarmCompletedAt.set(key, Date.now());
             predecodeOfflineMediaUrls(normalizedUrls);
+            await preloadOfflineMediaThumbnails(normalizedUrls, {
+                concurrency: 2,
+                allowFetchOriginal: false
+            }).catch((error) => {
+                console.warn(`[media-cache] ${reason} thumbnail warm failed:`, error);
+            });
         })
         .catch((error) => {
             console.warn(`[media-cache] ${reason} local warm failed:`, error);
@@ -2997,6 +3080,12 @@ async function preloadSelectedCycleOfflineBundle(cycle = state.cycles?.find((ite
         let mediaPreloadResult = { ok: true, total: 0, cached: 0, failed: 0 };
         if (mediaUrls.length > 0) {
             mediaPreloadResult = await preloadOfflineMediaUrls(mediaUrls, { concurrency: 3, warmObjectUrl: true });
+            await preloadOfflineMediaThumbnails(mediaUrls, {
+                concurrency: 2,
+                allowFetchOriginal: false
+            }).catch((error) => {
+                console.warn('[cycle-preload] thumbnail preload failed:', error);
+            });
             predecodeOfflineMediaUrls(mediaUrls);
         }
 
@@ -5713,6 +5802,59 @@ export function applyOfflineMediaSource(element, url, type = 'photo') {
     void resolveOfflineMediaDisplayUrl(normalized).then(assignSource).catch(() => {});
 }
 
+function getSynchronousOfflineMediaThumbnailDisplayUrl(url) {
+    const normalized = String(url || '').trim();
+    if (!normalized) return '';
+    if (/^(blob:|data:)/i.test(normalized)) return normalized;
+    if (isPendingMediaUrl(normalized)) {
+        return getPendingMediaObjectUrlSync(normalized) || '';
+    }
+    return getCachedMediaThumbnailUrlSync(normalized) || getSynchronousOfflineMediaDisplayUrl(normalized);
+}
+
+export function applyOfflineMediaThumbnailSource(element, url, type = 'photo') {
+    if (!element) return;
+    const normalized = String(url || '').trim();
+    if (!normalized) return;
+    if (type !== 'photo' || !(element instanceof HTMLImageElement)) {
+        applyOfflineMediaSource(element, normalized, type);
+        return;
+    }
+
+    element.dataset.offlineMediaUrl = normalized;
+    element.dataset.offlineMediaType = 'photo';
+    element.dataset.offlineMediaPreview = 'thumbnail';
+    element.decoding = 'async';
+    element.loading = element.loading || 'eager';
+
+    const token = {};
+    offlineMediaSourceBindings.set(element, token);
+
+    const assignSource = (sourceUrl) => {
+        if (offlineMediaSourceBindings.get(element) !== token || !sourceUrl) return;
+        if (element.src !== sourceUrl) {
+            element.src = sourceUrl;
+        }
+    };
+
+    const synchronousSource = getSynchronousOfflineMediaThumbnailDisplayUrl(normalized);
+    if (synchronousSource) {
+        assignSource(synchronousSource);
+    }
+
+    void getCachedMediaThumbnailUrl(normalized, { allowFetchOriginal: false })
+        .then((thumbnailUrl) => {
+            if (thumbnailUrl) {
+                assignSource(thumbnailUrl);
+                return;
+            }
+            return resolveOfflineMediaDisplayUrl(normalized).then(assignSource);
+        })
+        .catch(() => {
+            void resolveOfflineMediaDisplayUrl(normalized).then(assignSource).catch(() => {});
+        });
+}
+
 export function applyOfflineMediaBackground(element, url) {
     if (!element) return;
     const normalized = String(url || '').trim();
@@ -6784,7 +6926,7 @@ function renderMediaPreview(container, media, options = {}) {
         // === Если фото ===
         if (file.type === 'photo') {
             const img = createElement('img');
-            applyOfflineMediaSource(img, file.url, 'photo');
+            applyOfflineMediaThumbnailSource(img, file.url, 'photo');
             img.className = 'media-thumb';
             img.style.width = '60px';
             img.style.height = '60px';
@@ -6918,7 +7060,7 @@ function createExercisePhotoPicker(initialPhoto = null) {
         if (currentPhoto?.url) {
             const item = createElement('div', 'exercise-photo-picker__preview media-item');
             const img = createElement('img', 'media-thumb exercise-photo-picker__thumb');
-            applyOfflineMediaSource(img, currentPhoto.url, 'photo');
+            applyOfflineMediaThumbnailSource(img, currentPhoto.url, 'photo');
             const removeCurrentPhoto = async () => {
                 if (currentPhoto?.url && isPendingMediaUrl(currentPhoto.url)) {
                     removedPendingUrls.add(currentPhoto.url);
@@ -9292,6 +9434,27 @@ function renderProgramDetailsPage() {
     // Заголовок
     contentContainer.append(createElement('h3', 'program-details-page-title', selectedProgram.name));
 
+    const programMediaUrls = collectProgramMediaUrls([selectedProgram]);
+    const programMediaPrepareKey = getMediaPreviewPagePrepareKey(
+        'program-details',
+        selectedProgram.id,
+        programMediaUrls
+    );
+    const isProgramMediaReady = ensureMediaPreviewPagePrepared(programMediaPrepareKey, programMediaUrls, {
+        reason: 'program-details',
+        onReady: () => {
+            if (state.currentPage === 'programDetails' && state.selectedProgramIdForDetails === selectedProgram.id) {
+                renderProgramDetailsPreservingMedia();
+            }
+        }
+    });
+    if (!isProgramMediaReady) {
+        contentContainer.append(createMediaPreviewPageLoader('Подготавливаем фото тренировки...'));
+        document.getElementById('root')?.append(contentContainer);
+        setupProgramDetailsTopBarTitleSync();
+        return;
+    }
+
     // -----------------------------
     // Список упражнений
     // -----------------------------
@@ -9338,7 +9501,7 @@ exerciseHeader.addEventListener('click', () => {
                 const photoBtn = createElement('button', 'exercise-title-photo');
                 photoBtn.type = 'button';
                 const photoImg = createElement('img', 'exercise-title-photo__img');
-                applyOfflineMediaSource(photoImg, exercisePhoto.url, 'photo');
+                applyOfflineMediaThumbnailSource(photoImg, exercisePhoto.url, 'photo');
                 photoImg.alt = 'Фото упражнения';
                 photoBtn.append(photoImg);
                 photoBtn.addEventListener('click', (event) => {
@@ -9680,7 +9843,7 @@ exerciseHeader.addEventListener('click', () => {
                     exercise.media.forEach((file, mediaIndex) => {
                         if (file.type === 'photo') {
                             const img = createElement('img');
-                            applyOfflineMediaSource(img, file.url, 'photo');
+                            applyOfflineMediaThumbnailSource(img, file.url, 'photo');
                             img.className = 'note-media-image';
                             img.style.width = '40px';
                             img.style.height = '40px';
@@ -9867,7 +10030,7 @@ if (hasTrainingNote) {
     selectedProgram.trainingMedia.forEach((file, mediaIndex) => {
       if (file.type === 'photo') {
         const img = createElement('img');
-        applyOfflineMediaSource(img, file.url, 'photo');
+        applyOfflineMediaThumbnailSource(img, file.url, 'photo');
         Object.assign(img.style, {
           width: '30px',
           height: '30px',
@@ -10003,7 +10166,7 @@ contentContainer.append(commentWrapper);
 
 
    // Итог
-    root.append(contentContainer);
+    document.getElementById('root')?.append(contentContainer);
     setupProgramDetailsTopBarTitleSync();
 
 
@@ -12850,6 +13013,11 @@ function openCustomDateModal(currentDate, onSave, options = {}) {
 }
 
 function renderJournalRecordDetails(container) {
+    const rootEl = document.getElementById('root');
+    if (!container) {
+        container = createElement('div');
+    }
+
     const record = state.journal.find(r => r.id === state.selectedJournalRecord);
     if (!record) {
         state.selectedJournalRecord = null;
@@ -12937,6 +13105,29 @@ editBtn.addEventListener('click', () => {
   });
 });
 
+    const journalRecordMediaUrls = collectJournalMediaUrls([record]);
+    const journalRecordMediaPrepareKey = getMediaPreviewPagePrepareKey(
+        'journal-record-details',
+        record.id,
+        journalRecordMediaUrls
+    );
+    const isJournalRecordMediaReady = ensureMediaPreviewPagePrepared(journalRecordMediaPrepareKey, journalRecordMediaUrls, {
+        reason: 'journal-record-details',
+        onReady: () => {
+            if (state.selectedJournalRecord === record.id) {
+                render();
+            }
+        }
+    });
+    if (!isJournalRecordMediaReady) {
+        container.append(createMediaPreviewPageLoader('Подготавливаем фото тренировки...'));
+        if (!container.isConnected) {
+            rootEl?.append(container);
+        }
+        setupJournalRecordDetailsTopBarTitleSync();
+        return;
+    }
+
 
 
 
@@ -12956,8 +13147,10 @@ editBtn.addEventListener('click', () => {
             record.trainingMedia.forEach(file => {
                 if (file.type === 'photo') {
                     const img = createElement('img', 'media-thumb');
-                    applyOfflineMediaSource(img, file.url, 'photo');
-                    img.onclick = () => openMediaFullScreen(file.url, 'photo');
+                    applyOfflineMediaThumbnailSource(img, file.url, 'photo');
+                    img.onclick = () => openMediaFullScreen(file.url, 'photo', {
+                        initialDisplayUrl: img.currentSrc || img.src || ''
+                    });
                     mediaWrap.append(img);
                 } else {
                     const video = createElement('video', 'media-thumb');
@@ -12983,12 +13176,14 @@ editBtn.addEventListener('click', () => {
             const photoBtn = createElement('button', 'journal-exercise-title__photo');
             photoBtn.type = 'button';
             const photoImg = createElement('img', 'journal-exercise-title__photo-img');
-            applyOfflineMediaSource(photoImg, exercisePhoto.url, 'photo');
+            applyOfflineMediaThumbnailSource(photoImg, exercisePhoto.url, 'photo');
             photoImg.alt = 'Фото упражнения';
             photoBtn.append(photoImg);
             photoBtn.addEventListener('click', (event) => {
                 event.stopPropagation();
-                openMediaFullScreen(exercisePhoto.url, 'photo');
+                openMediaFullScreen(exercisePhoto.url, 'photo', {
+                    initialDisplayUrl: photoImg.currentSrc || photoImg.src || ''
+                });
             });
             exTitle.append(photoBtn);
         }
@@ -13088,8 +13283,10 @@ editBtn.addEventListener('click', () => {
             exercise.media.forEach(file => {
                 if (file.type === 'photo') {
                     const img = createElement('img', 'media-thumb');
-                    applyOfflineMediaSource(img, file.url, 'photo');
-                    img.onclick = () => openMediaFullScreen(file.url, 'photo');
+                    applyOfflineMediaThumbnailSource(img, file.url, 'photo');
+                    img.onclick = () => openMediaFullScreen(file.url, 'photo', {
+                        initialDisplayUrl: img.currentSrc || img.src || ''
+                    });
                     mediaWrap.append(img);
                 } else {
                     const video = createElement('video', 'media-thumb');
@@ -13104,7 +13301,9 @@ editBtn.addEventListener('click', () => {
         container.append(block);
     });
 
-    root.append(container);
+    if (!container.isConnected) {
+        rootEl?.append(container);
+    }
     setupJournalRecordDetailsTopBarTitleSync();
 }
 
@@ -13956,9 +14155,14 @@ function attachCycleDataListeners() {
                 const reportMediaUrls = collectReportMediaUrls(state.reports);
                 warmReportMediaFromLocalCache(state.reports, 'reports-listener');
                 if (reportMediaUrls.length > 0 && getAppNetworkStatus().online !== false) {
-                    void preloadOfflineMediaUrls(reportMediaUrls, { concurrency: 3, warmObjectUrl: true }).catch((error) => {
-                        console.warn('[reports] media cache preload failed:', error);
-                    });
+                    void preloadOfflineMediaUrls(reportMediaUrls, { concurrency: 3, warmObjectUrl: true })
+                        .then(() => preloadOfflineMediaThumbnails(reportMediaUrls, {
+                            concurrency: 2,
+                            allowFetchOriginal: false
+                        }))
+                        .catch((error) => {
+                            console.warn('[reports] media cache preload failed:', error);
+                        });
                 }
                 if (state.currentPage === 'reports') render();
             });

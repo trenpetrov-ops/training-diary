@@ -6,8 +6,12 @@ const MEDIA_CACHE_STORE_NAME = 'mediaFiles';
 const MEDIA_CACHE_DIR = 'media-cache';
 const MEDIA_CACHE_FAST_INDEX_KEY = 'trainingDiary:mediaCacheFastIndex:v1';
 const MEDIA_CACHE_FAST_INDEX_LIMIT = 1500;
+const MEDIA_THUMBNAIL_CACHE_ORIGIN = 'https://training-diary.local-cache.invalid';
+const MEDIA_THUMBNAIL_DEFAULT_MAX_SIDE = 180;
+const MEDIA_THUMBNAIL_DEFAULT_QUALITY = 0.72;
 
 const mediaObjectUrlCache = new Map();
+const mediaThumbnailInFlight = new Map();
 let mediaCacheDbPromise = null;
 let filesystemCacheAvailablePromise = null;
 let mediaFastIndexMemory = null;
@@ -293,6 +297,24 @@ function getMediaCachePath(url, contentType = '') {
     return `${MEDIA_CACHE_DIR}/${getUrlHash(url)}.${extension}`;
 }
 
+function getThumbnailMaxSide(options = {}) {
+    const raw = Number(options.maxSide || MEDIA_THUMBNAIL_DEFAULT_MAX_SIDE);
+    if (!Number.isFinite(raw)) return MEDIA_THUMBNAIL_DEFAULT_MAX_SIDE;
+    return Math.max(48, Math.min(480, Math.round(raw)));
+}
+
+function getThumbnailQuality(options = {}) {
+    const raw = Number(options.quality || MEDIA_THUMBNAIL_DEFAULT_QUALITY);
+    if (!Number.isFinite(raw)) return MEDIA_THUMBNAIL_DEFAULT_QUALITY;
+    return Math.max(0.45, Math.min(0.9, raw));
+}
+
+function getThumbnailCacheKey(url, options = {}) {
+    const normalized = normalizeCacheUrl(url);
+    if (!normalized || /^(blob:|data:)/i.test(normalized)) return '';
+    return `${MEDIA_THUMBNAIL_CACHE_ORIGIN}/thumb/${getUrlHash(normalized)}-${getThumbnailMaxSide(options)}.jpg`;
+}
+
 function blobToBase64(blob) {
     return new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -324,6 +346,66 @@ function base64ToBlob(base64Data, contentType = '') {
     }
 
     return new Blob(chunks, { type: contentType || 'application/octet-stream' });
+}
+
+function loadImageElementFromBlob(blob) {
+    return new Promise((resolve, reject) => {
+        if (!(blob instanceof Blob) || blob.size <= 0) {
+            reject(new Error('thumbnail_source_blob_empty'));
+            return;
+        }
+
+        const objectUrl = URL.createObjectURL(blob);
+        const image = new Image();
+        const cleanup = () => {
+            try {
+                URL.revokeObjectURL(objectUrl);
+            } catch (_) {}
+        };
+
+        image.onload = () => {
+            cleanup();
+            resolve(image);
+        };
+        image.onerror = () => {
+            cleanup();
+            reject(new Error('thumbnail_image_load_failed'));
+        };
+        image.src = objectUrl;
+    });
+}
+
+function canvasToImageBlob(canvas, type = 'image/jpeg', quality = MEDIA_THUMBNAIL_DEFAULT_QUALITY) {
+    return new Promise((resolve) => {
+        canvas.toBlob(resolve, type, quality);
+    });
+}
+
+async function createThumbnailBlobFromSourceBlob(blob, options = {}) {
+    if (!(blob instanceof Blob) || blob.size <= 0) return null;
+    const sourceType = String(blob.type || '').trim().toLowerCase();
+    if (sourceType && !sourceType.startsWith('image/') && sourceType !== 'application/octet-stream') return null;
+
+    const image = await loadImageElementFromBlob(blob);
+    const sourceWidth = Number(image.naturalWidth || image.width || 0);
+    const sourceHeight = Number(image.naturalHeight || image.height || 0);
+    if (!sourceWidth || !sourceHeight) return null;
+
+    const maxSide = getThumbnailMaxSide(options);
+    const scale = Math.min(1, maxSide / Math.max(sourceWidth, sourceHeight));
+    const targetWidth = Math.max(1, Math.round(sourceWidth * scale));
+    const targetHeight = Math.max(1, Math.round(sourceHeight * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+
+    const context = canvas.getContext('2d', { alpha: false });
+    if (!context) return null;
+    context.fillStyle = '#ffffff';
+    context.fillRect(0, 0, targetWidth, targetHeight);
+    context.drawImage(image, 0, 0, targetWidth, targetHeight);
+
+    return canvasToImageBlob(canvas, 'image/jpeg', getThumbnailQuality(options));
 }
 
 async function writeFilesystemMediaBlob(url, blob, contentType = '') {
@@ -585,6 +667,54 @@ export async function getCachedMediaObjectUrl(url) {
     return rememberCachedObjectUrl(normalized, blob);
 }
 
+export function getCachedMediaThumbnailUrlSync(url, options = {}) {
+    const thumbnailKey = getThumbnailCacheKey(url, options);
+    return thumbnailKey ? getCachedMediaObjectUrlSync(thumbnailKey) : null;
+}
+
+export async function getCachedMediaThumbnailUrl(url, options = {}) {
+    const normalized = normalizeCacheUrl(url);
+    const thumbnailKey = getThumbnailCacheKey(normalized, options);
+    if (!normalized || !thumbnailKey) return null;
+
+    const existing = await getCachedMediaObjectUrl(thumbnailKey).catch(() => null);
+    if (existing) return existing;
+
+    if (mediaThumbnailInFlight.has(thumbnailKey)) {
+        return mediaThumbnailInFlight.get(thumbnailKey);
+    }
+
+    const run = (async () => {
+        const existingAfterWait = await getCachedMediaObjectUrl(thumbnailKey).catch(() => null);
+        if (existingAfterWait) return existingAfterWait;
+
+        let sourceRecord = await prepareFilesystemMediaRecord(await readCachedMediaRecord(normalized));
+        let sourceBlob = await readCachedMediaBlob(sourceRecord).catch(() => null);
+
+        if (!sourceBlob && options.allowFetchOriginal === true) {
+            await cacheRemoteMediaUrl(normalized, { warmObjectUrl: true }).catch(() => null);
+            sourceRecord = await prepareFilesystemMediaRecord(await readCachedMediaRecord(normalized));
+            sourceBlob = await readCachedMediaBlob(sourceRecord).catch(() => null);
+        }
+
+        const thumbnailBlob = await createThumbnailBlobFromSourceBlob(sourceBlob, options).catch(() => null);
+        if (!thumbnailBlob) return null;
+
+        const result = await writeMediaBlobToCache(thumbnailKey, thumbnailBlob, {
+            contentType: 'image/jpeg',
+            warmObjectUrl: true
+        });
+        if (!result?.ok) return null;
+
+        return getCachedMediaObjectUrl(thumbnailKey).catch(() => null);
+    })().finally(() => {
+        mediaThumbnailInFlight.delete(thumbnailKey);
+    });
+
+    mediaThumbnailInFlight.set(thumbnailKey, run);
+    return run;
+}
+
 export async function cacheMediaBlobForUrl(url, blob, options = {}) {
     return writeMediaBlobToCache(url, blob, options);
 }
@@ -652,12 +782,26 @@ export async function deleteCachedMediaUrl(url) {
     if (!normalized || /^(blob:|data:)/i.test(normalized)) return false;
 
     const record = await readCachedMediaRecord(normalized);
+    const thumbnailKeys = [
+        getThumbnailCacheKey(normalized, { maxSide: MEDIA_THUMBNAIL_DEFAULT_MAX_SIDE }),
+        getThumbnailCacheKey(normalized, { maxSide: 240 }),
+        getThumbnailCacheKey(normalized, { maxSide: 320 })
+    ].filter(Boolean);
     revokeCachedObjectUrl(normalized);
     deleteMediaFastIndexEntry(normalized);
     await deleteCachedMediaRecord(normalized);
     if (record?.filePath) {
         await deleteFilesystemMediaBlob(record.filePath);
     }
+    await Promise.all(thumbnailKeys.map(async (thumbnailKey) => {
+        const thumbnailRecord = await readCachedMediaRecord(thumbnailKey);
+        revokeCachedObjectUrl(thumbnailKey);
+        deleteMediaFastIndexEntry(thumbnailKey);
+        await deleteCachedMediaRecord(thumbnailKey);
+        if (thumbnailRecord?.filePath) {
+            await deleteFilesystemMediaBlob(thumbnailRecord.filePath);
+        }
+    }));
     return true;
 }
 
@@ -730,6 +874,50 @@ export async function preloadMediaUrls(urls = [], options = {}) {
             } catch (error) {
                 failed += 1;
                 console.warn('[media-cache] preload failed:', normalizedUrls[currentIndex], error);
+            }
+        }
+    }
+
+    await Promise.all(Array.from({ length: Math.min(concurrency, normalizedUrls.length) }, () => worker()));
+
+    return {
+        ok: failed === 0,
+        total: normalizedUrls.length,
+        cached,
+        failed
+    };
+}
+
+export async function preloadMediaThumbnails(urls = [], options = {}) {
+    const normalizedUrls = Array.from(new Set(
+        (Array.isArray(urls) ? urls : [])
+            .map((url) => normalizeCacheUrl(url))
+            .filter((url) => url && /^https?:\/\//i.test(url))
+    ));
+
+    if (!normalizedUrls.length) {
+        return { ok: true, total: 0, cached: 0, failed: 0 };
+    }
+
+    const concurrency = Math.max(1, Math.min(4, Number(options.concurrency) || 2));
+    let cursor = 0;
+    let cached = 0;
+    let failed = 0;
+
+    async function worker() {
+        while (cursor < normalizedUrls.length) {
+            const currentIndex = cursor;
+            cursor += 1;
+            try {
+                const result = await getCachedMediaThumbnailUrl(normalizedUrls[currentIndex], options);
+                if (result) {
+                    cached += 1;
+                } else {
+                    failed += 1;
+                }
+            } catch (error) {
+                failed += 1;
+                console.warn('[media-cache] thumbnail preload failed:', normalizedUrls[currentIndex], error);
             }
         }
     }
