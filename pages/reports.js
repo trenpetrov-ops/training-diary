@@ -18,7 +18,6 @@ import {
     openDateModal,
     applyOfflineMediaBackground,
     applyOfflineMediaSource,
-    applyOfflineMediaThumbnailSource,
     bindPendingMediaUrlsToTarget,
     discardPendingMediaDraftUrls,
     flushPendingMediaUploadQueue,
@@ -128,20 +127,6 @@ function applyReportPhotoSource(img, url, options = {}) {
     }
 
     applyOfflineMediaSource(img, normalizedUrl, 'photo');
-}
-
-function applyReportPhotoThumbnailSource(img, url, options = {}) {
-    if (!(img instanceof HTMLImageElement)) return;
-    const normalizedUrl = normalizeReportPhotoUrl(url);
-    if (!normalizedUrl) return;
-
-    if (options.mediaKey) {
-        img.dataset.reportMediaKey = String(options.mediaKey);
-    }
-
-    img.decoding = 'async';
-    img.loading = options.loading || 'eager';
-    applyOfflineMediaThumbnailSource(img, normalizedUrl, 'photo');
 }
 
 function clearReportPressedState(element) {
@@ -474,7 +459,7 @@ function createReportPhotoThumb(photo, index, options = {}) {
     if (photo?.url) {
         const photoUrl = normalizeReportPhotoUrl(photo.url);
         const img = createElement('img');
-        applyReportPhotoThumbnailSource(img, photoUrl, {
+        applyReportPhotoSource(img, photoUrl, {
             mediaKey: `${options.reportId || ''}:${index}:${photoUrl}`
         });
         img.alt = photo.name || `Фото ${index + 1}`;
@@ -1648,7 +1633,7 @@ function renderReportsPageLegacy() {
                 report.photos.forEach((photo, index) => {
                     if (photo.url) {
                         const img = createElement('img');
-                        applyOfflineMediaThumbnailSource(img, photo.url, 'photo');
+                        applyOfflineMediaSource(img, photo.url, 'photo');
                         img.style.width = '100px';
                         img.style.height = '100px';
                         img.style.objectFit = 'cover';
