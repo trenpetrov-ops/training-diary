@@ -5604,7 +5604,7 @@ async function prepareUserMediaFileForUpload(file) {
 const offlineMediaSourceBindings = new WeakMap();
 const offlineMediaCacheInFlight = new Set();
 const offlineMediaDisplayUrlMemoryCache = new Map();
-const PROGRAM_DETAILS_DETACHED_MEDIA_LIMIT = 80;
+const PROGRAM_DETAILS_DETACHED_MEDIA_LIMIT = 220;
 const programDetailsDetachedMediaNodes = new Map();
 let isProgramDetailsMediaPreserveRender = false;
 const REPORTS_DETACHED_MEDIA_LIMIT = 120;
@@ -5665,6 +5665,8 @@ function getSynchronousOfflineMediaDisplayUrl(url) {
     if (isPendingMediaUrl(normalized)) {
         return getPendingMediaObjectUrlSync(normalized) || '';
     }
+    const decoded = offlineMediaDecodedImageCache.get(normalizeRemoteMediaCacheUrl(normalized));
+    if (decoded?.sourceUrl) return decoded.sourceUrl;
     return getCachedMediaObjectUrlSync(normalized) || offlineMediaDisplayUrlMemoryCache.get(normalized) || '';
 }
 
@@ -5678,14 +5680,28 @@ export function applyOfflineMediaSource(element, url, type = 'photo') {
     const token = {};
     offlineMediaSourceBindings.set(element, token);
 
+    const rememberLoadedImage = () => {
+        if (!(element instanceof HTMLImageElement)) return;
+        const loadedSource = String(element.currentSrc || element.src || '').trim();
+        if (!loadedSource) return;
+        rememberDecodedOfflineMediaImage(normalized, loadedSource, element);
+    };
+
     const assignSource = (sourceUrl) => {
         if (offlineMediaSourceBindings.get(element) !== token || !sourceUrl) return;
         offlineMediaDisplayUrlMemoryCache.set(normalized, sourceUrl);
         if (element.src !== sourceUrl) {
+            if (element instanceof HTMLImageElement) {
+                element.decoding = 'async';
+                element.removeEventListener('load', rememberLoadedImage);
+                element.addEventListener('load', rememberLoadedImage, { once: true });
+            }
             element.src = sourceUrl;
             if (type === 'video' && typeof element.load === 'function') {
                 element.load();
             }
+        } else if (element instanceof HTMLImageElement && element.complete) {
+            rememberLoadedImage();
         }
     };
 
@@ -15569,6 +15585,9 @@ export function render() {
 
     const root = document.getElementById('root');
     const reportsMediaMap = collectReportsMediaNodesForPreserve();
+    const programDetailsMediaMap = isProgramDetailsMediaPreserveRender
+        ? new Map()
+        : collectProgramDetailsMediaNodesForPreserve();
     ensureAppViewportHeightBinding();
     ensureNativeKeyboardBottomNavBinding();
     ensureRootScrollLockBinding();
@@ -15584,6 +15603,7 @@ export function render() {
 
     root.innerHTML = '';
     rememberReportsDetachedMediaNodes(reportsMediaMap);
+    rememberProgramDetailsDetachedMediaNodes(programDetailsMediaMap);
     root.classList.remove('root-programs-list-contained-scroll');
     root.classList.remove('root-supplement-day-contained-scroll');
 
