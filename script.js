@@ -470,9 +470,11 @@ const LOCAL_MEDIA_WARM_TTL_MS = 30_000;
 const OFFLINE_MEDIA_DECODE_CACHE_LIMIT = 240;
 const offlineMediaDecodedImageCache = new Map();
 const offlineMediaDecodeInFlight = new Set();
+const MEDIA_PREVIEW_PAGE_PREPARE_TIMEOUT_MS = 3200;
 const MEDIA_PREVIEW_PAGE_PREPARE_MIN_MS = 320;
 const mediaPreviewPagePrepareInFlight = new Map();
 const mediaPreviewPagePrepareCompleted = new Set();
+const mediaPreviewPagePrepareTimedOut = new Set();
 
 const EXCLUSIVE_SESSION_TAKEOVER_TITLE = 'Аккаунт уже открыт на другом устройстве';
 const EXCLUSIVE_SESSION_SIGNED_OUT_MESSAGE = 'Вход выполнен на другом устройстве. Это устройство вышло из аккаунта, чтобы уменьшить риск перезаписи данных.';
@@ -2820,11 +2822,17 @@ function createMediaPreviewPageLoader(text = 'Подготавливаем фо�
     return block;
 }
 
+function waitForMediaPreviewTimeout(ms = MEDIA_PREVIEW_PAGE_PREPARE_TIMEOUT_MS) {
+    return new Promise((resolve) => {
+        window.setTimeout(resolve, Math.max(120, Number(ms) || MEDIA_PREVIEW_PAGE_PREPARE_TIMEOUT_MS));
+    });
+}
+
 function waitForMediaPreviewMinimumDelay(startedAt) {
     const elapsed = Date.now() - Number(startedAt || Date.now());
     const remaining = MEDIA_PREVIEW_PAGE_PREPARE_MIN_MS - elapsed;
     if (remaining <= 0) return Promise.resolve();
-    return new Promise((resolve) => window.setTimeout(resolve, remaining));
+    return waitForMediaPreviewTimeout(remaining);
 }
 
 function areMediaPreviewThumbnailsReady(urls = []) {
@@ -2845,16 +2853,18 @@ function ensureMediaPreviewPagePrepared(key, urls = [], options = {}) {
 
     if (areMediaPreviewThumbnailsReady(normalizedUrls)) {
         mediaPreviewPagePrepareCompleted.add(key);
+        mediaPreviewPagePrepareTimedOut.delete(key);
         return true;
     }
 
-    if (mediaPreviewPagePrepareCompleted.has(key)) {
+    if (mediaPreviewPagePrepareCompleted.has(key) || mediaPreviewPagePrepareTimedOut.has(key)) {
         return true;
     }
 
     if (!mediaPreviewPagePrepareInFlight.has(key)) {
         const startedAt = Date.now();
         const online = getAppNetworkStatus().online !== false;
+        let timeoutId = 0;
 
         const prepare = (async () => {
             await warmOfflineMediaUrls(normalizedUrls, { concurrency: 4 }).catch((error) => {
@@ -2875,25 +2885,24 @@ function ensureMediaPreviewPagePrepared(key, urls = [], options = {}) {
                 console.warn(`[media-preview] ${options.reason || 'page'} thumbnails failed:`, error);
             });
             predecodeOfflineMediaUrls(normalizedUrls);
-            if (!areMediaPreviewThumbnailsReady(normalizedUrls)) {
-                throw new Error('media_preview_thumbnails_not_ready');
-            }
             await waitForMediaPreviewMinimumDelay(startedAt);
             mediaPreviewPagePrepareCompleted.add(key);
+            mediaPreviewPagePrepareTimedOut.delete(key);
             if (typeof options.onReady === 'function') {
                 options.onReady();
             }
-        }).catch((error) => {
-            console.warn(`[media-preview] ${options.reason || 'page'} prepare failed:`, error);
-            window.setTimeout(() => {
-                mediaPreviewPagePrepareInFlight.delete(key);
-                if (state.currentPage === 'programDetails' || state.currentPage === 'journalRecordDetails' || state.selectedJournalRecord) {
-                    if (typeof options.onReady === 'function') options.onReady();
-                }
-            }, 900);
         }).finally(() => {
+            if (timeoutId) window.clearTimeout(timeoutId);
             mediaPreviewPagePrepareInFlight.delete(key);
         });
+
+        timeoutId = window.setTimeout(() => {
+            if (mediaPreviewPagePrepareCompleted.has(key)) return;
+            mediaPreviewPagePrepareTimedOut.add(key);
+            if (typeof options.onReady === 'function') {
+                options.onReady();
+            }
+        }, Math.max(600, Number(options.timeoutMs) || MEDIA_PREVIEW_PAGE_PREPARE_TIMEOUT_MS));
 
         mediaPreviewPagePrepareInFlight.set(key, prepare);
     }
