@@ -234,6 +234,29 @@ function ensureStoryboardViewControllerClass(storyboardContent, className) {
   };
 }
 
+function ensureSwiftDisablesShakeToUndo(swiftContent) {
+  if (/applicationSupportsShakeToEdit\s*=\s*false/.test(swiftContent)) {
+    return { changed: false, content: swiftContent };
+  }
+
+  const launchRegex =
+    /(func application\(_ application: UIApplication,\s*didFinishLaunchingWithOptions launchOptions: \[UIApplication\.LaunchOptionsKey: Any\]\?\) -> Bool \{\r?\n)/;
+
+  if (!launchRegex.test(swiftContent)) {
+    console.log('[configure-capacitor-ios] skipped shake-to-undo patch: didFinishLaunchingWithOptions not found');
+    return { changed: false, content: swiftContent };
+  }
+
+  const insertion =
+    '        // Prevent the native iOS "Undo Typing" alert from appearing after shake gestures.\n' +
+    '        application.applicationSupportsShakeToEdit = false\n\n';
+
+  return {
+    changed: true,
+    content: swiftContent.replace(launchRegex, `$1${insertion}`)
+  };
+}
+
 function main() {
   const deploymentTargetResult = ensureIosDeploymentTarget(IOS_DEPLOYMENT_TARGET);
 
@@ -297,6 +320,10 @@ function main() {
     swiftContent = blockResult.content;
     swiftChanged = swiftChanged || blockResult.changed;
 
+    const shakeUndoResult = ensureSwiftDisablesShakeToUndo(swiftContent);
+    swiftContent = shakeUndoResult.content;
+    swiftChanged = swiftChanged || shakeUndoResult.changed;
+
     if (swiftChanged) {
       fs.writeFileSync(appDelegatePath, swiftContent, 'utf8');
     }
@@ -321,7 +348,7 @@ function main() {
 
   if (!plistChanged && !swiftChanged && !storyboardChanged && !deploymentTargetResult.changed) {
     console.log(
-      `[configure-capacitor-ios] already configured with URL scheme "${CALLBACK_SCHEME}", iOS ${IOS_DEPLOYMENT_TARGET}+ deployment target, portrait-only orientations, dark-content status bar defaults, iOS privacy usage descriptions, and without the provisioning profile bridge`
+      `[configure-capacitor-ios] already configured with URL scheme "${CALLBACK_SCHEME}", iOS ${IOS_DEPLOYMENT_TARGET}+ deployment target, portrait-only orientations, dark-content status bar defaults, iOS privacy usage descriptions, shake-to-undo disabled, and without the provisioning profile bridge`
     );
     return;
   }

@@ -467,6 +467,7 @@ const LOCAL_MEDIA_WARM_TTL_MS = 30_000;
 const OFFLINE_MEDIA_DECODE_CACHE_LIMIT = 240;
 const offlineMediaDecodedImageCache = new Map();
 const offlineMediaDecodeInFlight = new Set();
+let suppressProgramDetailsTapUntil = 0;
 
 const EXCLUSIVE_SESSION_TAKEOVER_TITLE = 'Аккаунт уже открыт на другом устройстве';
 const EXCLUSIVE_SESSION_SIGNED_OUT_MESSAGE = 'Вход выполнен на другом устройстве. Это устройство вышло из аккаунта, чтобы уменьшить риск перезаписи данных.';
@@ -1964,6 +1965,54 @@ function clearExclusiveSessionReadOnly() {
     exclusiveSessionReadOnlyOverlay = null;
 }
 
+function completeExclusiveSessionForcedSignOutUi(message) {
+    teardownExclusiveSessionListener();
+    unsubscribeAll();
+    clearExclusiveSessionRuntime();
+    clearExclusiveSessionReadOnly();
+
+    userId = null;
+    pendingExclusiveSessionLoginAttempt = null;
+    state.currentMode = null;
+    state.selectedClientId = null;
+    state.currentPage = 'auth';
+    state.userProfile = null;
+
+    setAuthSubmitPendingState(false);
+    toggleAppVisibility(false);
+    render();
+    hideInitialLoadingScreen();
+    scheduleRootScrollLockState();
+
+    const normalizedMessage = String(message || '').trim();
+    if (normalizedMessage) {
+        consumeExclusiveSessionNotice();
+        window.setTimeout(() => showToast(normalizedMessage), 120);
+    } else {
+        showPendingExclusiveSessionNotice();
+    }
+}
+
+async function signOutForExclusiveSessionWithTimeout(timeoutMs = 1600) {
+    let timedOut = false;
+    const timeout = new Promise((resolve) => {
+        window.setTimeout(() => {
+            timedOut = true;
+            resolve(null);
+        }, Math.max(250, Number(timeoutMs) || 1600));
+    });
+
+    const signOutTask = signOut(auth).catch((error) => {
+        console.warn('[session] forced signOut failed:', error);
+        return null;
+    });
+
+    await Promise.race([signOutTask, timeout]);
+    if (timedOut) {
+        console.warn('[session] forced signOut timed out; showing auth screen locally');
+    }
+}
+
 function getExclusiveSessionPlatform() {
     return isCapacitorNativePlatform() ? 'capacitor' : 'web';
 }
@@ -2170,9 +2219,8 @@ forceSignOutForExclusiveSession = async function (message) {
         } catch (_) {}
         await new Promise((resolve) => window.setTimeout(resolve, 900));
         try {
-            await signOut(auth);
-        } catch (error) {
-            console.warn('[session] forced signOut failed:', error);
+            await signOutForExclusiveSessionWithTimeout();
+            completeExclusiveSessionForcedSignOutUi(normalizedMessage);
         } finally {
             exclusiveSessionSignOutPromise = null;
         }
@@ -2266,9 +2314,8 @@ async function forceSignOutForExclusiveSession(message) {
         } catch (_) {}
         await new Promise((resolve) => window.setTimeout(resolve, 900));
         try {
-        await signOut(auth);
-        } catch (error) {
-            console.warn('[session] forced signOut failed:', error);
+            await signOutForExclusiveSessionWithTimeout();
+            completeExclusiveSessionForcedSignOutUi(normalizedMessage);
         } finally {
             exclusiveSessionSignOutPromise = null;
         }
@@ -5609,6 +5656,8 @@ const programDetailsDetachedMediaNodes = new Map();
 let isProgramDetailsMediaPreserveRender = false;
 const REPORTS_DETACHED_MEDIA_LIMIT = 120;
 const reportsDetachedMediaNodes = new Map();
+const JOURNAL_RECORD_DETACHED_MEDIA_LIMIT = 220;
+const journalRecordDetachedMediaNodes = new Map();
 
 function normalizeRemoteMediaCacheUrl(url) {
     const normalized = String(url || '').trim();
@@ -5820,6 +5869,94 @@ function restoreReportsMediaNodes() {
         preserved.dataset.offlineMediaUrl = element.dataset.offlineMediaUrl || '';
         preserved.dataset.offlineMediaType = element.dataset.offlineMediaType || '';
         preserved.dataset.reportMediaKey = element.dataset.reportMediaKey || '';
+        if (element instanceof HTMLImageElement && preserved instanceof HTMLImageElement) {
+            preserved.alt = element.alt || preserved.alt || '';
+        }
+        element.replaceWith(preserved);
+    });
+}
+
+function getJournalRecordMediaPreserveKey(element) {
+    if (!(element instanceof HTMLElement)) return '';
+    const url = String(element.dataset.offlineMediaUrl || '').trim();
+    if (!url) return '';
+    if (!element.closest('.journal-record-details')) return '';
+
+    const recordId = element.closest('.journal-record-details')?.dataset?.journalRecordId || state.selectedJournalRecord || '';
+
+    return [
+        'journal-record',
+        String(recordId),
+        String(element.dataset.journalMediaKey || ''),
+        element.tagName,
+        String(element.dataset.offlineMediaType || ''),
+        url,
+        String(element.className || '')
+    ].join('|');
+}
+
+function collectJournalRecordMediaNodesForPreserve() {
+    const root = document.getElementById('root');
+    const mediaMap = new Map();
+    if (!root) return mediaMap;
+
+    root.querySelectorAll('.journal-record-details img[data-offline-media-url], .journal-record-details video[data-offline-media-url]').forEach((element) => {
+        const key = getJournalRecordMediaPreserveKey(element);
+        if (!key) return;
+        const list = mediaMap.get(key) || [];
+        list.push(element);
+        mediaMap.set(key, list);
+    });
+
+    return mediaMap;
+}
+
+function rememberJournalRecordDetachedMediaNodes(mediaMap) {
+    if (!(mediaMap instanceof Map) || mediaMap.size === 0) return;
+
+    mediaMap.forEach((list, key) => {
+        if (!Array.isArray(list) || !key) return;
+        list.forEach((node) => {
+            if (!(node instanceof HTMLElement) || node.isConnected) return;
+            const stored = journalRecordDetachedMediaNodes.get(key) || [];
+            stored.push(node);
+            journalRecordDetachedMediaNodes.set(key, stored);
+        });
+    });
+
+    while (journalRecordDetachedMediaNodes.size > JOURNAL_RECORD_DETACHED_MEDIA_LIMIT) {
+        const firstKey = journalRecordDetachedMediaNodes.keys().next().value;
+        if (!firstKey) break;
+        journalRecordDetachedMediaNodes.delete(firstKey);
+    }
+}
+
+function takeJournalRecordPreservedMediaNode(key) {
+    const detachedList = key ? journalRecordDetachedMediaNodes.get(key) : null;
+    if (Array.isArray(detachedList) && detachedList.length) {
+        const node = detachedList.shift();
+        if (detachedList.length === 0) {
+            journalRecordDetachedMediaNodes.delete(key);
+        }
+        return node;
+    }
+    return null;
+}
+
+function restoreJournalRecordMediaNodes() {
+    const root = document.getElementById('root');
+    if (!root) return;
+
+    root.querySelectorAll('.journal-record-details img[data-offline-media-url], .journal-record-details video[data-offline-media-url]').forEach((element) => {
+        const key = getJournalRecordMediaPreserveKey(element);
+        const preserved = takeJournalRecordPreservedMediaNode(key);
+        if (!preserved || preserved === element || preserved.tagName !== element.tagName) return;
+
+        preserved.className = element.className;
+        preserved.style.cssText = element.style.cssText;
+        preserved.dataset.offlineMediaUrl = element.dataset.offlineMediaUrl || '';
+        preserved.dataset.offlineMediaType = element.dataset.offlineMediaType || '';
+        preserved.dataset.journalMediaKey = element.dataset.journalMediaKey || '';
         if (element instanceof HTMLImageElement && preserved instanceof HTMLImageElement) {
             preserved.alt = element.alt || preserved.alt || '';
         }
@@ -8803,7 +8940,7 @@ function queueProgramSetDoneStateSave(programId, exercises) {
 
 function createSetRowArrow() {
     const setArrow = createElement('span', 'set-row-arrow');
-    setArrow.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" style="transform: rotate(180deg);"><title>Arrow-drop-right-line SVG Icon</title><path fill="currentColor" d="M12.172 12L9.343 9.173l1.415-1.414L15 12l-4.242 4.242l-1.415-1.414z"></path></svg>';
+    setArrow.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><title>Arrow-drop-right-line SVG Icon</title><path fill="currentColor" d="M12.172 12L9.343 9.173l1.415-1.414L15 12l-4.242 4.242l-1.415-1.414z"></path></svg>';
     return setArrow;
 }
 
@@ -9070,14 +9207,24 @@ function appendProgramDetailsSetRows(setsContainer, selectedProgram, exercise) {
                 line.append(treeCell, ordSpan, text);
                 stack.append(line);
             });
-            setRow.append(createSetRowArrow(), stack);
+            const confirmSetBlock = createElement('div', 'set-row-confirm');
+            renderSetRowConfirmIcon(confirmSetBlock, false);
+            confirmSetBlock.style.gridColumn = '1';
+            const setArrow = createSetRowArrow();
+            setArrow.style.gridColumn = '6';
+            setRow.append(confirmSetBlock, stack, setArrow);
         } else {
             const ordLabel = createElement('span', 'set-label', `${approachOrd}.`);
             const setText = createElement('span', 'set-display');
             const displayWeight = headSet.weight || '...';
             const displayReps = headSet.reps || '...';
             setText.innerHTML = __formatSetDisplayKgReps(displayWeight, displayReps);
-            setRow.append(createSetRowArrow(), ordLabel, setText);
+            const confirmSetBlock = createElement('div', 'set-row-confirm');
+            renderSetRowConfirmIcon(confirmSetBlock, false);
+            confirmSetBlock.style.gridColumn = '1';
+            const setArrow = createSetRowArrow();
+            setArrow.style.gridColumn = '6';
+            setRow.append(confirmSetBlock, ordLabel, setText, setArrow);
         }
 
         setRow.addEventListener('click', (e) => {
@@ -9085,10 +9232,6 @@ function appendProgramDetailsSetRows(setsContainer, selectedProgram, exercise) {
             e.stopPropagation();
             openEditSetModal(selectedProgram.id, exercise.id, gStart, headSet);
         });
-
-        const confirmSetBlock = createElement('div', 'set-row-confirm');
-        renderSetRowConfirmIcon(confirmSetBlock, false);
-        setRow.append(confirmSetBlock);
 
         const swipeContent = attachSetSwipeDelete({
             setRow,
@@ -9288,6 +9431,12 @@ function renderProgramDetailsPage() {
 
     const contentContainer = createElement('div', 'program-details-page');
     contentContainer.id = 'program-details-content';
+    contentContainer.addEventListener('click', (event) => {
+        if (Date.now() >= suppressProgramDetailsTapUntil) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation?.();
+    }, true);
 
     // Заголовок
     contentContainer.append(createElement('h3', 'program-details-page-title', selectedProgram.name));
@@ -9310,7 +9459,12 @@ function renderProgramDetailsPage() {
             // 1. — СОЗДАЁМ HEADER (но НЕ добавляем в DOM напрямую)
             const exerciseHeader = createElement('div', `exercise-header food-info-header ${isExpanded ? 'expanded' : ''}`);
 
-exerciseHeader.addEventListener('click', () => {
+exerciseHeader.addEventListener('click', (event) => {
+    if (Date.now() < suppressProgramDetailsTapUntil) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+    }
     if (exerciseHeader.dataset.suppressClick === '1') {
         exerciseHeader.dataset.suppressClick = '0';
         return;
@@ -9529,14 +9683,24 @@ exerciseHeader.addEventListener('click', () => {
                             line.append(treeCell, ordSpan, text);
                             stack.append(line);
                         });
-                        setRow.append(createSetRowArrow(), stack);
+                        const confirmSetBlock = createElement('div', 'set-row-confirm');
+                        renderSetRowConfirmIcon(confirmSetBlock, false);
+                        confirmSetBlock.style.gridColumn = '1';
+                        const setArrow = createSetRowArrow();
+                        setArrow.style.gridColumn = '6';
+                        setRow.append(confirmSetBlock, stack, setArrow);
                     } else {
                         const ordLabel = createElement('span', 'set-label', `${approachOrd}.`);
                         const setText = createElement('span', 'set-display');
                         const displayWeight = headSet.weight || '...';
                         const displayReps = headSet.reps || '...';
                         setText.innerHTML = __formatSetDisplayKgReps(displayWeight, displayReps);
-                        setRow.append(createSetRowArrow(), ordLabel, setText);
+                        const confirmSetBlock = createElement('div', 'set-row-confirm');
+                        renderSetRowConfirmIcon(confirmSetBlock, false);
+                        confirmSetBlock.style.gridColumn = '1';
+                        const setArrow = createSetRowArrow();
+                        setArrow.style.gridColumn = '6';
+                        setRow.append(confirmSetBlock, ordLabel, setText, setArrow);
                     }
 
                     setRow.addEventListener('click', (e) => {
@@ -9544,10 +9708,6 @@ exerciseHeader.addEventListener('click', () => {
                         e.stopPropagation();
                         openEditSetModal(selectedProgram.id, exercise.id, gStart, headSet);
                     });
-
-                    const confirmSetBlock = createElement('div', 'set-row-confirm');
-                    renderSetRowConfirmIcon(confirmSetBlock, false);
-                    setRow.append(confirmSetBlock);
 
                     const swipeContent = attachSetSwipeDelete({
                         setRow,
@@ -10070,6 +10230,14 @@ export function openMediaFullScreen(url, type = 'photo', options = {}) {
     overlay.style.zIndex = '9999';
     overlay.style.overflow = 'hidden';
 
+    const closeFullscreenOverlay = (event) => {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        event?.stopImmediatePropagation?.();
+        suppressProgramDetailsTapUntil = Date.now() + 360;
+        overlay.remove();
+    };
+
     const photoItems = type === 'photo'
         ? getFullscreenPhotoItems(url, type, options.media)
         : [];
@@ -10221,7 +10389,7 @@ export function openMediaFullScreen(url, type = 'photo', options = {}) {
                     pointerId = null;
                     dragAxis = null;
                     dragX = 0;
-                    overlay.remove();
+                    closeFullscreenOverlay(event);
                     return;
                 }
 
@@ -10254,7 +10422,7 @@ export function openMediaFullScreen(url, type = 'photo', options = {}) {
 
     // Закрыть по клику на фон
     overlay.addEventListener('click', (e) => {
-        if (e.target === overlay) overlay.remove();
+        if (e.target === overlay) closeFullscreenOverlay(e);
     });
 
     document.body.appendChild(overlay);
@@ -12858,6 +13026,7 @@ function renderJournalRecordDetails(container) {
     }
 
     container.className = 'journal-record-details';
+    container.dataset.journalRecordId = record.id;
 
     const goBack = () => {
         state.selectedJournalRecord = null;
@@ -12953,15 +13122,18 @@ editBtn.addEventListener('click', () => {
         }
         if (record.trainingMedia && record.trainingMedia.length > 0) {
             const mediaWrap = createElement('div', 'media-wrap');
-            record.trainingMedia.forEach(file => {
+            record.trainingMedia.forEach((file, mediaIndex) => {
+                const mediaUrl = String(file?.url || '').trim();
                 if (file.type === 'photo') {
                     const img = createElement('img', 'media-thumb');
-                    applyOfflineMediaSource(img, file.url, 'photo');
-                    img.onclick = () => openMediaFullScreen(file.url, 'photo');
+                    img.dataset.journalMediaKey = `training:${mediaIndex}:${mediaUrl}`;
+                    applyOfflineMediaSource(img, mediaUrl, 'photo');
+                    img.onclick = () => openMediaFullScreen(mediaUrl, 'photo');
                     mediaWrap.append(img);
                 } else {
                     const video = createElement('video', 'media-thumb');
-                    applyOfflineMediaSource(video, file.url, 'video');
+                    video.dataset.journalMediaKey = `training:${mediaIndex}:${mediaUrl}`;
+                    applyOfflineMediaSource(video, mediaUrl, 'video');
                     video.controls = true;
                     mediaWrap.append(video);
                 }
@@ -12983,6 +13155,7 @@ editBtn.addEventListener('click', () => {
             const photoBtn = createElement('button', 'journal-exercise-title__photo');
             photoBtn.type = 'button';
             const photoImg = createElement('img', 'journal-exercise-title__photo-img');
+            photoImg.dataset.journalMediaKey = `exercise:${exercise.id || index}:photo:${exercisePhoto.url}`;
             applyOfflineMediaSource(photoImg, exercisePhoto.url, 'photo');
             photoImg.alt = 'Фото упражнения';
             photoBtn.append(photoImg);
@@ -13085,15 +13258,18 @@ editBtn.addEventListener('click', () => {
 
         if (exercise.media && exercise.media.length > 0) {
             const mediaWrap = createElement('div', 'media-wrap');
-            exercise.media.forEach(file => {
+            exercise.media.forEach((file, mediaIndex) => {
+                const mediaUrl = String(file?.url || '').trim();
                 if (file.type === 'photo') {
                     const img = createElement('img', 'media-thumb');
-                    applyOfflineMediaSource(img, file.url, 'photo');
-                    img.onclick = () => openMediaFullScreen(file.url, 'photo');
+                    img.dataset.journalMediaKey = `exercise:${exercise.id || index}:media:${mediaIndex}:${mediaUrl}`;
+                    applyOfflineMediaSource(img, mediaUrl, 'photo');
+                    img.onclick = () => openMediaFullScreen(mediaUrl, 'photo');
                     mediaWrap.append(img);
                 } else {
                     const video = createElement('video', 'media-thumb');
-                    applyOfflineMediaSource(video, file.url, 'video');
+                    video.dataset.journalMediaKey = `exercise:${exercise.id || index}:media:${mediaIndex}:${mediaUrl}`;
+                    applyOfflineMediaSource(video, mediaUrl, 'video');
                     video.controls = true;
                     mediaWrap.append(video);
                 }
@@ -14443,6 +14619,11 @@ export function renderTopBar() {
 
     // ------- ГАМБУРГЕР (ВСЕГДА СПРАВА) -------
     if (state.currentPage === 'reports' && state.reportsView === 'form') {
+        const barTitle = document.createElement('div');
+        barTitle.className = 'reports-form-topbar-title reports-details-topbar-title';
+        barTitle.textContent = state.reportFormDraft?.id ? 'Редактировать отчет' : 'Новый отчет';
+        topBar.appendChild(barTitle);
+
         const saveBtn = document.createElement('button');
         saveBtn.type = 'button';
         saveBtn.className = 'reports-form-save-top-btn';
@@ -15585,6 +15766,7 @@ export function render() {
 
     const root = document.getElementById('root');
     const reportsMediaMap = collectReportsMediaNodesForPreserve();
+    const journalRecordMediaMap = collectJournalRecordMediaNodesForPreserve();
     const programDetailsMediaMap = isProgramDetailsMediaPreserveRender
         ? new Map()
         : collectProgramDetailsMediaNodesForPreserve();
@@ -15603,6 +15785,7 @@ export function render() {
 
     root.innerHTML = '';
     rememberReportsDetachedMediaNodes(reportsMediaMap);
+    rememberJournalRecordDetachedMediaNodes(journalRecordMediaMap);
     rememberProgramDetailsDetachedMediaNodes(programDetailsMediaMap);
     root.classList.remove('root-programs-list-contained-scroll');
     root.classList.remove('root-supplement-day-contained-scroll');
@@ -15649,8 +15832,10 @@ export function render() {
         renderProgramDetailsPage();
     } else if (state.currentPage === 'journal') {
         renderJournalPage();
+        restoreJournalRecordMediaNodes();
     } else if (state.currentPage === 'journalRecordDetails') {
         renderJournalRecordDetails();
+        restoreJournalRecordMediaNodes();
     } else if (state.currentPage === 'supplements') {
         renderSupplementsPage();
     } else if (state.currentPage === 'meal') {
@@ -16195,6 +16380,11 @@ onAuthStateChanged(auth, async (user) => {
     }
 
     try {
+
+    if (user && exclusiveSessionSignOutPromise) {
+        setStartupLoadingStatus('Р’С‹РїРѕР»РЅСЏРµРј РІС‹С…РѕРґ РёР· Р°РєРєР°СѓРЅС‚Р°...');
+        return;
+    }
 
     unsubscribeAll();
     teardownExclusiveSessionListener();

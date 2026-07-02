@@ -384,10 +384,13 @@ function setupReportsTopBarBorder() {
     const root = document.getElementById('root');
     const topBar = document.querySelector('.top-bar');
     if (!root || !topBar) return;
-    const scrollRoot = document.querySelector('.reports-form-page, .reports-details-page, .reports-summary-page') || root;
+    const scrollRoot = document.querySelector('.reports-form-scroll-host, .reports-details-page, .reports-summary-page, .reports-form-page') || root;
     const summaryBarTitle = topBar.querySelector('.reports-summary-topbar-title');
     const summaryPageTitle = scrollRoot.querySelector?.('.reports-summary-title');
     const isSummaryView = isReportSummaryPageActive() && summaryBarTitle && summaryPageTitle;
+    const formBarTitle = topBar.querySelector('.reports-form-topbar-title');
+    const formPageTitle = scrollRoot.querySelector?.('.reports-form-title');
+    const isFormView = isReportFormPageActive() && formBarTitle && formPageTitle;
 
     const update = () => {
         if (state.currentPage !== 'reports') return;
@@ -403,6 +406,17 @@ function setupReportsTopBarBorder() {
             summaryBarTitle.style.opacity = shouldSwapTitle ? '1' : '0';
             summaryPageTitle.style.opacity = shouldSwapTitle ? '0' : '1';
         }
+
+        if (isFormView) {
+            const topBarRect = topBar.getBoundingClientRect();
+            const titleRect = formPageTitle.getBoundingClientRect();
+            const hiddenPx = topBarRect.bottom - titleRect.top;
+            const threshold = Math.max(10, Math.round((titleRect.height || 34) * 0.5));
+            const shouldSwapTitle = hiddenPx >= threshold;
+
+            formBarTitle.style.opacity = shouldSwapTitle ? '1' : '0';
+            formPageTitle.style.opacity = shouldSwapTitle ? '0' : '1';
+        }
     };
 
     scrollRoot.addEventListener('scroll', update, { passive: true });
@@ -411,6 +425,10 @@ function setupReportsTopBarBorder() {
     if (isSummaryView) {
         summaryBarTitle.style.opacity = '0';
         summaryPageTitle.style.opacity = '1';
+    }
+    if (isFormView) {
+        formBarTitle.style.opacity = '0';
+        formPageTitle.style.opacity = '1';
     }
 
     requestAnimationFrame(update);
@@ -422,6 +440,10 @@ function setupReportsTopBarBorder() {
         if (isSummaryView) {
             summaryBarTitle.style.opacity = '0';
             summaryPageTitle.style.opacity = '1';
+        }
+        if (isFormView) {
+            formBarTitle.style.opacity = '0';
+            formPageTitle.style.opacity = '1';
         }
     };
 }
@@ -535,7 +557,10 @@ function createReportCard(report) {
 
     const card = createElement('div', 'report-summary-card');
     const weight = formatReportWeight(report);
-    const photos = Array.isArray(report?.photos) ? report.photos : [];
+    const photos = (Array.isArray(report?.photos) ? report.photos : [])
+        .filter((photo) => normalizeReportPhotoUrl(photo?.url));
+    const visiblePhotos = photos.slice(0, 4);
+    const hiddenPhotoCount = Math.max(0, photos.length - visiblePhotos.length);
     const comment = String(report?.comment || '').trim();
 
     card.innerHTML = `
@@ -545,13 +570,24 @@ function createReportCard(report) {
                 <strong>${weight}</strong>
             </div>
         </div>
-        <div class="report-summary-card__photos"></div>
-        ${comment ? `<div class="report-summary-comment">${comment.length > 74 ? `${comment.slice(0, 74)}...` : comment}</div>` : ''}
     `;
 
-    const thumbs = card.querySelector('.report-summary-card__photos');
-    for (let i = 0; i < 4; i += 1) {
-        thumbs.append(createReportPhotoThumb(photos[i], i, { photos, reportId: report.id }));
+    if (comment) {
+        const commentEl = createElement('div', 'report-summary-comment');
+        commentEl.textContent = comment;
+        card.querySelector('.report-summary-card__main')?.append(commentEl);
+    }
+
+    if (visiblePhotos.length > 0) {
+        const thumbs = createElement('div', 'report-summary-card__photos');
+        visiblePhotos.forEach((photo, index) => {
+            const thumb = createReportPhotoThumb(photo, index, { photos, reportId: report.id });
+            if (hiddenPhotoCount > 0 && index === visiblePhotos.length - 1) {
+                thumb.append(createElement('span', 'report-photo-thumb__more', `+${hiddenPhotoCount} фото`));
+            }
+            thumbs.append(thumb);
+        });
+        card.append(thumbs);
     }
 
     row.append(dateBlock, card);
@@ -814,6 +850,7 @@ function renderReportFormPage() {
     const root = document.getElementById('root');
     const draft = getReportFormDraft();
     const page = createElement('div', 'reports-form-page create-food create-food-form-page create-food-form-page--keyboard-padding-only');
+    const formScrollHost = createElement('div', 'reports-form-scroll-host create-food-form-scroll-host create-food-form-scroll-host--keyboard-padding-only');
     const title = createElement('h3', 'reports-form-title create-food-sticky-h3', draft.id ? 'Редактировать отчет' : 'Новый отчет');
     const formCard = createElement('div', 'create-food-form-card reports-form-card');
     let syncForm = () => {};
@@ -1000,7 +1037,8 @@ function renderReportFormPage() {
     commentInput.addEventListener('input', syncForm);
     syncForm();
 
-    page.append(title, formCard);
+    formScrollHost.append(title, formCard);
+    page.append(formScrollHost);
     root.append(page);
     setupReportsTopBarBorder();
 }
