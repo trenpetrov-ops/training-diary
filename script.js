@@ -1,4 +1,5 @@
 import { initializeApp } from "firebase/app";
+import { registerPlugin } from '@capacitor/core';
 import "@fontsource/inter/400.css";
 import "@fontsource/inter/500.css";
 import "@fontsource/inter/600.css";
@@ -132,6 +133,8 @@ import {
     replacePlannedTrainingWithCompleted,
     updateJournalRecord
 } from './offline/repositories/journal-repository.js';
+
+const LocalBuildInfo = registerPlugin('LocalBuildInfo');
 
 const TD_STARTUP_PERF_PREFIX = 'td-startup:';
 const TD_STARTUP_PERF_STORAGE_KEY = 'trainingDiary:lastStartupPerf:v1';
@@ -974,6 +977,9 @@ window.showToast = showToast;
 const TOPBAR_BACK_ARROW_MARKUP = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="m3.55 12l7.35 7.35q.375.375.363.875t-.388.875t-.875.375t-.875-.375l-7.7-7.675q-.3-.3-.45-.675T.825 12t.15-.75t.45-.675l7.7-7.7q.375-.375.888-.363t.887.388t.375.875t-.375.875z"></path></svg>`;
 
 let localBuildTrialTickTimer = 0;
+let localBuildProvisioningProfileInfo = null;
+let localBuildProvisioningProfilePromise = null;
+let localBuildProvisioningProfileChecked = false;
 
 function pluralizeRussianUnit(value, one, few, many) {
     const abs = Math.abs(Number(value) || 0);
@@ -1045,7 +1051,7 @@ function ensureLocalBuildTrialStartedAt() {
     return startedAt;
 }
 
-function buildLocalBuildTrialUiState(startedAt) {
+function buildLocalBuildTrialUiStateLegacy(startedAt) {
     if (!Number.isFinite(startedAt) || startedAt <= 0) return null;
 
     const expiresAt = startedAt + LOCAL_BUILD_TRIAL_DURATION_MS;
@@ -1068,7 +1074,7 @@ function buildLocalBuildTrialUiState(startedAt) {
     };
 }
 
-function syncLocalBuildTrialCountdown() {
+function syncLocalBuildTrialCountdownLegacy() {
     if (!isCapacitorIosPlatform()) {
         state.localBuildTrial = null;
         syncBottomNavTrialCountdown('');
@@ -1076,8 +1082,112 @@ function syncLocalBuildTrialCountdown() {
     }
 
     const startedAt = ensureLocalBuildTrialStartedAt();
-    state.localBuildTrial = buildLocalBuildTrialUiState(startedAt);
+    state.localBuildTrial = buildLocalBuildTrialUiStateLegacy(startedAt);
     syncBottomNavTrialCountdown(state.localBuildTrial?.navText || '');
+    return state.localBuildTrial;
+}
+
+function normalizeLocalBuildProvisioningProfileInfo(info) {
+    if (!info || info.available !== true) return null;
+
+    const expiresAtMs = Number(info.expiresAtMs || Date.parse(info.expiresAt || ''));
+    if (!Number.isFinite(expiresAtMs) || expiresAtMs <= 0) return null;
+
+    return {
+        available: true,
+        expiresAtMs,
+        expiresAt: String(info.expiresAt || new Date(expiresAtMs).toISOString()),
+        createdAtMs: Number(info.createdAtMs || Date.parse(info.createdAt || '')) || null,
+        createdAt: info.createdAt || '',
+        uuid: info.uuid || '',
+        name: info.name || '',
+        teamIdentifier: info.teamIdentifier || '',
+        provisionedDevicesCount: Number(info.provisionedDevicesCount || 0) || 0
+    };
+}
+
+async function refreshLocalBuildProvisioningProfileInfo(options = {}) {
+    if (!isCapacitorIosPlatform()) return null;
+    if (localBuildProvisioningProfilePromise) return localBuildProvisioningProfilePromise;
+    if (localBuildProvisioningProfileChecked && options.force !== true) {
+        return localBuildProvisioningProfileInfo;
+    }
+
+    localBuildProvisioningProfilePromise = (async () => {
+        try {
+            const info = await LocalBuildInfo.getProvisioningProfile();
+            localBuildProvisioningProfileInfo = normalizeLocalBuildProvisioningProfileInfo(info);
+        } catch (error) {
+            localBuildProvisioningProfileInfo = null;
+            console.warn('[LocalBuildInfo] provisioning profile read failed:', error?.message || error);
+        } finally {
+            localBuildProvisioningProfileChecked = true;
+            localBuildProvisioningProfilePromise = null;
+        }
+
+        syncLocalBuildTrialCountdown({ requestNativeRefresh: false });
+        return localBuildProvisioningProfileInfo;
+    })();
+
+    return localBuildProvisioningProfilePromise;
+}
+
+function buildLocalBuildTrialUiStateFromExpiresAt(expiresAt, details = {}) {
+    if (!Number.isFinite(expiresAt) || expiresAt <= 0) return null;
+
+    const remainingMs = Math.max(0, expiresAt - Date.now());
+    const totalSeconds = Math.floor(remainingMs / 1000);
+    const days = Math.floor(totalSeconds / (24 * 60 * 60));
+    const hours = Math.floor((totalSeconds % (24 * 60 * 60)) / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+
+    return {
+        startedAt: details.startedAt || null,
+        expiresAt,
+        remainingMs,
+        days,
+        hours,
+        minutes,
+        seconds,
+        source: details.source || 'fallback',
+        profile: details.profile || null,
+        navText: `До окончания подписки ${days} ${pluralizeRussianUnit(days, 'день', 'дня', 'дней')} ${hours} ${pluralizeRussianUnit(hours, 'час', 'часа', 'часов')} ${minutes} ${pluralizeRussianUnit(minutes, 'минута', 'минуты', 'минут')} ${seconds} ${pluralizeRussianUnit(seconds, 'секунда', 'секунды', 'секунд')}`
+    };
+}
+
+function buildLocalBuildTrialUiStateFromFallback(startedAt) {
+    if (!Number.isFinite(startedAt) || startedAt <= 0) return null;
+    return buildLocalBuildTrialUiStateFromExpiresAt(startedAt + LOCAL_BUILD_TRIAL_DURATION_MS, {
+        startedAt,
+        source: 'local-started-at'
+    });
+}
+
+function syncLocalBuildTrialCountdown(options = {}) {
+    if (!isCapacitorIosPlatform()) {
+        state.localBuildTrial = null;
+        syncBottomNavTrialCountdown('');
+        return null;
+    }
+
+    const nativeExpiresAt = Number(localBuildProvisioningProfileInfo?.expiresAtMs || 0);
+    if (Number.isFinite(nativeExpiresAt) && nativeExpiresAt > 0) {
+        state.localBuildTrial = buildLocalBuildTrialUiStateFromExpiresAt(nativeExpiresAt, {
+            source: 'ios-provisioning-profile',
+            profile: localBuildProvisioningProfileInfo
+        });
+    } else {
+        const startedAt = ensureLocalBuildTrialStartedAt();
+        state.localBuildTrial = buildLocalBuildTrialUiStateFromFallback(startedAt);
+    }
+
+    syncBottomNavTrialCountdown(state.localBuildTrial?.navText || '');
+
+    if (options.requestNativeRefresh !== false && !localBuildProvisioningProfileChecked) {
+        void refreshLocalBuildProvisioningProfileInfo();
+    }
+
     return state.localBuildTrial;
 }
 
@@ -2870,14 +2980,14 @@ function collectProgramMediaUrls(programs = []) {
     const urls = [];
     (Array.isArray(programs) ? programs : []).forEach((program) => {
         (Array.isArray(program?.trainingMedia) ? program.trainingMedia : []).forEach((item) => {
-            const url = String(item?.url || '').trim();
+            const url = getTrainingMediaItemUrl(item);
             if (url) urls.push(url);
         });
         (Array.isArray(program?.exercises) ? program.exercises : []).forEach((exercise) => {
             const exercisePhoto = normalizeExercisePhoto(exercise?.photo || exercise?.photoUrl);
             if (exercisePhoto?.url) urls.push(exercisePhoto.url);
             (Array.isArray(exercise?.media) ? exercise.media : []).forEach((item) => {
-                const url = String(item?.url || '').trim();
+                const url = getTrainingMediaItemUrl(item);
                 if (url) urls.push(url);
             });
         });
@@ -2940,18 +3050,18 @@ function collectJournalMediaUrls(records = []) {
     const urls = [];
     (Array.isArray(records) ? records : []).forEach((record) => {
         (Array.isArray(record?.media) ? record.media : []).forEach((item) => {
-            const url = String(item?.url || item?.photoUrl || item?.videoUrl || '').trim();
+            const url = getTrainingMediaItemUrl(item);
             if (url) urls.push(url);
         });
         (Array.isArray(record?.trainingMedia) ? record.trainingMedia : []).forEach((item) => {
-            const url = String(item?.url || item?.photoUrl || item?.videoUrl || '').trim();
+            const url = getTrainingMediaItemUrl(item);
             if (url) urls.push(url);
         });
         (Array.isArray(record?.exercises) ? record.exercises : []).forEach((exercise) => {
             const exercisePhoto = normalizeExercisePhoto(exercise?.photo || exercise?.photoUrl);
             if (exercisePhoto?.url) urls.push(exercisePhoto.url);
             (Array.isArray(exercise?.media) ? exercise.media : []).forEach((item) => {
-                const url = String(item?.url || item?.photoUrl || item?.videoUrl || '').trim();
+                const url = getTrainingMediaItemUrl(item);
                 if (url) urls.push(url);
             });
         });
@@ -5719,6 +5829,19 @@ function getSynchronousOfflineMediaDisplayUrl(url) {
     return getCachedMediaObjectUrlSync(normalized) || offlineMediaDisplayUrlMemoryCache.get(normalized) || '';
 }
 
+function forgetOfflineMediaDisplayUrl(url, sourceUrl = '') {
+    const normalized = normalizeRemoteMediaCacheUrl(url);
+    if (!normalized) return;
+
+    offlineMediaDisplayUrlMemoryCache.delete(normalized);
+
+    const source = String(sourceUrl || '').trim();
+    const decoded = offlineMediaDecodedImageCache.get(normalized);
+    if (!source || decoded?.sourceUrl === source) {
+        offlineMediaDecodedImageCache.delete(normalized);
+    }
+}
+
 export function applyOfflineMediaSource(element, url, type = 'photo') {
     if (!element) return;
     const normalized = String(url || '').trim();
@@ -5728,12 +5851,28 @@ export function applyOfflineMediaSource(element, url, type = 'photo') {
 
     const token = {};
     offlineMediaSourceBindings.set(element, token);
+    let remoteFallbackTried = false;
 
     const rememberLoadedImage = () => {
         if (!(element instanceof HTMLImageElement)) return;
         const loadedSource = String(element.currentSrc || element.src || '').trim();
         if (!loadedSource) return;
         rememberDecodedOfflineMediaImage(normalized, loadedSource, element);
+    };
+
+    const handleImageError = () => {
+        if (offlineMediaSourceBindings.get(element) !== token) return;
+        const failedSource = String(element.currentSrc || element.src || '').trim();
+        forgetOfflineMediaDisplayUrl(normalized, failedSource);
+
+        if (!remoteFallbackTried && /^https?:\/\//i.test(normalized) && failedSource !== normalized) {
+            remoteFallbackTried = true;
+            scheduleRemoteMediaCache(normalized, 'image-error-fallback');
+            window.setTimeout(() => {
+                if (offlineMediaSourceBindings.get(element) !== token) return;
+                assignSource(normalized);
+            }, 0);
+        }
     };
 
     const assignSource = (sourceUrl) => {
@@ -5743,7 +5882,9 @@ export function applyOfflineMediaSource(element, url, type = 'photo') {
             if (element instanceof HTMLImageElement) {
                 element.decoding = 'async';
                 element.removeEventListener('load', rememberLoadedImage);
+                element.removeEventListener('error', handleImageError);
                 element.addEventListener('load', rememberLoadedImage, { once: true });
+                element.addEventListener('error', handleImageError, { once: true });
             }
             element.src = sourceUrl;
             if (type === 'video' && typeof element.load === 'function') {
@@ -6157,7 +6298,7 @@ function replaceTrainingMediaPendingUrl(items = [], pendingUrl, remoteUrl) {
     let changed = false;
     const nextItems = (Array.isArray(items) ? items : []).map((item) => {
         if (!item || typeof item !== 'object') return item;
-        if (String(item.url || '').trim() !== pendingUrl) return item;
+        if (getTrainingMediaItemUrl(item) !== pendingUrl) return item;
         changed = true;
         return { ...item, url: remoteUrl };
     });
@@ -6173,7 +6314,7 @@ function replaceExerciseMediaPendingUrl(exercises = [], exerciseId, pendingUrl, 
         const mediaItems = Array.isArray(exercise.media) ? exercise.media : [];
         exercise.media = mediaItems.map((item) => {
             if (!item || typeof item !== 'object') return item;
-            if (String(item.url || '').trim() !== pendingUrl) return item;
+            if (getTrainingMediaItemUrl(item) !== pendingUrl) return item;
             changed = true;
             return { ...item, url: remoteUrl };
         });
@@ -6241,7 +6382,7 @@ function replaceJournalRecordMediaPendingUrl(recordData = {}, pendingUrl, remote
     let changed = false;
     const nextTrainingMedia = (Array.isArray(recordData.trainingMedia) ? recordData.trainingMedia : []).map((item) => {
         if (!item || typeof item !== 'object') return item;
-        if (String(item.url || '').trim() !== pendingUrl) return item;
+        if (getTrainingMediaItemUrl(item) !== pendingUrl) return item;
         changed = true;
         return { ...item, url: remoteUrl };
     });
@@ -6262,7 +6403,7 @@ function replaceJournalRecordMediaPendingUrl(recordData = {}, pendingUrl, remote
         if (!Array.isArray(exercise.media)) return;
         exercise.media = exercise.media.map((item) => {
             if (!item || typeof item !== 'object') return item;
-            if (String(item.url || '').trim() !== pendingUrl) return item;
+            if (getTrainingMediaItemUrl(item) !== pendingUrl) return item;
             changed = true;
             return { ...item, url: remoteUrl };
         });
@@ -6280,13 +6421,13 @@ function replaceJournalRecordMediaPendingUrl(recordData = {}, pendingUrl, remote
 function collectJournalRecordPendingMediaUrls(recordData = {}) {
     const urls = [];
     (Array.isArray(recordData.trainingMedia) ? recordData.trainingMedia : []).forEach((item) => {
-        urls.push(item?.url);
+        urls.push(getTrainingMediaItemUrl(item));
     });
     (Array.isArray(recordData.exercises) ? recordData.exercises : []).forEach((exercise) => {
         const exercisePhoto = normalizeExercisePhoto(exercise?.photo || exercise?.photoUrl);
         urls.push(exercisePhoto?.url);
         (Array.isArray(exercise?.media) ? exercise.media : []).forEach((item) => {
-            urls.push(item?.url);
+            urls.push(getTrainingMediaItemUrl(item));
         });
     });
     return normalizePendingMediaUrls(urls);
@@ -6681,9 +6822,25 @@ function normalizeTrainingMediaReferenceUrl(url) {
     return String(url || '').trim();
 }
 
+function getTrainingMediaItemUrl(item) {
+    if (typeof item === 'string') {
+        return normalizeTrainingMediaReferenceUrl(item);
+    }
+    if (!item || typeof item !== 'object') return '';
+    return normalizeTrainingMediaReferenceUrl(item.url || item.photoUrl || item.videoUrl);
+}
+
+function getTrainingMediaItemType(item, fallbackUrl = '') {
+    const explicit = String(item?.type || '').trim();
+    if (explicit) return explicit;
+
+    const url = String(fallbackUrl || getTrainingMediaItemUrl(item) || '').trim();
+    return /\.(mp4|mov|m4v|avi|webm)(?:[?#].*)?$/i.test(url) ? 'video' : 'photo';
+}
+
 function mediaObjectReferencesUrl(item, targetUrl) {
     if (!item || !targetUrl) return false;
-    return normalizeTrainingMediaReferenceUrl(item.url || item.photoUrl || item.videoUrl) === targetUrl;
+    return getTrainingMediaItemUrl(item) === targetUrl;
 }
 
 function journalExerciseReferencesMediaUrl(exercise, targetUrl) {
@@ -6902,7 +7059,9 @@ function renderMediaPreview(container, media, options = {}) {
     const deleteMessage = options.deleteMessage || 'Удалить фото?';
 
     const openPreview = (file, index, initialDisplayUrl = '') => {
-        openMediaFullScreen(file.url, file.type || 'photo', {
+        const mediaUrl = getTrainingMediaItemUrl(file);
+        if (!mediaUrl) return;
+        openMediaFullScreen(mediaUrl, getTrainingMediaItemType(file, mediaUrl), {
             media,
             index,
             initialDisplayUrl,
@@ -6914,14 +7073,18 @@ function renderMediaPreview(container, media, options = {}) {
     container.innerHTML = ''; // Очистить контейнер
 
     media.forEach((file, index) => {
+        const mediaUrl = getTrainingMediaItemUrl(file);
+        const mediaType = getTrainingMediaItemType(file, mediaUrl);
+        if (!mediaUrl) return;
+
         const mediaItem = createElement('div', 'media-item');
         mediaItem.style.position = 'relative';
         mediaItem.style.display = 'inline-block';
 
         // === Если фото ===
-        if (file.type === 'photo') {
+        if (mediaType === 'photo') {
             const img = createElement('img');
-            applyOfflineMediaSource(img, file.url, 'photo');
+            applyOfflineMediaSource(img, mediaUrl, 'photo');
             img.className = 'media-thumb';
             img.style.width = '60px';
             img.style.height = '60px';
@@ -6941,9 +7104,9 @@ function renderMediaPreview(container, media, options = {}) {
         }
 
         // === Если видео — показываем миниплеер ===
-        if (file.type === 'video') {
+        if (mediaType === 'video') {
             const video = createElement('video');
-            applyOfflineMediaSource(video, file.url, 'video');
+            applyOfflineMediaSource(video, mediaUrl, 'video');
             video.className = 'media-thumb';
             video.muted = true;
             video.playsInline = true; // чтобы не развернулось в полный экран на iPhone
@@ -6974,7 +7137,7 @@ function renderMediaPreview(container, media, options = {}) {
 
 
         delBtn.addEventListener('click', async () => {
-            const urlToDrop = typeof file.url === 'string' ? file.url : '';
+            const urlToDrop = getTrainingMediaItemUrl(file);
             if (urlToDrop) await deleteUserFirebaseStorageFileByDownloadUrl(urlToDrop);
             media.splice(index, 1);      // Удаляем из массива
             renderMediaPreview(container, media); // Перерисовываем
@@ -7196,7 +7359,7 @@ async function saveTrainingNote(programId, note, media = []) {
             trainingNote: note,
             trainingMedia: media
         });
-        await attachPendingMediaTargetsByUrls(media.map((item) => item?.url), {
+        await attachPendingMediaTargetsByUrls(media.map(getTrainingMediaItemUrl), {
             type: 'program-training-media',
             docPath: programDocPath
         });
@@ -7222,11 +7385,17 @@ async function saveExerciseNote(programId, exerciseId, note, media = []) {
     exercise.note = note;
 
     if (media) {
-        exercise.media = media.map((item) => ({
-            url: item.url,
-            type: item.type || (item.url.endsWith('.mp4') ? 'video' : 'photo'),
-            addedAt: Date.now()
-        }));
+        exercise.media = media
+            .map((item) => {
+                const mediaUrl = getTrainingMediaItemUrl(item);
+                if (!mediaUrl) return null;
+                return {
+                    url: mediaUrl,
+                    type: getTrainingMediaItemType(item, mediaUrl),
+                    addedAt: Number(item?.addedAt || 0) || Date.now()
+                };
+            })
+            .filter(Boolean);
     }
 
     const cleanedExercises = JSON.parse(JSON.stringify(program.exercises));
@@ -7237,7 +7406,7 @@ async function saveExerciseNote(programId, exerciseId, note, media = []) {
         updateProgramDocument(programsCollection, programId, {
             exercises: cleanedExercises
         });
-        await attachPendingMediaTargetsByUrls(media.map((item) => item?.url), {
+        await attachPendingMediaTargetsByUrls(media.map(getTrainingMediaItemUrl), {
             type: 'program-exercise-media',
             docPath: programDocPath,
             exerciseId
@@ -9838,9 +10007,13 @@ exerciseHeader.addEventListener('click', (event) => {
                     mediaContainer.style.marginTop = '10px';
 
                     exercise.media.forEach((file, mediaIndex) => {
-                        if (file.type === 'photo') {
+                        const mediaUrl = getTrainingMediaItemUrl(file);
+                        const mediaType = getTrainingMediaItemType(file, mediaUrl);
+                        if (!mediaUrl) return;
+
+                        if (mediaType === 'photo') {
                             const img = createElement('img');
-                            applyOfflineMediaSource(img, file.url, 'photo');
+                            applyOfflineMediaSource(img, mediaUrl, 'photo');
                             img.className = 'note-media-image';
                             img.style.width = '40px';
                             img.style.height = '40px';
@@ -9850,7 +10023,7 @@ exerciseHeader.addEventListener('click', (event) => {
                             img.style.cursor = 'pointer';
                             img.addEventListener('click', (e) => {
                                 e.stopPropagation();
-                                openMediaFullScreen(file.url, 'photo', {
+                                openMediaFullScreen(mediaUrl, 'photo', {
                                     media: exercise.media,
                                     index: mediaIndex,
                                     initialDisplayUrl: img.currentSrc || img.src || ''
@@ -9859,16 +10032,16 @@ exerciseHeader.addEventListener('click', (event) => {
                             attachMediaLongPressDelete(img, async () => {
                                 const nextMedia = (exercise.media || []).filter((item) => item !== file);
                                 await saveExerciseNote(selectedProgram.id, exercise.id, exercise.note || '', nextMedia);
-                                await deleteTrainingMediaStorageIfUnusedByJournal(file.url);
+                                await deleteTrainingMediaStorageIfUnusedByJournal(mediaUrl);
                                 render();
                             }, {
                                 message: 'Удалить фото из комментария?'
                             });
                             mediaContainer.append(img);
                         }
-                        if (file.type === 'video') {
+                        if (mediaType === 'video') {
                             const videoThumb = createElement('video');
-                            applyOfflineMediaSource(videoThumb, file.url, 'video');
+                            applyOfflineMediaSource(videoThumb, mediaUrl, 'video');
                             videoThumb.className = 'note-media-video-thumb';
                             videoThumb.muted = true;
                             videoThumb.playsInline = true;
@@ -9878,7 +10051,7 @@ exerciseHeader.addEventListener('click', (event) => {
                             videoThumb.style.borderRadius = '5px';
                             videoThumb.style.marginRight = '7px';
                             videoThumb.style.cursor = 'pointer';
-                            videoThumb.onclick = () => openMediaFullScreen(file.url, 'video');
+                            videoThumb.onclick = () => openMediaFullScreen(mediaUrl, 'video');
                             videoThumb.addEventListener("click", (e) => e.stopPropagation());
                             mediaContainer.append(videoThumb);
                         }
@@ -10025,9 +10198,13 @@ if (hasTrainingNote) {
     mediaContainer.style.marginTop = '5px';
 
     selectedProgram.trainingMedia.forEach((file, mediaIndex) => {
-      if (file.type === 'photo') {
+      const mediaUrl = getTrainingMediaItemUrl(file);
+      const mediaType = getTrainingMediaItemType(file, mediaUrl);
+      if (!mediaUrl) return;
+
+      if (mediaType === 'photo') {
         const img = createElement('img');
-        applyOfflineMediaSource(img, file.url, 'photo');
+        applyOfflineMediaSource(img, mediaUrl, 'photo');
         Object.assign(img.style, {
           width: '30px',
           height: '30px',
@@ -10037,7 +10214,7 @@ if (hasTrainingNote) {
         });
         img.addEventListener('click', (event) => {
           event.stopPropagation();
-          openMediaFullScreen(file.url, 'photo', {
+          openMediaFullScreen(mediaUrl, 'photo', {
             media: selectedProgram.trainingMedia,
             index: mediaIndex,
             initialDisplayUrl: img.currentSrc || img.src || ''
@@ -10046,18 +10223,18 @@ if (hasTrainingNote) {
         attachMediaLongPressDelete(img, async () => {
           const nextMedia = (selectedProgram.trainingMedia || []).filter((item) => item !== file);
           await saveTrainingNote(selectedProgram.id, selectedProgram.trainingNote || '', nextMedia);
-          await deleteTrainingMediaStorageIfUnusedByJournal(file.url);
+          await deleteTrainingMediaStorageIfUnusedByJournal(mediaUrl);
           render();
         }, {
           message: 'Удалить фото из комментария тренировки?'
         });
         mediaContainer.append(img);
-      } else if (file.type === 'video') {
+      } else if (mediaType === 'video') {
         const videoThumb = createElement('video');
         Object.assign(videoThumb, {
-          src: file.url,
           muted: true,
         });
+        applyOfflineMediaSource(videoThumb, mediaUrl, 'video');
         Object.assign(videoThumb.style, {
           width: '30px',
           height: '30px',
@@ -10065,7 +10242,7 @@ if (hasTrainingNote) {
           borderRadius: '5px',
           cursor: 'pointer',
         });
-        videoThumb.onclick = () => openMediaFullScreen(file.url, 'video');
+        videoThumb.onclick = () => openMediaFullScreen(mediaUrl, 'video');
         mediaContainer.append(videoThumb);
       }
     });
@@ -10186,9 +10363,10 @@ function getFullscreenPhotoItems(url, type, media) {
             if (typeof item === 'string') {
                 return { url: item, type: 'photo', sourceIndex, sourceItem: item };
             }
+            const mediaUrl = getTrainingMediaItemUrl(item);
             return {
-                url: String(item?.url || '').trim(),
-                type: item?.type || 'photo',
+                url: mediaUrl,
+                type: getTrainingMediaItemType(item, mediaUrl),
                 sourceIndex,
                 sourceItem: item
             };
@@ -13123,8 +13301,11 @@ editBtn.addEventListener('click', () => {
         if (record.trainingMedia && record.trainingMedia.length > 0) {
             const mediaWrap = createElement('div', 'media-wrap');
             record.trainingMedia.forEach((file, mediaIndex) => {
-                const mediaUrl = String(file?.url || '').trim();
-                if (file.type === 'photo') {
+                const mediaUrl = getTrainingMediaItemUrl(file);
+                const mediaType = getTrainingMediaItemType(file, mediaUrl);
+                if (!mediaUrl) return;
+
+                if (mediaType === 'photo') {
                     const img = createElement('img', 'media-thumb');
                     img.dataset.journalMediaKey = `training:${mediaIndex}:${mediaUrl}`;
                     applyOfflineMediaSource(img, mediaUrl, 'photo');
@@ -13259,8 +13440,11 @@ editBtn.addEventListener('click', () => {
         if (exercise.media && exercise.media.length > 0) {
             const mediaWrap = createElement('div', 'media-wrap');
             exercise.media.forEach((file, mediaIndex) => {
-                const mediaUrl = String(file?.url || '').trim();
-                if (file.type === 'photo') {
+                const mediaUrl = getTrainingMediaItemUrl(file);
+                const mediaType = getTrainingMediaItemType(file, mediaUrl);
+                if (!mediaUrl) return;
+
+                if (mediaType === 'photo') {
                     const img = createElement('img', 'media-thumb');
                     img.dataset.journalMediaKey = `exercise:${exercise.id || index}:media:${mediaIndex}:${mediaUrl}`;
                     applyOfflineMediaSource(img, mediaUrl, 'photo');
@@ -14147,13 +14331,13 @@ function attachCycleDataListeners() {
 function applyPendingAppleHealthSyncReturn() {
     const pending = state.appleHealthSyncReturn;
     if (!pending || pending._handled) return;
-    if (pending.target !== 'mealBurned') return;
+    if (pending.target !== 'mealBurned' && pending.target !== 'mealMainBurned') return;
     if (!state.selectedCycleId) return;
 
     state.currentPage = 'meal';
-    state.mealView = 'burnedSummary';
+    state.mealView = pending.target === 'mealMainBurned' ? 'main' : 'burnedSummary';
     if (pending.date) {
-        state.mealBurnedSummaryDate = pending.date;
+        state.mealBurnedSummaryDate = pending.target === 'mealMainBurned' ? null : pending.date;
         state.selectedDate = pending.date;
     }
     pending._handled = true;
@@ -15054,6 +15238,22 @@ export function requestAppViewportHeightSync() {
     window.setTimeout(sync, 120);
     window.setTimeout(sync, 360);
 }
+
+function handleAppMediaPickerReturned() {
+    const syncAfterNativePicker = () => {
+        requestAppChromeSync();
+        requestAppViewportHeightSync();
+        scheduleRootScrollLockState();
+    };
+
+    syncAfterNativePicker();
+    requestAnimationFrame(syncAfterNativePicker);
+    window.setTimeout(syncAfterNativePicker, 80);
+    window.setTimeout(syncAfterNativePicker, 240);
+    window.setTimeout(syncAfterNativePicker, 520);
+}
+
+window.addEventListener('app-media-picker-returned', handleAppMediaPickerReturned);
 
 function readCssPxVar(name, fallback = 0) {
     try {

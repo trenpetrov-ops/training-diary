@@ -12153,6 +12153,22 @@ html.meal-reorder-lock #root {
     line-height: 1.1;
     color: #6f6f76;
 }
+.meal-summary-burned-btn {
+    appearance: none;
+    -webkit-appearance: none;
+    border: 0;
+    padding: 0;
+    margin: 0;
+    background: transparent;
+    font-family: inherit;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition: transform 0.18s ease, color 0.18s ease;
+}
+.meal-summary-burned-btn.meal-control-pressed {
+    transform: scale(0.96);
+    color: #6da2dc;
+}
 .meal-summary-center {
     position: relative;
     display: flex;
@@ -15944,6 +15960,11 @@ input.meal-goal-wheel-sub.meal-goal-wheel-sub-input {
     transform-style: preserve-3d;
     white-space: nowrap;
 }
+.meal-goal-tabs--main {
+    width: 100%;
+    justify-content: center;
+    gap: 62px;
+}
 .meal-goal-tabs::-webkit-scrollbar {
     display: none;
 }
@@ -16005,6 +16026,169 @@ input.meal-goal-wheel-sub.meal-goal-wheel-sub-input {
 .meal-goal-sections-wrap {
     margin-top: 0;
     overflow: hidden;
+}
+.meal-goal-main-panel {
+    margin-top: 0;
+}
+.meal-goal-active-block .meal-goal-section {
+    padding-bottom: 28px;
+}
+.meal-goal-variant-title {
+    padding: 0 21px;
+    margin: 4px 0 10px;
+    font-size: 13px;
+    font-weight: 700;
+    color: #6b7280;
+}
+.meal-goal-variant-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    padding: 0 16px 18px;
+}
+.meal-goal-variant-tile {
+    position: relative;
+    min-height: 92px;
+    border: 0.5px solid #d8dde6;
+    border-radius: 17px;
+    background: #fff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+    padding: 13px 34px 13px 13px;
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 7px;
+    color: #111827;
+}
+.meal-goal-variant-tile-title {
+    font-size: 14px;
+    font-weight: 750;
+    line-height: 1.15;
+}
+.meal-goal-variant-tile-description {
+    font-size: 12px;
+    line-height: 1.25;
+    color: #6b7280;
+}
+.meal-goal-variant-tile-arrow {
+    position: absolute;
+    right: 9px;
+    top: 50%;
+    width: 22px;
+    height: 22px;
+    transform: translateY(-50%);
+    color: #9ca3af;
+}
+.meal-goal-variant-tile-arrow svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+}
+.meal-goal-activity-section {
+    padding-bottom: 30px;
+}
+.meal-goal-activity-hint {
+    margin: 11px 5px 16px;
+    font-size: 13px;
+    line-height: 1.35;
+    color: #6b7280;
+}
+.meal-goal-activity-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+.meal-goal-activity-card {
+    border-radius: 19px;
+    border: 0.5px solid #d8dde6;
+    background: #fff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+.meal-goal-activity-card-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+.meal-goal-activity-card-icon {
+    width: 39px;
+    height: 39px;
+    border-radius: 15px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+}
+.meal-goal-activity-card--active .meal-goal-activity-card-icon {
+    color: #e2764f;
+    background: rgba(226, 118, 79, 0.13);
+}
+.meal-goal-activity-card--steps .meal-goal-activity-card-icon {
+    color: #4c9a78;
+    background: rgba(76, 154, 120, 0.13);
+}
+.meal-goal-activity-card-icon svg {
+    width: 23px;
+    height: 23px;
+    display: block;
+}
+.meal-goal-activity-card--active .meal-goal-activity-card-icon svg path:first-child,
+.meal-goal-activity-card--steps .meal-goal-activity-card-icon svg {
+    fill: currentColor;
+}
+.meal-goal-activity-card--active .meal-goal-activity-card-icon svg path:last-child {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+.meal-goal-activity-card-text {
+    min-width: 0;
+}
+.meal-goal-activity-card-title {
+    font-size: 15px;
+    line-height: 1.15;
+    font-weight: 800;
+    color: #111827;
+}
+.meal-goal-activity-card-description {
+    margin-top: 4px;
+    font-size: 12.5px;
+    line-height: 1.3;
+    color: #6b7280;
+}
+.meal-goal-activity-input-wrap {
+    height: 43px;
+    border-radius: 13px;
+    border: 1px solid #e1e4ea;
+    background: #f8f8fa;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.meal-goal-activity-input {
+    width: 100%;
+    min-width: 0;
+    height: 100%;
+    border: none;
+    background: transparent;
+    outline: none;
+    font-size: 18px;
+    font-weight: 750;
+    color: #111827;
+    text-align: right;
+}
+.meal-goal-activity-input-unit {
+    flex: 0 0 auto;
+    font-size: 12px;
+    font-weight: 700;
+    color: #6b7280;
 }
 .meal-goal-tab-carousel {
     display: flex;
@@ -21222,15 +21406,19 @@ html.program-reorder-lock #root {
     flex-direction: column;
     gap: 12px;
 }
-.meal-apple-health-summary-card, .meal-apple-health-balance-card, .meal-apple-health-stat, .meal-apple-health-footer {
+.meal-apple-health-summary-card, .meal-apple-health-energy-card, .meal-apple-health-footer {
     background: #fff;
     border: 0.5px solid #d8dde6;
     box-shadow: 0 1px 4px rgba(0, 0, 0, 0.07);
 }
 .meal-apple-health-summary-card {
     border-radius: 22px;
-    padding: 18px 18px 16px;
-    background: linear-gradient(180deg, #ffffff 0%, #f5f9ff 100%);
+    padding: 16px;
+    background: linear-gradient(135deg, #ffffff 0%, #f4f8ff 100%);
+    display: grid;
+    grid-template-columns: minmax(0, 0.95fr) minmax(128px, 1fr);
+    gap: 14px;
+    align-items: stretch;
 }
 .meal-apple-health-summary-kicker {
     font-size: 12px;
@@ -21246,76 +21434,296 @@ html.program-reorder-lock #root {
     gap: 4px;
     margin-top: 14px;
 }
-.meal-apple-health-summary-value {
-    font-size: 34px;
-    line-height: 1;
-    font-weight: 700;
-    color: #111827;
-}
-.meal-apple-health-summary-value span {
-    font-size: 16px;
-    font-weight: 600;
-    color: #5a6a7d;
-}
-.meal-apple-health-summary-label {
-    font-size: 14px;
-    line-height: 1.35;
-    color: #627285;
-}
-.meal-apple-health-balance-grid {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
-}
-.meal-apple-health-balance-card {
-    min-height: 84px;
-    border-radius: 16px;
+.meal-apple-health-summary-total {
+    min-width: 0;
+    border-radius: 18px;
     padding: 14px 12px;
+    background: linear-gradient(180deg, rgba(69, 143, 225, 0.12) 0%, rgba(69, 143, 225, 0.05) 100%);
     display: flex;
     flex-direction: column;
+    justify-content: center;
+    gap: 7px;
+}
+.meal-apple-health-summary-icon {
+    width: 38px;
+    height: 38px;
+    border-radius: 15px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #2f7ed0;
+    background: rgba(47, 126, 208, 0.11);
+}
+.meal-apple-health-summary-icon svg {
+    width: 24px;
+    height: 24px;
+    display: block;
+    fill: currentColor;
+}
+.meal-apple-health-summary-value {
+    font-size: 36px;
+    line-height: 1;
+    font-weight: 800;
+    color: #111827;
+    letter-spacing: -0.05em;
+}
+.meal-apple-health-summary-value .meal-apple-health-kcal-unit {
+    font-size: 13px;
+    font-weight: 600;
+    color: #5a6a7d;
+    letter-spacing: 0;
+}
+.meal-apple-health-summary-label {
+    font-size: 13px;
+    line-height: 1.35;
+    color: #627285;
+    font-weight: 650;
+}
+.meal-apple-health-summary-breakdown {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.meal-apple-health-summary-mini {
+    min-height: 58px;
+    border-radius: 16px;
+    padding: 10px 10px 10px 12px;
+    background: rgba(255, 255, 255, 0.78);
+    border: 0.5px solid rgba(202, 211, 224, 0.92);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+.meal-apple-health-summary-mini-text {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.meal-apple-health-summary-mini-text > span {
+    font-size: 11.5px;
+    line-height: 1.2;
+    color: #6b7788;
+    font-weight: 650;
+}
+.meal-apple-health-summary-mini-text strong {
+    font-size: 17px;
+    line-height: 1;
+    color: #121826;
+    font-weight: 800;
+    white-space: nowrap;
+}
+.meal-apple-health-target-divider {
+    margin: 0 2px;
+    color: #9aa4b2;
+    font-weight: 750;
+}
+.meal-apple-health-target-value {
+    color: #66758a;
+    font-weight: 750;
+}
+.meal-apple-health-kcal-unit {
+    font-size: 0.72em;
+    font-weight: 650;
+    color: #6a7584;
+    letter-spacing: 0;
+}
+.meal-apple-health-summary-mini-icon {
+    width: 30px;
+    height: 30px;
+    flex: 0 0 auto;
+    border-radius: 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+.meal-apple-health-summary-mini-icon svg {
+    width: 19px;
+    height: 19px;
+    display: block;
+}
+.meal-apple-health-summary-mini-icon--goal {
+    position: relative;
+    width: 34px;
+    height: 34px;
+    border-radius: 14px;
+    background: conic-gradient(
+        #3e8ce1 var(--meal-health-goal-progress, 0deg),
+        rgba(206, 214, 224, 0.9) 0deg
+    );
+}
+.meal-apple-health-summary-mini-icon--goal::before {
+    content: "";
+    position: absolute;
+    inset: 3px;
+    border-radius: 11px;
+    background: #fff;
+}
+.meal-apple-health-summary-mini-icon--goal svg {
+    position: relative;
+    z-index: 1;
+    width: 18px;
+    height: 18px;
+}
+.meal-apple-health-summary-mini-icon--resting {
+    color: #5791d3;
+    background: rgba(87, 145, 211, 0.13);
+}
+.meal-apple-health-summary-mini-icon--resting svg {
+    fill: currentColor;
+}
+.meal-apple-health-summary-mini-icon--resting .meal-apple-health-summary-mini-icon-cut {
+    fill: none;
+    stroke: #fff;
+    stroke-width: 2;
+    stroke-linecap: round;
+}
+.meal-apple-health-summary-mini-icon--active {
+    color: #e2764f;
+    background: rgba(226, 118, 79, 0.13);
+}
+.meal-apple-health-summary-mini-icon--active svg path:first-child {
+    fill: currentColor;
+}
+.meal-apple-health-summary-mini-icon--active svg path:last-child {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+.meal-apple-health-summary-mini-icon--steps {
+    color: #4c9a78;
+    background: rgba(76, 154, 120, 0.13);
+}
+.meal-apple-health-summary-mini-icon--steps svg {
+    fill: currentColor;
+}
+.meal-apple-health-summary-mini-icon--active.meal-apple-health-summary-mini-icon--goal,
+.meal-apple-health-summary-mini-icon--steps.meal-apple-health-summary-mini-icon--goal {
+    background: conic-gradient(
+        #3e8ce1 var(--meal-health-goal-progress, 0deg),
+        rgba(206, 214, 224, 0.9) 0deg
+    );
+}
+@media (max-width: 380px) {
+    .meal-apple-health-summary-card {
+        grid-template-columns: 1fr;
+    }
+    .meal-apple-health-summary-total {
+        min-height: 126px;
+    }
+}
+.meal-apple-health-energy-card {
+    border-radius: 18px;
+    padding: 12px;
+    background: #fff;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+    gap: 10px;
+    align-items: stretch;
+}
+.meal-apple-health-energy-food,
+.meal-apple-health-energy-result {
+    min-width: 0;
+    border-radius: 15px;
+    padding: 12px;
+    display: flex;
+    align-items: center;
     justify-content: space-between;
     gap: 10px;
 }
-.meal-apple-health-balance-card span {
+.meal-apple-health-energy-food {
+    background: rgba(69, 143, 225, 0.08);
+}
+.meal-apple-health-energy-result {
+    background: rgba(28, 34, 44, 0.045);
+}
+.meal-apple-health-energy-card.is-deficit .meal-apple-health-energy-result {
+    background: rgba(61, 151, 98, 0.09);
+}
+.meal-apple-health-energy-card.is-surplus .meal-apple-health-energy-result {
+    background: rgba(210, 126, 72, 0.1);
+}
+.meal-apple-health-energy-icon {
+    width: 34px;
+    height: 34px;
+    flex: 0 0 auto;
+    border-radius: 13px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+.meal-apple-health-energy-icon svg {
+    width: 20px;
+    height: 20px;
+    display: block;
+}
+.meal-apple-health-energy-icon--food {
+    color: #2f7ed0;
+    background: rgba(47, 126, 208, 0.12);
+}
+.meal-apple-health-energy-icon--food svg {
+    fill: currentColor;
+}
+.meal-apple-health-energy-icon--result {
+    color: #657184;
+    background: rgba(101, 113, 132, 0.12);
+}
+.meal-apple-health-energy-icon--result svg {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+.meal-apple-health-energy-card.is-deficit .meal-apple-health-energy-icon--result {
+    color: #2f8f62;
+    background: rgba(47, 143, 98, 0.14);
+}
+.meal-apple-health-energy-card.is-surplus .meal-apple-health-energy-icon--result {
+    color: #d07a44;
+    background: rgba(208, 122, 68, 0.15);
+}
+.meal-apple-health-energy-text {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+.meal-apple-health-energy-result .meal-apple-health-energy-text {
+    align-items: flex-end;
+    text-align: right;
+}
+.meal-apple-health-energy-text > span {
     font-size: 12px;
     line-height: 1.2;
-    color: #708094;
+    color: #6c7889;
+    font-weight: 650;
 }
-.meal-apple-health-balance-card strong {
+.meal-apple-health-energy-text strong {
     font-size: 18px;
     line-height: 1.05;
     color: #111827;
+    font-weight: 800;
+    white-space: nowrap;
 }
-.meal-apple-health-balance-card.is-positive strong {
-    color: #1f7a44;
+.meal-apple-health-energy-card.is-deficit .meal-apple-health-energy-result strong {
+    color: #257b4f;
 }
-.meal-apple-health-balance-card.is-negative strong {
-    color: #9a3434;
+.meal-apple-health-energy-card.is-surplus .meal-apple-health-energy-result strong {
+    color: #ac5f31;
 }
-.meal-apple-health-stats-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-}
-.meal-apple-health-stat {
-    min-height: 86px;
-    border-radius: 16px;
-    padding: 14px 12px;
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    gap: 10px;
-}
-.meal-apple-health-stat span {
-    font-size: 12px;
-    line-height: 1.3;
-    color: #6f7d8d;
-}
-.meal-apple-health-stat strong {
-    font-size: 18px;
-    line-height: 1.1;
-    font-weight: 700;
-    color: #111827;
+@media (max-width: 380px) {
+    .meal-apple-health-energy-card {
+        grid-template-columns: 1fr;
+    }
+    .meal-apple-health-energy-result .meal-apple-health-energy-text {
+        align-items: flex-start;
+        text-align: left;
+    }
 }
 .meal-apple-health-footer {
     border-radius: 16px;
@@ -23003,19 +23411,55 @@ body.meal-barcode-native-scanner-active .meal-main-layer {
 }
 
 .reports-page {
+    height: var(--app-height, 100dvh);
     min-height: 0;
     width: 100%;
-    flex: 0 0 auto;
     box-sizing: border-box;
-    padding: 8px 10px calc(var(--bottom-nav-clearance) + 18px);
+    padding: 0;
     background: #eeeff3;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.reports-page-sticky-header {
+    flex: 0 0 auto;
+    padding: 0 10px;
+    background: #eeeff3;
+    border-bottom: 1px solid transparent;
+    transition: border-bottom-color 0.12s ease;
+    z-index: 30;
+}
+
+.reports-page-sticky-header.create-food-sticky-header--stuck {
+    border-bottom-color: rgba(17, 24, 39, 0.1);
+}
+
+.reports-page-sticky-header .top-bar--reports {
+    position: static;
+    padding-left: 13px;
+    padding-right: 13px;
+    border-bottom: none;
+}
+
+.reports-page-scroll-host {
+    flex: 1 1 auto;
+    min-height: 0;
+    width: 100%;
+    box-sizing: border-box;
+    padding: 0px 10px calc(var(--bottom-nav-clearance) + 18px);
+    overflow-y: auto;
+    overflow-x: hidden;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-y: contain;
 }
 
 .reports-page-title {
-    margin: 4px 2px 16px;
-    font-size: 22px;
-    line-height: 1.15;
-    font-weight: 800;
+    margin: 0;
+    padding: 12px 0 5px 8px;
+    background: #eeeff3;
+    font-size: 19px;
+    font-weight: 700;
     color: #111827;
 }
 
@@ -23023,6 +23467,7 @@ body.meal-barcode-native-scanner-active .meal-main-layer {
     display: flex;
     flex-direction: column;
     gap: 8px;
+    padding-top: 16px;
 }
 
 .reports-empty-state {
@@ -23363,7 +23808,7 @@ button.action-btn.action-delete.report-action-delete.report-action-delete-presse
     height: 15px;
 }
 .reports-form-page {
-    height: calc(var(--app-height, 100dvh) - var(--top-bar-height));
+    height: var(--app-height, 100dvh);
     min-height: 0;
     box-sizing: border-box;
     padding: 0;
@@ -23379,11 +23824,35 @@ button.action-btn.action-delete.report-action-delete.report-action-delete-presse
     min-height: 0;
     width: 100%;
     box-sizing: border-box;
-    padding: 8px 10px calc(var(--safe-bottom) + 22px);
+    padding: 0 10px calc(var(--safe-bottom) + 22px);
     overflow-y: auto;
     overflow-x: hidden;
     -webkit-overflow-scrolling: touch;
     overscroll-behavior-y: contain;
+}
+
+.reports-form-sticky-header {
+    flex: 0 0 auto;
+    padding: 8px 10px 0;
+    background: #eeeff3;
+    z-index: 30;
+}
+
+.reports-form-page .reports-form-sticky-header {
+    padding: 0 10px;
+    border-bottom: 1px solid transparent;
+    transition: border-bottom-color 0.12s ease;
+}
+
+.reports-form-page .reports-form-sticky-header.create-food-sticky-header--stuck {
+    border-bottom-color: rgba(17, 24, 39, 0.1);
+}
+
+.reports-form-sticky-header .top-bar--reports-form {
+    position: static;
+    padding-left: 13px;
+    padding-right: 13px;
+    border-bottom: none;
 }
 
 .reports-summary-page {
@@ -23515,7 +23984,9 @@ button.action-btn.action-delete.report-action-delete.report-action-delete-presse
 }
 
 .reports-form-title {
-    margin: 4px 2px 16px;
+    margin: 0;
+    padding: 12px 2px 8px;
+    background: #eeeff3;
     color: #111827;
     font-size: 24px;
     line-height: 1.12;

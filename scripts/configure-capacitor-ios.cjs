@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const CALLBACK_SCHEME = 'App';
 const IOS_DEPLOYMENT_TARGET = '15.5';
@@ -9,6 +10,12 @@ const appDelegatePath = path.join(root, 'ios', 'App', 'App', 'AppDelegate.swift'
 const mainStoryboardPath = path.join(root, 'ios', 'App', 'App', 'Base.lproj', 'Main.storyboard');
 const podfilePath = path.join(root, 'ios', 'App', 'Podfile');
 const xcodeProjectPath = path.join(root, 'ios', 'App', 'App.xcodeproj', 'project.pbxproj');
+const iosAppDir = path.join(root, 'ios', 'App', 'App');
+const iosCapacitorConfigPath = path.join(iosAppDir, 'capacitor.config.json');
+const localBuildInfoPluginName = 'LocalBuildInfoPlugin';
+const localBuildInfoPluginFileName = `${localBuildInfoPluginName}.swift`;
+const localBuildInfoPluginSourcePath = path.join(root, 'native', 'ios', localBuildInfoPluginFileName);
+const localBuildInfoPluginTargetPath = path.join(iosAppDir, localBuildInfoPluginFileName);
 const IOS_PRIVACY_MESSAGES = {
   NSCameraUsageDescription: 'Камера используется для фото и видео в тренировках и приемах пищи.',
   NSPhotoLibraryUsageDescription: 'Доступ к фото нужен, чтобы выбирать изображения и видео для тренировок и приемов пищи.',
@@ -173,6 +180,136 @@ function ensureXcodeDeploymentTarget(projectContent, target) {
   };
 }
 
+function makePbxId(seed, projectContent) {
+  let counter = 0;
+  while (counter < 100) {
+    const id = crypto
+      .createHash('sha1')
+      .update(`${seed}:${counter}`)
+      .digest('hex')
+      .slice(0, 24)
+      .toUpperCase();
+    if (!projectContent.includes(id)) return id;
+    counter += 1;
+  }
+  throw new Error(`Could not generate a unique PBX id for ${seed}.`);
+}
+
+function ensureLocalBuildInfoPluginFile() {
+  if (!fs.existsSync(localBuildInfoPluginSourcePath)) {
+    throw new Error(`Missing local iOS plugin source: ${localBuildInfoPluginSourcePath}`);
+  }
+
+  if (!fs.existsSync(iosAppDir)) {
+    return { changed: false, skipped: 'missing-ios-app-dir' };
+  }
+
+  const source = fs.readFileSync(localBuildInfoPluginSourcePath, 'utf8');
+  const current = fs.existsSync(localBuildInfoPluginTargetPath)
+    ? fs.readFileSync(localBuildInfoPluginTargetPath, 'utf8')
+    : '';
+
+  if (current === source) {
+    return { changed: false };
+  }
+
+  fs.writeFileSync(localBuildInfoPluginTargetPath, source, 'utf8');
+  return { changed: true };
+}
+
+function ensureLocalBuildInfoPluginRegistration() {
+  if (!fs.existsSync(iosCapacitorConfigPath)) {
+    return { changed: false, skipped: 'missing-capacitor-config' };
+  }
+
+  const config = JSON.parse(fs.readFileSync(iosCapacitorConfigPath, 'utf8'));
+  const list = Array.isArray(config.packageClassList) ? config.packageClassList : [];
+  if (list.includes(localBuildInfoPluginName)) {
+    return { changed: false };
+  }
+
+  config.packageClassList = [...list, localBuildInfoPluginName];
+  fs.writeFileSync(iosCapacitorConfigPath, `${JSON.stringify(config, null, '\t')}\n`, 'utf8');
+  return { changed: true };
+}
+
+function ensureLocalBuildInfoPluginInXcodeProject(projectContent) {
+  if (projectContent.includes(`/* ${localBuildInfoPluginFileName} in Sources */`)) {
+    return { changed: false, content: projectContent };
+  }
+
+  const fileRefId = makePbxId(`${localBuildInfoPluginFileName}:fileRef`, projectContent);
+  const buildFileId = makePbxId(`${localBuildInfoPluginFileName}:buildFile`, `${projectContent}${fileRefId}`);
+  let content = projectContent;
+
+  content = content.replace(
+    /(\/\* Begin PBXBuildFile section \*\/\r?\n)/,
+    `$1\t\t${buildFileId} /* ${localBuildInfoPluginFileName} in Sources */ = {isa = PBXBuildFile; fileRef = ${fileRefId} /* ${localBuildInfoPluginFileName} */; };\n`
+  );
+
+  content = content.replace(
+    /(\/\* Begin PBXFileReference section \*\/\r?\n)/,
+    `$1\t\t${fileRefId} /* ${localBuildInfoPluginFileName} */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ${localBuildInfoPluginFileName}; sourceTree = "<group>"; };\n`
+  );
+
+  const appGroupRegex =
+    /(\/\* App \*\/ = \{\r?\n\s+isa = PBXGroup;\r?\n\s+children = \(\r?\n)([\s\S]*?)(\r?\n\s+\);\r?\n\s+path = App;)/;
+  if (!appGroupRegex.test(content)) {
+    throw new Error('Could not find the App PBXGroup while adding LocalBuildInfoPlugin.swift.');
+  }
+  content = content.replace(appGroupRegex, (match, start, children, end) => {
+    if (children.includes(localBuildInfoPluginFileName)) return match;
+    const appDelegateLineRegex = new RegExp(
+      `(\\r?\\n\\s+[A-F0-9]{24} \\/\\* AppDelegate\\.swift \\*\\/,)`
+    );
+    if (appDelegateLineRegex.test(children)) {
+      return `${start}${children.replace(appDelegateLineRegex, `$1\n\t\t\t\t${fileRefId} /* ${localBuildInfoPluginFileName} */,`)}${end}`;
+    }
+    return `${start}${children}\n\t\t\t\t${fileRefId} /* ${localBuildInfoPluginFileName} */,${end}`;
+  });
+
+  const sourcesRegex =
+    /(\/\* Sources \*\/ = \{\r?\n\s+isa = PBXSourcesBuildPhase;\r?\n\s+buildActionMask = \d+;\r?\n\s+files = \(\r?\n)([\s\S]*?)(\r?\n\s+\);\r?\n\s+runOnlyForDeploymentPostprocessing = 0;)/;
+  if (!sourcesRegex.test(content)) {
+    throw new Error('Could not find the Sources build phase while adding LocalBuildInfoPlugin.swift.');
+  }
+  content = content.replace(sourcesRegex, (match, start, files, end) => {
+    if (files.includes(localBuildInfoPluginFileName)) return match;
+    const normalizedFiles = /\r?\n$/.test(files) ? files : `${files}\n`;
+    return `${start}${normalizedFiles}\t\t\t\t${buildFileId} /* ${localBuildInfoPluginFileName} in Sources */,\n${end}`;
+  });
+
+  return {
+    changed: content !== projectContent,
+    content
+  };
+}
+
+function ensureLocalBuildInfoPlugin() {
+  const fileResult = ensureLocalBuildInfoPluginFile();
+  const registrationResult = ensureLocalBuildInfoPluginRegistration();
+  let projectChanged = false;
+
+  if (fs.existsSync(xcodeProjectPath)) {
+    const original = fs.readFileSync(xcodeProjectPath, 'utf8');
+    const result = ensureLocalBuildInfoPluginInXcodeProject(original);
+    if (result.changed) {
+      fs.writeFileSync(xcodeProjectPath, result.content, 'utf8');
+      projectChanged = true;
+    }
+  } else {
+    console.log(`[configure-capacitor-ios] skipped LocalBuildInfoPlugin Xcode patch: ${xcodeProjectPath} not found`);
+  }
+
+  if (registrationResult.skipped) {
+    console.log(`[configure-capacitor-ios] skipped LocalBuildInfoPlugin registration: ${registrationResult.skipped}`);
+  }
+
+  return {
+    changed: fileResult.changed || registrationResult.changed || projectChanged
+  };
+}
+
 function ensureIosDeploymentTarget(target) {
   let changed = false;
 
@@ -259,6 +396,7 @@ function ensureSwiftDisablesShakeToUndo(swiftContent) {
 
 function main() {
   const deploymentTargetResult = ensureIosDeploymentTarget(IOS_DEPLOYMENT_TARGET);
+  const localBuildInfoPluginResult = ensureLocalBuildInfoPlugin();
 
   if (!fs.existsSync(infoPlistPath)) {
     console.log(`[configure-capacitor-ios] skipped: ${infoPlistPath} not found`);
@@ -346,15 +484,15 @@ function main() {
     console.log(`[configure-capacitor-ios] skipped storyboard patch: ${mainStoryboardPath} not found`);
   }
 
-  if (!plistChanged && !swiftChanged && !storyboardChanged && !deploymentTargetResult.changed) {
+  if (!plistChanged && !swiftChanged && !storyboardChanged && !deploymentTargetResult.changed && !localBuildInfoPluginResult.changed) {
     console.log(
-      `[configure-capacitor-ios] already configured with URL scheme "${CALLBACK_SCHEME}", iOS ${IOS_DEPLOYMENT_TARGET}+ deployment target, portrait-only orientations, dark-content status bar defaults, iOS privacy usage descriptions, shake-to-undo disabled, and without the provisioning profile bridge`
+      `[configure-capacitor-ios] already configured with URL scheme "${CALLBACK_SCHEME}", iOS ${IOS_DEPLOYMENT_TARGET}+ deployment target, portrait-only orientations, dark-content status bar defaults, iOS privacy usage descriptions, shake-to-undo disabled, and LocalBuildInfoPlugin`
     );
     return;
   }
 
   console.log(
-    `[configure-capacitor-ios] updated iOS configuration (deploymentTarget=${deploymentTargetResult.changed}, plist=${plistChanged}, appDelegate=${swiftChanged}, storyboard=${storyboardChanged})`
+    `[configure-capacitor-ios] updated iOS configuration (deploymentTarget=${deploymentTargetResult.changed}, localBuildInfoPlugin=${localBuildInfoPluginResult.changed}, plist=${plistChanged}, appDelegate=${swiftChanged}, storyboard=${storyboardChanged})`
   );
 }
 

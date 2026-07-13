@@ -384,17 +384,38 @@ function setupReportsTopBarBorder() {
     const root = document.getElementById('root');
     const topBar = document.querySelector('.top-bar');
     if (!root || !topBar) return;
-    const scrollRoot = document.querySelector('.reports-form-scroll-host, .reports-details-page, .reports-summary-page, .reports-form-page') || root;
+    const scrollRoot = document.querySelector('.reports-form-scroll-host, .reports-page-scroll-host, .reports-details-page, .reports-summary-page, .reports-form-page') || root;
+    const listPageTitle = document.querySelector('.reports-page .reports-page-title');
+    const isListView = !isReportFormPageActive() && !isReportDetailsPageActive() && !isReportSummaryPageActive() && listPageTitle;
+    const listStickyHeader = isListView
+        ? document.querySelector('.reports-page .reports-page-sticky-header')
+        : null;
     const summaryBarTitle = topBar.querySelector('.reports-summary-topbar-title');
     const summaryPageTitle = scrollRoot.querySelector?.('.reports-summary-title');
     const isSummaryView = isReportSummaryPageActive() && summaryBarTitle && summaryPageTitle;
     const formBarTitle = topBar.querySelector('.reports-form-topbar-title');
-    const formPageTitle = scrollRoot.querySelector?.('.reports-form-title');
+    const formPageTitle = document.querySelector('.reports-form-page .reports-form-title');
     const isFormView = isReportFormPageActive() && formBarTitle && formPageTitle;
+    const formStickyHeader = isFormView
+        ? document.querySelector('.reports-form-page .reports-form-sticky-header')
+        : null;
+    let resizeObserver = null;
+    let mutationObserver = null;
+    let updateFrame = 0;
 
     const update = () => {
         if (state.currentPage !== 'reports') return;
-        topBar.classList.toggle('top-bar-stuck-border', scrollRoot.scrollTop > 1);
+        const canScroll = scrollRoot.scrollHeight > scrollRoot.clientHeight + 1;
+        const shouldShowBorder = scrollRoot.scrollTop > 1 || (isFormView && canScroll);
+        if (isFormView && formStickyHeader) {
+            topBar.classList.remove('top-bar-stuck-border');
+            formStickyHeader.classList.toggle('create-food-sticky-header--stuck', shouldShowBorder);
+        } else if (isListView && listStickyHeader) {
+            topBar.classList.remove('top-bar-stuck-border');
+            listStickyHeader.classList.toggle('create-food-sticky-header--stuck', shouldShowBorder);
+        } else {
+            topBar.classList.toggle('top-bar-stuck-border', shouldShowBorder);
+        }
 
         if (isSummaryView) {
             const topBarRect = topBar.getBoundingClientRect();
@@ -418,9 +439,30 @@ function setupReportsTopBarBorder() {
             formPageTitle.style.opacity = shouldSwapTitle ? '0' : '1';
         }
     };
+    const scheduleUpdate = () => {
+        if (updateFrame) return;
+        updateFrame = requestAnimationFrame(() => {
+            updateFrame = 0;
+            update();
+        });
+    };
 
-    scrollRoot.addEventListener('scroll', update, { passive: true });
-    window.addEventListener('resize', update);
+    scrollRoot.addEventListener('scroll', scheduleUpdate, { passive: true });
+    window.addEventListener('resize', scheduleUpdate);
+
+    if (typeof ResizeObserver !== 'undefined') {
+        resizeObserver = new ResizeObserver(scheduleUpdate);
+        resizeObserver.observe(scrollRoot);
+    }
+    if (typeof MutationObserver !== 'undefined') {
+        mutationObserver = new MutationObserver(scheduleUpdate);
+        mutationObserver.observe(scrollRoot, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['class', 'style']
+        });
+    }
 
     if (isSummaryView) {
         summaryBarTitle.style.opacity = '0';
@@ -434,9 +476,17 @@ function setupReportsTopBarBorder() {
     requestAnimationFrame(update);
 
     cleanupReportsTopBarBorder = () => {
-        scrollRoot.removeEventListener('scroll', update);
-        window.removeEventListener('resize', update);
+        scrollRoot.removeEventListener('scroll', scheduleUpdate);
+        window.removeEventListener('resize', scheduleUpdate);
+        if (updateFrame) {
+            cancelAnimationFrame(updateFrame);
+            updateFrame = 0;
+        }
+        resizeObserver?.disconnect?.();
+        mutationObserver?.disconnect?.();
         topBar.classList.remove('top-bar-stuck-border');
+        formStickyHeader?.classList.remove('create-food-sticky-header--stuck');
+        listStickyHeader?.classList.remove('create-food-sticky-header--stuck');
         if (isSummaryView) {
             summaryBarTitle.style.opacity = '0';
             summaryPageTitle.style.opacity = '1';
@@ -849,7 +899,8 @@ function setReportFormAddActionContent(button, label) {
 function renderReportFormPage() {
     const root = document.getElementById('root');
     const draft = getReportFormDraft();
-    const page = createElement('div', 'reports-form-page create-food create-food-form-page create-food-form-page--keyboard-padding-only');
+    const page = createElement('div', 'reports-form-page create-food create-food-form-page create-food-form-page--sticky-topbar create-food-form-page--keyboard-padding-only');
+    const stickyHeader = createElement('div', 'reports-form-sticky-header create-food-sticky-header');
     const formScrollHost = createElement('div', 'reports-form-scroll-host create-food-form-scroll-host create-food-form-scroll-host--keyboard-padding-only');
     const title = createElement('h3', 'reports-form-title create-food-sticky-h3', draft.id ? 'Редактировать отчет' : 'Новый отчет');
     const formCard = createElement('div', 'create-food-form-card reports-form-card');
@@ -1037,8 +1088,13 @@ function renderReportFormPage() {
     commentInput.addEventListener('input', syncForm);
     syncForm();
 
-    formScrollHost.append(title, formCard);
-    page.append(formScrollHost);
+    const reportTopBar = document.querySelector('.top-bar.top-bar--reports-form');
+    if (reportTopBar) {
+        stickyHeader.append(reportTopBar);
+    }
+    stickyHeader.append(title);
+    formScrollHost.append(formCard);
+    page.append(stickyHeader, formScrollHost);
     root.append(page);
     setupReportsTopBarBorder();
 }
@@ -1553,18 +1609,26 @@ export function renderReportsPage() {
     }
 
     const contentContainer = createElement('div', 'reports-page');
+    const stickyHeader = createElement('div', 'reports-page-sticky-header create-food-sticky-header');
+    const scrollHost = createElement('div', 'reports-page-scroll-host');
     const selectedCycle = state.cycles?.find(c => c.id === state.selectedCycleId);
+    const reportTopBar = document.querySelector('.top-bar.top-bar--reports:not(.top-bar--reports-form):not(.top-bar--reports-details):not(.top-bar--reports-summary)');
+    if (reportTopBar) {
+        stickyHeader.append(reportTopBar);
+    }
 
     if (!selectedCycle) {
-        contentContainer.appendChild(createElement('h3', 'reports-page-title', 'Отчеты'));
-        contentContainer.appendChild(createElement('div', 'muted reports-empty-state', 'Выберите цикл на вкладке "Тренировки", чтобы создавать отчеты.'));
+        stickyHeader.append(createElement('h3', 'reports-page-title', 'Отчеты'));
+        scrollHost.appendChild(createElement('div', 'muted reports-empty-state', 'Выберите цикл на вкладке "Тренировки", чтобы создавать отчеты.'));
+        contentContainer.append(stickyHeader, scrollHost);
         root.appendChild(contentContainer);
         const nav = document.querySelector('.navigation');
         if (nav) nav.style.display = 'flex';
+        setupReportsTopBarBorder();
         return;
     }
 
-    contentContainer.appendChild(createElement('h3', 'reports-page-title', `Отчеты: ${selectedCycle.name}`));
+    stickyHeader.append(createElement('h3', 'reports-page-title', `Отчеты: ${selectedCycle.name}`));
 
     const reportsList = createElement('div', 'reports-list');
     const reports = getSortedReports();
@@ -1577,7 +1641,8 @@ export function renderReportsPage() {
 
     reports.forEach(report => reportsList.append(createReportCard(report)));
 
-    contentContainer.appendChild(reportsList);
+    scrollHost.appendChild(reportsList);
+    contentContainer.append(stickyHeader, scrollHost);
     root.appendChild(contentContainer);
     setupReportsTopBarBorder();
 }

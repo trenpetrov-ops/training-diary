@@ -61,6 +61,18 @@ function positionSheetNearAnchor(sheet) {
     sheet.style.setProperty('--app-media-picker-origin-y', '61px');
 }
 
+function notifyMediaPickerReturned() {
+    const dispatch = () => {
+        window.dispatchEvent(new CustomEvent('app-media-picker-returned'));
+    };
+
+    dispatch();
+    requestAnimationFrame(dispatch);
+    window.setTimeout(dispatch, 80);
+    window.setTimeout(dispatch, 240);
+    window.setTimeout(dispatch, 520);
+}
+
 function openSourceSheet(options = {}) {
     const {
         title = 'Добавить фото',
@@ -252,6 +264,7 @@ function isNativeCameraPickerAvailable() {
 }
 
 async function pickImageMediaSource(source, options = {}) {
+    try {
     if (isNativeCameraPickerAvailable() && source !== 'file') {
         try {
             return await pickNativeCameraFiles(source, options);
@@ -274,6 +287,9 @@ async function pickImageMediaSource(source, options = {}) {
         multiple: options.multiple,
         accept: options.accept || IMAGE_ACCEPT
     });
+    } finally {
+        notifyMediaPickerReturned();
+    }
 }
 
 export function openImageGallery(options = {}) {

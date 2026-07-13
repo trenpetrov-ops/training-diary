@@ -453,8 +453,8 @@ async function prepareFilesystemMediaRecord(record) {
         return null;
     }
 
-    const webPath = String(record.webPath || '').trim()
-        || await getFilesystemMediaWebPath(record.filePath).catch(() => '');
+    const refreshedWebPath = await getFilesystemMediaWebPath(record.filePath).catch(() => '');
+    const webPath = String(refreshedWebPath || record.webPath || '').trim();
     const prepared = webPath && webPath !== record.webPath
         ? { ...record, webPath }
         : record;

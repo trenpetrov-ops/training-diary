@@ -131,12 +131,32 @@ let mealsDataLoadedDate = null;
 const mealMonthRefreshInFlight = new Map();
 const mealCycleMealsWarmInFlight = new Map();
 const mealCycleMealsWarmCompletedAt = new Map();
+const mealDailyHealthCache = new Map();
+const mealMacrosHealthLoadInFlight = new Map();
+const mealMacrosHealthLoadCompletedAt = new Map();
 const APPLE_HEALTH_ONLINE_ONLY_MESSAGE = 'Apple Health доступен только онлайн. Подключитесь к интернету и повторите.';
+const APPLE_HEALTH_MEAL_MAIN_TARGET = 'mealMainBurned';
 const GLOBAL_CATALOG_ONLINE_ONLY_MESSAGE = 'Общая база продуктов доступна только онлайн. В офлайн-режиме используйте ваши локальные продукты и рецепты.';
 const MEAL_NO_GOAL_SUMMARY_VIEW_KEY = 'mealNoGoalSummaryView';
 let mealNoGoalSummaryCurrentMode = localStorage.getItem(MEAL_NO_GOAL_SUMMARY_VIEW_KEY) === 'current';
 const MEAL_GOAL_SUMMARY_VIEW_KEY = 'mealGoalSummaryView';
 let mealGoalSummaryCurrentMode = localStorage.getItem(MEAL_GOAL_SUMMARY_VIEW_KEY) === 'current';
+const MEAL_GOAL_MAIN_TABS = ['nutrition', 'activity'];
+const MEAL_GOAL_NUTRITION_TABS = ['daily', 'weekday', 'interval'];
+const MEAL_GOAL_NUTRITION_TAB_META = {
+    daily: {
+        title: 'На каждый день',
+        description: 'Одна цель по рациону для всех дней.'
+    },
+    weekday: {
+        title: 'По дням',
+        description: 'Отдельная цель для выбранных дней недели.'
+    },
+    interval: {
+        title: 'Чередование',
+        description: 'Несколько периодов с разными целями.'
+    }
+};
 const MEAL_NOTE_MAX_LENGTH = 40;
 const MEAL_CACHE_LIVE_FALLBACK_TIMEOUT_MS = 2600;
 const MEAL_DAY_SNAPSHOT_CACHE_PREFIX = 'mealDaySnapshot:v1';
@@ -1583,7 +1603,35 @@ function normalizeMealGoalConfigForState(config = {}) {
         next.weekdayPresets = [];
     }
 
+    if (next.activityTargets && typeof next.activityTargets === 'object') {
+        const activityTargets = normalizeMealActivityTargets(next.activityTargets);
+        if (activityTargets.activeKcal || activityTargets.steps) {
+            next.activityTargets = activityTargets;
+        } else {
+            delete next.activityTargets;
+        }
+    }
+
     return next;
+}
+
+function normalizeMealActivityTargets(targets = {}) {
+    const activeKcal = Math.max(0, Math.round(Number(targets?.activeKcal || 0) || 0));
+    const steps = Math.max(0, Math.round(Number(targets?.steps || 0) || 0));
+    const normalized = {};
+
+    if (activeKcal > 0) normalized.activeKcal = activeKcal;
+    if (steps > 0) normalized.steps = steps;
+
+    if (targets?.updatedAt) {
+        normalized.updatedAt = targets.updatedAt;
+    }
+
+    return normalized;
+}
+
+function getMealGoalActivityTargets(config = getMealGoalConfigFromSelectedCycle()) {
+    return normalizeMealActivityTargets(config?.activityTargets || {});
 }
 
 function normalizeDays(days = []) {
@@ -2000,8 +2048,12 @@ function buildMealGoalCompactCard({
 function buildMealGoalTopSection({
     eatenCalories,
     caloriesGoal,
-    caloriesData
+    caloriesData,
+    burnedCalories = null
 }) {
+    const hasBurnedCalories = Number.isFinite(Number(burnedCalories)) && Number(burnedCalories) > 0;
+    const burnedLabel = hasBurnedCalories ? Math.round(Number(burnedCalories)) : '—';
+
     return `
         <div class="meal-summary-side meal-summary-side-left">
             <div class="meal-summary-side-value">${eatenCalories}</div>
@@ -2020,8 +2072,13 @@ function buildMealGoalTopSection({
         </div>
 
         <div class="meal-summary-side meal-summary-side-right">
-            <div class="meal-summary-side-value">—</div>
-            <div class="meal-summary-side-label">&nbsp;</div>
+            <button
+                type="button"
+                class="meal-summary-side-value meal-summary-burned-btn"
+                data-meal-health-sync-btn="1"
+                aria-label="${hasBurnedCalories ? 'Обновить расход калорий из Apple Health' : 'Получить расход калорий из Apple Health'}"
+            >${burnedLabel}</button>
+            <div class="meal-summary-side-label">Потрачено</div>
         </div>
     `;
 }
@@ -2102,6 +2159,58 @@ function buildMealGoalCompactCardContent({
             percent: carbsData.percent
         })}
     `;
+}
+
+function handleMealMacrosHealthSync() {
+    const dateStr = state.selectedDate || formatLocalDate(new Date());
+
+    if (state.currentMode !== 'own') {
+        showToast('Apple Health доступен только в личном режиме');
+        return;
+    }
+
+    if (isOfflineModeActive()) {
+        showToast(APPLE_HEALTH_ONLINE_ONLY_MESSAGE);
+        return;
+    }
+
+    const result = launchAppleHealthShortcut({
+        date: dateStr,
+        target: APPLE_HEALTH_MEAL_MAIN_TARGET
+    });
+
+    if (!result?.ok) {
+        if (result?.reason === 'unsupported_platform') {
+            showToast('Запуск команды доступен через iPhone или iPad');
+            return;
+        }
+        if (result?.reason === 'missing_uid') {
+            showToast('Не удалось определить пользователя');
+            return;
+        }
+        showToast('Не удалось запустить команду');
+        return;
+    }
+
+    if (isStandalonePwaDisplayMode()) {
+        showToast('После выполнения команды вернитесь в приложение Training Diary');
+    }
+}
+
+function attachMealGoalSummaryHealthActions(root = document) {
+    const buttons = root.querySelectorAll?.('[data-meal-health-sync-btn="1"]') || [];
+
+    buttons.forEach((button) => {
+        if (!(button instanceof HTMLElement)) return;
+        attachMealPressedClassEffect(button, 'meal-control-pressed');
+        if (button.dataset.mealHealthSyncBound === '1') return;
+        button.dataset.mealHealthSyncBound = '1';
+        button.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            handleMealMacrosHealthSync();
+        });
+    });
 }
 
 function bindMealGoalSummaryToggle(root = document) {
@@ -2316,6 +2425,8 @@ function patchMealGoalSummaryCard(card, data) {
         compact.innerHTML = buildMealGoalCompactCardContent(data);
     }
 
+    attachMealGoalSummaryHealthActions(card);
+
     return true;
 }
 
@@ -2395,6 +2506,7 @@ function renderMealMacrosRow(total = { p: 0, f: 0, c: 0, cal: 0 }) {
         const proteinData = getMealGoalProgress(eatenProtein, proteinGoal);
         const fatData = getMealGoalProgress(eatenFat, fatGoal);
         const carbsData = getMealGoalProgress(eatenCarbs, carbsGoal);
+        const burnedCalories = getMealHealthBurnedCaloriesForDate(state.selectedDate);
 
         const goalViewData = {
             eatenCalories,
@@ -2402,12 +2514,14 @@ function renderMealMacrosRow(total = { p: 0, f: 0, c: 0, cal: 0 }) {
             caloriesData,
             proteinData,
             fatData,
-            carbsData
+            carbsData,
+            burnedCalories
         };
 
         const existingCard = row.querySelector('.meal-summary-card-goal');
         if (existingCard && !row.querySelector('.meal-summary-skeleton') && !row.querySelector('.meal-summary-card-no-goal')) {
             patchMealGoalSummaryCard(existingCard, goalViewData);
+            scheduleMealMacrosHealthLoad(state.selectedDate);
             return;
         }
 
@@ -2420,26 +2534,7 @@ function renderMealMacrosRow(total = { p: 0, f: 0, c: 0, cal: 0 }) {
                 aria-pressed="${mealGoalSummaryCurrentMode ? 'true' : 'false'}"
             >
                 <div class="meal-summary-top meal-summary-top-goal">
-                    <div class="meal-summary-side meal-summary-side-left">
-                        <div class="meal-summary-side-value">${eatenCalories}</div>
-                        <div class="meal-summary-side-label">Съедено</div>
-                    </div>
-
-                    <div class="meal-summary-center">
-                        ${buildMealProgressArc({
-                            eaten: caloriesData.eaten,
-                            target: caloriesData.target
-                        })}
-                        <div class="meal-summary-center-text">
-                            <div class="meal-summary-center-value">${caloriesGoal}</div>
-                            <div class="meal-summary-center-label">Цель</div>
-                        </div>
-                    </div>
-
-                    <div class="meal-summary-side meal-summary-side-right">
-                        <div class="meal-summary-side-value">—</div>
-                        <div class="meal-summary-side-label">&nbsp;</div>
-                    </div>
+                    ${buildMealGoalTopSection(goalViewData)}
                 </div>
 
                 <div class="meal-summary-bars">
@@ -2471,6 +2566,8 @@ function renderMealMacrosRow(total = { p: 0, f: 0, c: 0, cal: 0 }) {
             </div>
         `;
         bindMealGoalSummaryToggle(row);
+        attachMealGoalSummaryHealthActions(row);
+        scheduleMealMacrosHealthLoad(state.selectedDate);
         return;
     }
 
@@ -4861,6 +4958,86 @@ async function getAppleHealthDailyForDate(dateStr) {
     const snap = await getDoc(ref);
     if (!snap.exists()) return null;
     return normalizeAppleHealthDailyEntry(dateStr, snap.data() || {});
+}
+
+function getCachedMealHealthDailyForDate(dateStr) {
+    if (!dateStr) return null;
+
+    if (monthMealsDailySummaryCycleId !== state.selectedCycleId) {
+        return mealDailyHealthCache.get(getMealHealthCacheKey(dateStr)) || null;
+    }
+
+    const monthDate = getMonthStart(parseLocalDate(dateStr));
+    const cacheKey = getMonthMealsDailySummaryCacheKey(monthDate);
+    return monthMealsDailySummaryCache?.[cacheKey]?.[dateStr]?.healthDaily
+        || mealDailyHealthCache.get(getMealHealthCacheKey(dateStr))
+        || null;
+}
+
+function getMealHealthCacheKey(dateStr) {
+    return `${getCurrentAuthUid() || 'no-user'}__${dateStr || 'no-date'}`;
+}
+
+function getMealHealthLoadKey(dateStr) {
+    return `${getCurrentAuthUid() || 'no-user'}__${state.selectedCycleId || 'no-cycle'}__${dateStr || 'no-date'}`;
+}
+
+function getMealHealthBurnedCaloriesForDate(dateStr) {
+    const cachedHealth = getCachedMealHealthDailyForDate(dateStr);
+    const burned = Number(cachedHealth?.totalBurned);
+    return Number.isFinite(burned) && burned > 0 ? Math.round(burned) : null;
+}
+
+function isAppleHealthSyncReturnForMealMain(dateStr) {
+    const pending = state.appleHealthSyncReturn;
+    return Boolean(
+        pending &&
+        pending.target === APPLE_HEALTH_MEAL_MAIN_TARGET &&
+        (!pending.date || pending.date === dateStr) &&
+        !pending._mealMacrosLoaded
+    );
+}
+
+function scheduleMealMacrosHealthLoad(dateStr = state.selectedDate) {
+    if (!dateStr || state.currentMode !== 'own') return;
+    if (isOfflineModeActive()) return;
+
+    const key = getMealHealthLoadKey(dateStr);
+    const force = isAppleHealthSyncReturnForMealMain(dateStr);
+    const completedAt = Number(mealMacrosHealthLoadCompletedAt.get(key) || 0);
+    if (!force && completedAt && Date.now() - completedAt < 15000) return;
+    if (mealMacrosHealthLoadInFlight.has(key)) return;
+
+    const loadPromise = getAppleHealthDailyForDate(dateStr)
+        .then((healthDaily) => {
+            mealDailyHealthCache.set(getMealHealthCacheKey(dateStr), healthDaily || null);
+            updateCachedMonthMealsDailySummaryHealthForDate(dateStr, healthDaily);
+
+            if (isAppleHealthSyncReturnForMealMain(dateStr)) {
+                state.appleHealthSyncReturn._mealMacrosLoaded = true;
+                if (healthDaily && !state.appleHealthSyncToastShown) {
+                    showToast('Данные Apple Health обновлены');
+                    state.appleHealthSyncToastShown = true;
+                }
+            }
+
+            if (
+                state.currentPage === 'meal' &&
+                (!state.mealView || state.mealView === 'main') &&
+                state.selectedDate === dateStr
+            ) {
+                renderMealMacrosImmediately();
+            }
+        })
+        .catch((error) => {
+            console.warn('meal macros health read failed', error?.code || error);
+        })
+        .finally(() => {
+            mealMacrosHealthLoadInFlight.delete(key);
+            mealMacrosHealthLoadCompletedAt.set(key, Date.now());
+        });
+
+    mealMacrosHealthLoadInFlight.set(key, loadPromise);
 }
 
 async function getAppleHealthMonthMap(monthDate) {
@@ -7416,14 +7593,16 @@ function renderMealMonthlySummaryPage() {
             `;
         }
 
-        const difference = Number(entry?.eatenCalories || 0) - burned;
+        const burnedRounded = Math.round(burned);
+        const eatenRounded = Math.round(Number(entry?.eatenCalories || 0));
+        const difference = eatenRounded - burnedRounded;
 
         return `
             <span class="meal-monthly-summary-card-icon" aria-hidden="true">
                 <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><title>Workout-sport SVG Icon</title><g fill="none" stroke="currentColor" stroke-width="1.5"><path d="M16 4.5a1.5 1.5 0 1 1-3 0a1.5 1.5 0 0 1 3 0Z"/><path stroke-linecap="round" stroke-linejoin="round" d="m5 12l1.476-2.326c.26-.41.391-.616.562-.783c.17-.167.374-.29.782-.534l.922-.553c.862-.518 1.293-.777 1.77-.802s.93.187 1.839.61l1.695.792c.373.174.56.26.723.383q.174.13.318.295c.135.156.24.34.45.708c.37.647.555.97.816 1.199c.184.16.394.285.62.368c.32.118.68.118 1.398.118H19M11.5 7.5L8 14m0 0l1.447 2.026a2 2 0 0 1-.31 2.667L6.5 21M8 14h3.5m5.5 4l-2.4-3.2A2 2 0 0 0 13 14h-1.5m0 0L15 9"/></g></svg>
             </span>
             <span class="meal-monthly-summary-card-main">
-                <strong>${formatNumberWithSpaces(burned)}</strong>
+                <strong>${formatNumberWithSpaces(burnedRounded)}</strong>
                 <span>${formatMealSummaryDifferenceMarkup(difference)}</span>
             </span>
             ${formatMealSummarySideArrowMarkup(difference)}
@@ -7574,11 +7753,37 @@ function renderMealMonthlySummaryPage() {
         });
     }
 
+    function getInstantMonthDailySummary(monthDate) {
+        const cycleId = state.selectedCycleId;
+        if (!cycleId) return null;
+
+        if (monthMealsDailySummaryCycleId === cycleId) {
+            const cached = monthMealsDailySummaryCache[getMonthMealsDailySummaryCacheKey(monthDate)];
+            if (cached) return cached;
+        }
+
+        return getMealMonthDailySummaryFromLocalIndex(monthDate, null, {}, { cycleId });
+    }
+
+    function renderInstantMonthIfAvailable(monthDate) {
+        const instantSummary = getInstantMonthDailySummary(monthDate);
+        if (!instantSummary) return false;
+
+        const nextSignature = getMonthContentSignature(monthDate, instantSummary);
+        if (nextSignature === renderedMonthContentSignature) return true;
+
+        renderedMonthContentSignature = nextSignature;
+        renderMonthContent(instantSummary);
+        return true;
+    }
+
     async function loadAndRenderMonth(options = {}) {
         const currentToken = ++renderToken;
         const showLoading = options.showLoading !== false;
         syncMonthButtonLabel();
-        if (showLoading) {
+        const hasInstantContent = showLoading ? renderInstantMonthIfAvailable(visibleMonth) : false;
+
+        if (showLoading && !hasInstantContent) {
             renderLoadingState();
         }
 
@@ -7586,12 +7791,13 @@ function renderMealMonthlySummaryPage() {
             const dailySummary = await getMonthMealsDailySummary(visibleMonth);
             if (currentToken !== renderToken || !screen.isConnected) return;
             const nextSignature = getMonthContentSignature(visibleMonth, dailySummary);
-            if (!showLoading && nextSignature === renderedMonthContentSignature) return;
+            if (nextSignature === renderedMonthContentSignature) return;
             renderedMonthContentSignature = nextSignature;
             renderMonthContent(dailySummary);
         } catch (error) {
             console.error('meal monthly summary load failed', error);
             if (currentToken !== renderToken || !screen.isConnected) return;
+            if (hasInstantContent) return;
             body.innerHTML = '<div class="meal-monthly-summary-error">Не удалось загрузить сводку</div>';
         }
     }
@@ -7796,67 +8002,117 @@ function renderMealBurnedSummaryStubPage() {
         const totalBurned = Number(healthDaily?.totalBurned || 0);
         const activeKcal = Number(healthDaily?.activeKcal || 0);
         const restingKcal = Number(healthDaily?.restingKcal || 0);
-        const exerciseMinutes = Number(healthDaily?.exerciseMinutes || 0);
-        const distanceKm = Number(healthDaily?.distanceKm || 0);
-        const heartRateAvg = Number(healthDaily?.heartRateAvg || 0);
-        const standHours = healthDaily?.standHours;
         const steps = Number(healthDaily?.steps || 0);
-        const balance = Number(eatenKcal || 0) - totalBurned;
+        const roundedTotalBurned = Math.round(totalBurned);
+        const roundedActiveKcal = Math.round(activeKcal);
+        const roundedRestingKcal = Math.round(restingKcal);
+        const roundedSteps = Math.round(steps);
+        const roundedEatenKcal = Math.round(Number(eatenKcal || 0));
+        const balance = roundedEatenKcal - roundedTotalBurned;
+        const energyResultClass = balance > 0 ? 'is-surplus' : balance < 0 ? 'is-deficit' : 'is-neutral';
+        const energyResultValue = `${balance > 0 ? '+' : ''}${formatNumber(balance)}`;
+        const activityTargets = getMealGoalActivityTargets();
+        const activeTarget = Math.round(Number(activityTargets.activeKcal || 0));
+        const stepsTarget = Math.round(Number(activityTargets.steps || 0));
+        const activeProgress = activeTarget > 0
+            ? clampMealPercent((roundedActiveKcal / activeTarget) * 100)
+            : 0;
+        const stepsProgress = stepsTarget > 0
+            ? clampMealPercent((roundedSteps / stepsTarget) * 100)
+            : 0;
+        const activeIconClass = activeTarget > 0
+            ? ' meal-apple-health-summary-mini-icon--goal'
+            : '';
+        const stepsIconClass = stepsTarget > 0
+            ? ' meal-apple-health-summary-mini-icon--goal'
+            : '';
+        const activeIconStyle = activeTarget > 0
+            ? ` style="--meal-health-goal-progress: ${activeProgress * 3.6}deg"`
+            : '';
+        const stepsIconStyle = stepsTarget > 0
+            ? ` style="--meal-health-goal-progress: ${stepsProgress * 3.6}deg"`
+            : '';
+        const activeValueMarkup = activeTarget > 0
+            ? `${formatNumber(roundedActiveKcal)}<span class="meal-apple-health-target-divider">/</span><span class="meal-apple-health-target-value">${formatNumber(activeTarget)}</span> <span class="meal-apple-health-kcal-unit">ккал</span>`
+            : `${formatNumber(roundedActiveKcal)} <span class="meal-apple-health-kcal-unit">ккал</span>`;
+        const stepsValueMarkup = stepsTarget > 0
+            ? `${formatNumber(roundedSteps)}<span class="meal-apple-health-target-divider">/</span><span class="meal-apple-health-target-value">${formatNumber(stepsTarget)}</span>`
+            : formatNumber(roundedSteps);
 
         const wrap = createElement('div', 'meal-apple-health-panel');
         wrap.innerHTML = `
             <div class="meal-apple-health-summary-card">
-                <div class="meal-apple-health-summary-kicker">Apple Health / Здоровье</div>
-                <div class="meal-apple-health-summary-main">
-                    <div class="meal-apple-health-summary-value">${formatNumber(totalBurned, 1)} <span>ккал</span></div>
-                    <div class="meal-apple-health-summary-label">Всего расход за день</div>
-                </div>
-            </div>
-            <div class="meal-apple-health-balance-grid">
-                <div class="meal-apple-health-balance-card">
-                    <span>Съедено</span>
-                    <strong>${formatNumber(eatenKcal)} ккал</strong>
-                </div>
-                <div class="meal-apple-health-balance-card">
-                    <span>Потрачено</span>
-                    <strong>${formatNumber(totalBurned, 1)} ккал</strong>
-                </div>
-                <div class="meal-apple-health-balance-card ${balance > 0 ? 'is-positive' : balance < 0 ? 'is-negative' : ''}">
-                    <span>Баланс</span>
-                    <strong>${balance > 0 ? '+' : ''}${formatNumber(balance, 1)} ккал</strong>
-                </div>
-            </div>
-            <div class="meal-apple-health-stats-grid">
-                <div class="meal-apple-health-stat">
-                    <span>Шаги</span>
-                    <strong>${formatNumber(steps)}</strong>
-                </div>
-                <div class="meal-apple-health-stat">
-                    <span>Активные калории</span>
-                    <strong>${formatNumber(activeKcal, 1)} ккал</strong>
-                </div>
-                <div class="meal-apple-health-stat">
-                    <span>Базовый расход</span>
-                    <strong>${formatNumber(restingKcal, 1)} ккал</strong>
-                </div>
-                <div class="meal-apple-health-stat">
-                    <span>Минуты активности</span>
-                    <strong>${formatNumber(exerciseMinutes)} мин</strong>
-                </div>
-                <div class="meal-apple-health-stat">
-                    <span>Дистанция</span>
-                    <strong>${formatNumber(distanceKm, 2)} км</strong>
-                </div>
-                <div class="meal-apple-health-stat">
-                    <span>Средний пульс</span>
-                    <strong>${formatNumber(heartRateAvg)} уд/мин</strong>
-                </div>
-                ${standHours != null ? `
-                    <div class="meal-apple-health-stat">
-                        <span>Часы стояния</span>
-                        <strong>${formatNumber(standHours)} ч</strong>
+                <div class="meal-apple-health-summary-total">
+                    <div class="meal-apple-health-summary-icon meal-apple-health-summary-icon--runner" aria-hidden="true">
+                        <svg viewBox="0 0 24 24">
+                            <path d="M13.5 4.6a2.1 2.1 0 1 0 0-4.2 2.1 2.1 0 0 0 0 4.2Z"></path>
+                            <path d="M10.7 7.4 8.4 10l-3.1.7a1 1 0 0 0 .4 1.9l3.5-.8c.2 0 .4-.2.6-.4l1.1-1.2 1.7 2.2-1.4 2.6-3.1 1.1a1 1 0 1 0 .7 1.9l3.5-1.2c.2-.1.4-.3.5-.5l1.1-2.1 1.5 1.7 1.2 3.1a1 1 0 1 0 1.9-.7l-1.3-3.4a1 1 0 0 0-.2-.3l-2.4-2.8.8-2.7.9.9c.2.2.4.3.7.3h2.6a1 1 0 0 0 0-2h-2.2l-2.2-2.2a2.6 2.6 0 0 0-3.6-.1Z"></path>
+                        </svg>
                     </div>
-                ` : ''}
+                    <div class="meal-apple-health-summary-label">Всего за день</div>
+                    <div class="meal-apple-health-summary-value">${formatNumber(roundedTotalBurned)} <span class="meal-apple-health-kcal-unit">ккал</span></div>
+                </div>
+                <div class="meal-apple-health-summary-breakdown">
+                    <div class="meal-apple-health-summary-mini">
+                        <div class="meal-apple-health-summary-mini-text">
+                            <span>Базовый расход</span>
+                            <strong>${formatNumber(roundedRestingKcal)} <span class="meal-apple-health-kcal-unit">ккал</span></strong>
+                        </div>
+                        <div class="meal-apple-health-summary-mini-icon meal-apple-health-summary-mini-icon--resting" aria-hidden="true">
+                            <svg viewBox="0 0 24 24">
+                                <path d="M12 21.5c4.1 0 7.4-3.2 7.4-7.2 0-4.9-5.3-10.3-6.8-11.7a.9.9 0 0 0-1.2 0C9.9 4 4.6 9.4 4.6 14.3c0 4 3.3 7.2 7.4 7.2Z"></path>
+                                <path class="meal-apple-health-summary-mini-icon-cut" d="M12 10v6M9 13h6"></path>
+                            </svg>
+                        </div>
+                    </div>
+                    <div class="meal-apple-health-summary-mini">
+                        <div class="meal-apple-health-summary-mini-text">
+                            <span>Активные</span>
+                            <strong>${activeValueMarkup}</strong>
+                        </div>
+                        <div class="meal-apple-health-summary-mini-icon meal-apple-health-summary-mini-icon--active${activeIconClass}"${activeIconStyle} aria-hidden="true">
+                            <svg viewBox="0 0 24 24">
+                                <path d="M13.8 2.4c.7 2.9-.4 4.7-1.8 6.2-1.3 1.4-2.8 2.7-2.8 5 0 1.4.7 2.7 1.8 3.4-.2-2.2.8-3.5 2-4.8.9 1.3 2.4 2.5 2.4 4.7 1.3-.9 2.1-2.5 2.1-4.4 0-2.4-1.3-4.2-2.5-5.9-.8-1.1-1.5-2.2-1.2-4.2Z"></path>
+                                <path d="M7.2 10.4c-1.1 1.3-1.7 2.8-1.7 4.5a6.5 6.5 0 0 0 13 0c0-1.3-.3-2.5-.9-3.6"></path>
+                            </svg>
+                        </div>
+                    </div>
+                    <div class="meal-apple-health-summary-mini">
+                        <div class="meal-apple-health-summary-mini-text">
+                            <span>Шаги</span>
+                            <strong>${stepsValueMarkup}</strong>
+                        </div>
+                        <div class="meal-apple-health-summary-mini-icon meal-apple-health-summary-mini-icon--steps${stepsIconClass}"${stepsIconStyle} aria-hidden="true">
+                            <svg viewBox="0 0 24 24">
+                                <path d="M8.1 4.1c1.5 0 2.5 1.3 2.5 3.1 0 2.2-1.1 4.6-3 4.6-1.6 0-2.6-1.4-2.6-3.4 0-2.5 1.2-4.3 3.1-4.3ZM15.9 2.7c1.9 0 3.1 1.8 3.1 4.3 0 2-1 3.4-2.6 3.4-1.9 0-3-2.4-3-4.6 0-1.8 1-3.1 2.5-3.1ZM7.2 13.2c1.9 0 3.4 1.4 3.4 3.1 0 1.6-1.2 2.9-3 2.9-1.9 0-3.3-1.3-3.3-3 0-1.8 1.2-3 2.9-3ZM16.8 11.8c1.7 0 2.9 1.2 2.9 3 0 1.7-1.4 3-3.3 3-1.8 0-3-1.3-3-2.9 0-1.7 1.5-3.1 3.4-3.1Z"></path>
+                            </svg>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="meal-apple-health-energy-card ${energyResultClass}">
+                <div class="meal-apple-health-energy-food">
+                    <div class="meal-apple-health-energy-icon meal-apple-health-energy-icon--food" aria-hidden="true">
+                        <svg viewBox="0 0 24 24">
+                            <path d="M7 2a1 1 0 0 1 1 1v6.28a2.72 2.72 0 0 1-2 2.62V21a1 1 0 1 1-2 0v-9.1a2.72 2.72 0 0 1-2-2.62V3a1 1 0 1 1 2 0v6.5a.5.5 0 0 0 1 0V3a1 1 0 1 1 2 0v6.5a.5.5 0 0 0 1 0V3a1 1 0 0 1 1-1m9 0a1 1 0 0 1 1 1v18a1 1 0 1 1-2 0v-6h-2a2 2 0 0 1-2-2V8a6 6 0 0 1 5-6"></path>
+                        </svg>
+                    </div>
+                    <div class="meal-apple-health-energy-text">
+                        <span>Рацион</span>
+                        <strong>${formatNumber(roundedEatenKcal)} <span class="meal-apple-health-kcal-unit">ккал</span></strong>
+                    </div>
+                </div>
+                <div class="meal-apple-health-energy-result">
+                    <div class="meal-apple-health-energy-text">
+                        <span>Итог по энергии</span>
+                        <strong>${energyResultValue} <span class="meal-apple-health-kcal-unit">ккал</span></strong>
+                    </div>
+                    <div class="meal-apple-health-energy-icon meal-apple-health-energy-icon--result" aria-hidden="true">
+                        <svg viewBox="0 0 24 24">
+                            <path d="M12 3.25a8.75 8.75 0 1 0 0 17.5 8.75 8.75 0 0 0 0-17.5Zm0 3.5v10.5M6.75 12h10.5"></path>
+                        </svg>
+                    </div>
+                </div>
             </div>
             <div class="meal-apple-health-footer">
                 Последнее обновление: <strong>${formatAppleHealthUpdatedAt(healthDaily?.updatedAt)}</strong>
@@ -7928,6 +8184,7 @@ function renderMealBurnedSummaryStubPage() {
                 getMealEatenCaloriesForDate(dateStr)
             ]);
 
+            mealDailyHealthCache.set(getMealHealthCacheKey(dateStr), healthDaily || null);
             updateCachedMonthMealsDailySummaryHealthForDate(dateStr, healthDaily);
 
             updateNotice(healthDaily);
@@ -8302,8 +8559,24 @@ function getMealGoalState() {
     if (typeof goal.activeBlock === 'undefined') {
         goal.activeBlock = null; // 'daily' | 'weekday' | 'interval'
     }
+    if (!MEAL_GOAL_MAIN_TABS.includes(goal.mainTab)) {
+        goal.mainTab = 'nutrition';
+    }
     if (typeof goal.uiTab === 'undefined') {
         goal.uiTab = goal.activeBlock || 'daily';
+    }
+    if (!MEAL_GOAL_NUTRITION_TABS.includes(goal.uiTab)) {
+        goal.uiTab = 'daily';
+    }
+
+    const activityTargets = getMealGoalActivityTargets();
+    const activityHydrationKey = state.selectedCycleId || '';
+    if (!goal.activity || typeof goal.activity !== 'object' || goal.activityHydrationKey !== activityHydrationKey) {
+        goal.activity = {
+            activeKcal: activityTargets.activeKcal ? String(activityTargets.activeKcal) : '',
+            steps: activityTargets.steps ? String(activityTargets.steps) : ''
+        };
+        goal.activityHydrationKey = activityHydrationKey;
     }
 
     return goal;
@@ -8633,6 +8906,17 @@ function isIntervalGoalReadyForSave(goalState) {
 function getMealGoalSaveValidity() {
     const goalState = getMealGoalState();
 
+    if (goalState.mainTab === 'activity') {
+        const activeKcal = Number(goalState.activity?.activeKcal || 0);
+        const steps = Number(goalState.activity?.steps || 0);
+        const currentTargets = getMealGoalActivityTargets();
+
+        return activeKcal > 0
+            || steps > 0
+            || Number(currentTargets.activeKcal || 0) > 0
+            || Number(currentTargets.steps || 0) > 0;
+    }
+
     if (goalState.sheetTarget === 'daily') {
         return isSingleGoalValid(goalState.daily);
     }
@@ -8687,6 +8971,37 @@ async function saveMealGoalToCycle() {
     const cycleRef = getCycleDocRef();
     const currentCycle = getSelectedCycle();
     const currentConfig = currentCycle?.mealGoalConfig || {};
+
+    if (goalState.mainTab === 'activity') {
+        const activeKcal = Math.max(0, Math.round(Number(goalState.activity?.activeKcal || 0) || 0));
+        const steps = Math.max(0, Math.round(Number(goalState.activity?.steps || 0) || 0));
+
+        if (!activeKcal && !steps) {
+            const nextConfig = { ...currentConfig };
+            delete nextConfig.activityTargets;
+
+            await saveMealGoalConfigPatch(cycleRef, {
+                ...currentConfig,
+                activityTargets: deleteField()
+            });
+
+            patchMealGoalConfigInLocalState(nextConfig);
+            return true;
+        }
+
+        const nextConfig = normalizeMealGoalConfigForState({
+            ...currentConfig,
+            activityTargets: {
+                activeKcal,
+                steps,
+                updatedAt: Date.now()
+            }
+        });
+
+        await saveMealGoalConfigPatch(cycleRef, nextConfig);
+        patchMealGoalConfigInLocalState(nextConfig);
+        return true;
+    }
 
     // daily
     if (goalState.sheetTarget === 'daily') {
@@ -9588,6 +9903,95 @@ function renderIntervalGoalBlock(goalState) {
     return block;
 }
 
+function createMealActivityGoalCard({ kind, title, description, value, placeholder, unit, icon, onInput }) {
+    const card = createElement('div', `meal-goal-activity-card meal-goal-activity-card--${kind}`);
+    const iconEl = createElement('div', 'meal-goal-activity-card-icon');
+    iconEl.innerHTML = icon;
+
+    const text = createElement('div', 'meal-goal-activity-card-text');
+    text.append(
+        createElement('div', 'meal-goal-activity-card-title', title),
+        createElement('div', 'meal-goal-activity-card-description', description)
+    );
+
+    const head = createElement('div', 'meal-goal-activity-card-head');
+    head.append(iconEl, text);
+
+    const inputWrap = createElement('div', 'meal-goal-activity-input-wrap');
+    const input = createElement('input', 'meal-goal-activity-input');
+    input.type = 'text';
+    input.inputMode = 'numeric';
+    input.placeholder = placeholder;
+    input.value = value || '';
+
+    const unitEl = createElement('span', 'meal-goal-activity-input-unit', unit);
+    inputWrap.append(input, unitEl);
+
+    input.addEventListener('input', (e) => {
+        const clean = e.target.value.replace(/[^\d]/g, '');
+        if (e.target.value !== clean) {
+            e.target.value = clean;
+        }
+        onInput?.(clean);
+        updateMealGoalSaveButtonState();
+    });
+
+    card.append(head, inputWrap);
+    return card;
+}
+
+function renderMealActivityGoalBlock(goalState) {
+    const block = createElement('div', 'meal-goal-section meal-goal-activity-section');
+    const title = createElement('div', 'meal-goal-section-title', 'Цели по активности');
+    const hint = createElement(
+        'div',
+        'meal-goal-activity-hint',
+        'Эти цели будут отображаться в подробной сводке рядом с данными Apple Health.'
+    );
+
+    const grid = createElement('div', 'meal-goal-activity-grid');
+    const activeCard = createMealActivityGoalCard({
+        kind: 'active',
+        title: 'Активные ккал',
+        description: 'Цель по движению за день.',
+        value: goalState.activity?.activeKcal || '',
+        placeholder: '700',
+        unit: 'ккал',
+        icon: `
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M13.8 2.4c.7 2.9-.4 4.7-1.8 6.2-1.3 1.4-2.8 2.7-2.8 5 0 1.4.7 2.7 1.8 3.4-.2-2.2.8-3.5 2-4.8.9 1.3 2.4 2.5 2.4 4.7 1.3-.9 2.1-2.5 2.1-4.4 0-2.4-1.3-4.2-2.5-5.9-.8-1.1-1.5-2.2-1.2-4.2Z"></path>
+                <path d="M7.2 10.4c-1.1 1.3-1.7 2.8-1.7 4.5a6.5 6.5 0 0 0 13 0c0-1.3-.3-2.5-.9-3.6"></path>
+            </svg>
+        `,
+        onInput: (value) => {
+            goalState.mainTab = 'activity';
+            goalState.activity.activeKcal = value;
+        }
+    });
+
+    const stepsCard = createMealActivityGoalCard({
+        kind: 'steps',
+        title: 'Шаги',
+        description: 'Ориентир по активности за день.',
+        value: goalState.activity?.steps || '',
+        placeholder: '10000',
+        unit: 'шагов',
+        icon: `
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M8.1 4.1c1.5 0 2.5 1.3 2.5 3.1 0 2.2-1.1 4.6-3 4.6-1.6 0-2.6-1.4-2.6-3.4 0-2.5 1.2-4.3 3.1-4.3ZM15.9 2.7c1.9 0 3.1 1.8 3.1 4.3 0 2-1 3.4-2.6 3.4-1.9 0-3-2.4-3-4.6 0-1.8 1-3.1 2.5-3.1ZM7.2 13.2c1.9 0 3.4 1.4 3.4 3.1 0 1.6-1.2 2.9-3 2.9-1.9 0-3.3-1.3-3.3-3 0-1.8 1.2-3 2.9-3ZM16.8 11.8c1.7 0 2.9 1.2 2.9 3 0 1.7-1.4 3-3.3 3-1.8 0-3-1.3-3-2.9 0-1.7 1.5-3.1 3.4-3.1Z"></path>
+            </svg>
+        `,
+        onInput: (value) => {
+            goalState.mainTab = 'activity';
+            goalState.activity.steps = value;
+        }
+    });
+
+    grid.append(activeCard, stepsCard);
+    block.append(title, hint, grid);
+    return block;
+}
+
 
 function buildGoalSummaryShort(goal) {
     const hasAny = Number(goal.calories || 0) || Number(goal.protein || 0) || Number(goal.fat || 0) || Number(goal.carbs || 0);
@@ -9888,7 +10292,7 @@ const handleMealGoalSaveAction = async () => {
         const ok = await saveMealGoalToCycle();
         if (!ok) return;
 
-        showToast('Пресет сохранён');
+        showToast('Цель сохранена');
         renderMealGoalPage();
         renderMealMainScreen();
     } catch (e) {
@@ -9902,12 +10306,14 @@ const handleMealGoalSaveAction = async () => {
 
 updateMealGoalSaveButtonState = function () {
     const saveBtn = document.querySelector('.meal-goal-top-btn-save');
+    const goalState = getMealGoalState();
     const valid = getMealGoalSaveValidity();
+    const actionText = goalState.mainTab === 'activity' ? 'Сохранить активность' : 'Сохранить цель';
 
     if (saveBtn) {
         syncMealOverlayTopbarActionButton(saveBtn, {
-            text: 'Сохранить цель',
-            label: 'Сохранить цель',
+            text: actionText,
+            label: actionText,
             disabled: mealGoalSaveInFlight || !valid,
             onClick: () => {
                 void handleMealGoalSaveAction();
@@ -10246,6 +10652,157 @@ renderMealGoalPage = function () {
     requestAnimationFrame(() => {
         syncGoalCarouselToState();
         syncGoalTabsIndicatorToActive(activeTab);
+    });
+};
+
+function createMealGoalVariantTile(tabKey, activeTab, onSelect) {
+    const meta = MEAL_GOAL_NUTRITION_TAB_META[tabKey] || {};
+    const tile = createElement(
+        'button',
+        `meal-goal-variant-tile modal-button-press-ready ${tabKey === activeTab ? 'is-active' : ''}`
+    );
+    tile.type = 'button';
+    tile.dataset.goalVariant = tabKey;
+
+    const title = createElement('span', 'meal-goal-variant-tile-title', meta.title || tabKey);
+    const description = createElement('span', 'meal-goal-variant-tile-description', meta.description || '');
+    const arrow = createElement('span', 'meal-goal-variant-tile-arrow');
+    arrow.innerHTML = `
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path fill="currentColor" d="M12.172 12L9.343 9.173l1.415-1.414L15 12l-4.242 4.242l-1.415-1.414z"></path>
+        </svg>
+    `;
+
+    tile.append(title, description, arrow);
+    tile.onclick = () => onSelect?.(tabKey);
+    return tile;
+}
+
+function renderMealGoalNutritionPanel(goal, activeTab) {
+    const panel = createElement('div', 'meal-goal-nutrition-panel');
+    const activeBlockWrap = createElement('div', 'meal-goal-active-block');
+
+    const activeBlock = activeTab === 'weekday'
+        ? renderWeekdayGoalBlock(goal)
+        : activeTab === 'interval'
+            ? renderIntervalGoalBlock(goal)
+            : renderDailyGoalBlock(goal);
+    activeBlockWrap.append(activeBlock);
+
+    const optionTitle = createElement('div', 'meal-goal-variant-title', 'Другой вариант цели');
+    const optionGrid = createElement('div', 'meal-goal-variant-grid');
+
+    MEAL_GOAL_NUTRITION_TABS
+        .filter(tabKey => tabKey !== activeTab)
+        .forEach(tabKey => {
+            optionGrid.append(createMealGoalVariantTile(tabKey, activeTab, (nextTab) => {
+                goal.mainTab = 'nutrition';
+                goal.uiTab = nextTab;
+                goal.sheetTarget = getMealGoalTabTargetKey(nextTab, goal);
+                renderMealGoalPage();
+            }));
+        });
+
+    panel.append(optionTitle, optionGrid, activeBlockWrap);
+    return panel;
+}
+
+function syncMealGoalMainTabsIndicator(tabsWrap, tabsIndicator, tabButtonsMap, activeMainTab) {
+    const button = tabButtonsMap[activeMainTab];
+    if (!button || !tabsWrap || !tabsIndicator) return;
+
+    const wrapRect = tabsWrap.getBoundingClientRect();
+    const btnRect = button.getBoundingClientRect();
+    const left = Math.round(btnRect.left - wrapRect.left);
+    const width = Math.round(btnRect.width);
+
+    tabsIndicator.style.transition =
+        'transform 220ms cubic-bezier(0.22, 1, 0.36, 1), width 220ms cubic-bezier(0.22, 1, 0.36, 1)';
+    tabsIndicator.style.transform = `translate3d(${left}px, 0, 0)`;
+    tabsIndicator.style.width = `${width}px`;
+}
+
+renderMealGoalPage = function () {
+    ensureMealShell();
+    setMealBaseTopBarVisible(false);
+
+    const overlayPage = createElement('div', 'meal-goal-overlay-wrap');
+    attachMealOverlayTopbarMode(overlayPage);
+    openMealOverlay(overlayPage);
+    renderMealGoalTopBar();
+
+    const goal = getMealGoalState();
+    const activeMainTab = MEAL_GOAL_MAIN_TABS.includes(goal.mainTab) ? goal.mainTab : 'nutrition';
+    goal.mainTab = activeMainTab;
+
+    const activeNutritionTab = getMealGoalVisibleTabKey(goal);
+    goal.uiTab = activeNutritionTab;
+    if (goal.mainTab === 'nutrition') {
+        goal.sheetTarget = getMealGoalTabTargetKey(activeNutritionTab, goal);
+    }
+
+    const page = createElement('div', 'meal-goal-page');
+    const tabsWrap = createElement('div', 'meal-goal-tabs-wrap meal-goal-tabs-wrap--main');
+    const tabsRow = createElement('div', 'meal-goal-tabs meal-goal-tabs--main');
+    const tabsIndicator = createElement('div', 'meal-goal-tabs-indicator');
+    tabsIndicator.innerHTML = `
+        <svg class="meal-goal-tabs-indicator-svg" viewBox="0 0 16 7" width="16" height="7" aria-hidden="true">
+            <path d="M0 7 L8 0 L16 7 Z" fill="#f2f2f7"></path>
+        </svg>
+    `;
+
+    const nutritionTab = createElement('button', 'meal-goal-tab', 'Рацион');
+    const activityTab = createElement('button', 'meal-goal-tab', 'Активность');
+    nutritionTab.type = 'button';
+    activityTab.type = 'button';
+    nutritionTab.dataset.goalMainTab = 'nutrition';
+    activityTab.dataset.goalMainTab = 'activity';
+
+    const tabButtonsMap = {
+        nutrition: nutritionTab,
+        activity: activityTab
+    };
+
+    Object.entries(tabButtonsMap).forEach(([tabKey, button]) => {
+        button.classList.toggle('active', tabKey === activeMainTab);
+        button.onclick = () => {
+            if (goal.mainTab === tabKey) return;
+
+            const activeEl = document.activeElement;
+            if (activeEl instanceof HTMLElement && page.contains(activeEl)) {
+                activeEl.blur();
+            }
+
+            goal.mainTab = tabKey;
+            if (tabKey === 'nutrition') {
+                goal.sheetTarget = getMealGoalTabTargetKey(goal.uiTab || 'daily', goal);
+            }
+            renderMealGoalPage();
+        };
+    });
+
+    const tabsSpacerLeft = createElement('div', 'meal-goal-tabs-spacer');
+    const tabsSpacerRight = createElement('div', 'meal-goal-tabs-spacer');
+    tabsRow.append(tabsSpacerLeft, nutritionTab, activityTab, tabsSpacerRight);
+    tabsWrap.append(tabsRow, tabsIndicator);
+
+    const body = createElement('div', 'meal-goal-main-panel');
+    const presets = goal.mainTab === 'nutrition' ? renderSavedMealGoalPresets() : null;
+    if (goal.mainTab === 'activity') {
+        body.append(renderMealActivityGoalBlock(goal));
+    } else {
+        body.append(renderMealGoalNutritionPanel(goal, activeNutritionTab));
+    }
+
+    if (presets) {
+        page.append(presets);
+    }
+    page.append(tabsWrap, body);
+    overlayPage.append(page);
+
+    updateMealGoalSaveButtonState();
+    requestAnimationFrame(() => {
+        syncMealGoalMainTabsIndicator(tabsWrap, tabsIndicator, tabButtonsMap, goal.mainTab);
     });
 };
 // ==============  обновляет только состояние UI страницы цели
