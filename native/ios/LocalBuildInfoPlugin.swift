@@ -43,12 +43,12 @@ public class LocalBuildInfoPlugin: CAPPlugin, CAPBridgedPlugin {
 
             if let expirationDate = plist["ExpirationDate"] as? Date {
                 result["expiresAt"] = isoString(from: expirationDate)
-                result["expiresAtMs"] = Int64(expirationDate.timeIntervalSince1970 * 1000)
+                result["expiresAtMs"] = Int(expirationDate.timeIntervalSince1970 * 1000)
             }
 
             if let creationDate = plist["CreationDate"] as? Date {
                 result["createdAt"] = isoString(from: creationDate)
-                result["createdAtMs"] = Int64(creationDate.timeIntervalSince1970 * 1000)
+                result["createdAtMs"] = Int(creationDate.timeIntervalSince1970 * 1000)
             }
 
             if let uuid = plist["UUID"] as? String {
