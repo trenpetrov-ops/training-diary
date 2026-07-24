@@ -8,7 +8,9 @@ import {
 import { doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
 import { ref, uploadBytes } from 'firebase/storage';
 
-const PROJECT_ID = 'training-diary-rules-test';
+// Keep the Rules Unit Testing clients in the same isolated project as both emulators.
+// This is required for Storage Rules that read linked-trainer access from Firestore.
+const PROJECT_ID = 'demo-training-diary-rules';
 const APP_ID = PROJECT_ID;
 let testEnv;
 

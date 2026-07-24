@@ -9,7 +9,7 @@
     "preview": "npm run build && vite preview --config vite.config.mjs",
     "preview:ci": "vite preview --config vite.config.mjs",
     "test:unit": "vitest run --config vitest.config.mjs tests/unit",
-    "test:rules": "firebase emulators:exec --only firestore,storage \"vitest run --config vitest.config.mjs tests/firestore\"",
+    "test:rules": "firebase emulators:exec --project demo-training-diary-rules --only firestore,storage \"vitest run --config vitest.config.mjs tests/firestore\"",
     "test:e2e": "npm run build && playwright test --config playwright.config.mjs",
     "check": "npm run test:unit && npm run test:rules && npm run build",
     "cap:copy": "npm run build && npx cap copy",
