@@ -8,7 +8,8 @@ import {
     getAppleHealthImportSettings,
     saveCabinetUserProfile,
     refreshUserProfileFromServer,
-    buildPublicCodeVisualHTML,
+    buildPublicCodeVisualElement,
+    copyTextToClipboard,
     fetchPendingTrainerInvites,
     acceptTrainerInviteClient,
     rejectTrainerInviteClient,
@@ -58,7 +59,7 @@ function openAppleHealthTokenModal(token) {
 
     copyBtn.onclick = async () => {
         try {
-            await navigator.clipboard.writeText(token);
+            await copyTextToClipboard(token);
             showToast('Токен скопирован');
         } catch (_) {
             showToast('Не удалось скопировать токен');
@@ -359,13 +360,13 @@ export function renderProfilePage() {
         codeWrap.appendChild(createElement('div', 'profile-cabinet-label', 'Ваш личный номер'));
         const codeEl = document.createElement('div');
         codeEl.className = 'public-user-code-host profile-cabinet-code';
-        codeEl.innerHTML = buildPublicCodeVisualHTML(p.publicCode);
+        codeEl.replaceChildren(buildPublicCodeVisualElement(p.publicCode));
         codeWrap.appendChild(codeEl);
 
         const copyBtn = createElement('button', 'btn btn-secondary profile-copy-btn', 'Скопировать номер');
         copyBtn.onclick = async () => {
             try {
-                await navigator.clipboard.writeText(p.publicCode);
+                await copyTextToClipboard(p.publicCode);
                 showToast('Номер скопирован');
             } catch (_) {
                 showToast('Не удалось скопировать');

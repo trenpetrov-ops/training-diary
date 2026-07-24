@@ -4030,10 +4030,11 @@ function openAddClientByPublicCodeModal() {
     input.focus();
 }
 
-export function buildPublicCodeVisualHTML(code) {
-    if (!code || typeof code !== 'string') return '';
+export function buildPublicCodeVisualElement(code) {
     const wrap = document.createElement('span');
     wrap.className = 'public-user-code-visual';
+    if (!code || typeof code !== 'string') return wrap;
+
     let i = 0;
     for (const ch of code) {
         const span = document.createElement('span');
@@ -4052,7 +4053,15 @@ export function buildPublicCodeVisualHTML(code) {
         wrap.appendChild(span);
         i++;
     }
-    return wrap.outerHTML;
+    return wrap;
+}
+
+export async function copyTextToClipboard(value) {
+    const text = String(value ?? '');
+    if (!text || !navigator.clipboard?.writeText) {
+        throw new Error('Clipboard API is unavailable');
+    }
+    await navigator.clipboard.writeText(text);
 }
 
 export async function createUserProfileAndAssignCode(uid, profileFields, mergeBase = null) {
@@ -4211,12 +4220,12 @@ function showPostRegistrationModal(publicCode) {
 
     const codeHost = document.createElement('div');
     codeHost.className = 'public-user-code-host post-registration-modal__code';
-    codeHost.innerHTML = buildPublicCodeVisualHTML(publicCode);
+    codeHost.replaceChildren(buildPublicCodeVisualElement(publicCode));
 
     const copyBtn = createElement('button', 'btn btn-secondary post-registration-modal__btn', 'Скопировать номер');
     copyBtn.onclick = async () => {
         try {
-            await navigator.clipboard.writeText(publicCode);
+            await copyTextToClipboard(publicCode);
             showToast('Номер скопирован');
         } catch (_) {
             showToast('Не удалось скопировать');
