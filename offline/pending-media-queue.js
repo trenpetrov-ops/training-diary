@@ -1,9 +1,50 @@
+import {
+    createSyncJournalId,
+    getMediaSyncTitle,
+    upsertSyncJournalEntry
+} from './sync-journal.js';
+
 const PENDING_MEDIA_DB_NAME = 'training-diary-pending-media-v1';
 const PENDING_MEDIA_STORE_NAME = 'uploads';
 const PENDING_MEDIA_URL_PREFIX = 'local-media://';
 
 const pendingMediaObjectUrlCache = new Map();
+const queueListeners = new Set();
 let pendingMediaDbPromise = null;
+
+function emitQueueChange(reason = 'changed', record = null) {
+    queueListeners.forEach((listener) => {
+        try {
+            listener({ reason, record });
+        } catch (error) {
+            console.warn('[pending-media-queue] listener failed:', error);
+        }
+    });
+}
+
+function syncMediaJournal(record, statusOverride = '') {
+    if (!record?.journalId) return;
+    const status = statusOverride || (
+        record.status === 'uploading' || record.status === 'uploaded'
+            ? 'syncing'
+            : record.lastError
+                ? 'error'
+                : 'pending'
+    );
+    void upsertSyncJournalEntry({
+        id: record.journalId,
+        ownerUid: record.ownerUid,
+        queueKey: record.pendingUrl,
+        kind: 'media',
+        status,
+        title: getMediaSyncTitle(record.target, record.folder),
+        detail: record.fileName || '',
+        error: status === 'error' ? String(record.lastError || '') : '',
+        attempts: Number(record.attempts || 0)
+    }).catch((error) => {
+        console.warn('[pending-media-queue] journal update failed:', error);
+    });
+}
 
 function canUsePendingMediaQueue() {
     return typeof indexedDB !== 'undefined' && typeof Blob !== 'undefined';
@@ -43,7 +84,10 @@ function ensurePendingMediaRecord(record = {}) {
     return {
         id,
         pendingUrl: createPendingMediaUrl(id),
+        journalId: String(record.journalId || `media:${id}:legacy`).trim(),
         ownerUid: String(record.ownerUid || '').trim(),
+        storageOwnerUid: String(record.storageOwnerUid || record.ownerUid || '').trim(),
+        storageCycleId: String(record.storageCycleId || '').trim(),
         folder: String(record.folder || 'uploads').trim() || 'uploads',
         fileName: String(record.fileName || 'image.jpg').trim() || 'image.jpg',
         mimeType: String(record.mimeType || 'application/octet-stream').trim() || 'application/octet-stream',
@@ -53,9 +97,11 @@ function ensurePendingMediaRecord(record = {}) {
         createdAt: Number(record.createdAt || 0) || Date.now(),
         updatedAt: Number(record.updatedAt || 0) || Date.now(),
         status: String(record.status || 'pending').trim() || 'pending',
+        remoteUrl: String(record.remoteUrl || '').trim(),
         target: cloneTarget(record.target),
         lastError: record.lastError ? String(record.lastError).trim() : '',
-        lastAttemptAt: Number(record.lastAttemptAt || 0) || 0
+        lastAttemptAt: Number(record.lastAttemptAt || 0) || 0,
+        attempts: Math.max(0, Number(record.attempts || 0) || 0)
     };
 }
 
@@ -109,6 +155,8 @@ async function writePendingMediaRecord(record) {
 
     const tx = db.transaction(PENDING_MEDIA_STORE_NAME, 'readwrite');
     await wrapRequest(tx.objectStore(PENDING_MEDIA_STORE_NAME).put(normalized));
+    syncMediaJournal(normalized);
+    emitQueueChange('upserted', normalized);
     return true;
 }
 
@@ -139,7 +187,10 @@ export async function queuePendingMediaFile(file, options = {}) {
     const now = Date.now();
     const record = ensurePendingMediaRecord({
         id,
+        journalId: createSyncJournalId('media', id),
         ownerUid: options.ownerUid,
+        storageOwnerUid: options.storageOwnerUid || options.ownerUid,
+        storageCycleId: options.storageCycleId,
         folder: options.folder || 'uploads',
         fileName: String(file.name || options.fileName || 'image.jpg').trim() || 'image.jpg',
         mimeType: String(file.type || options.mimeType || blob.type || 'application/octet-stream').trim() || 'application/octet-stream',
@@ -215,7 +266,21 @@ export async function listPendingMediaUploads(options = {}) {
         .sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
 }
 
-export async function deletePendingMediaUpload(idOrUrl) {
+export async function recoverInterruptedPendingMediaUploads(options = {}) {
+    const ownerUid = String(options.ownerUid || '').trim();
+    const records = await listPendingMediaUploads({ ownerUid });
+    const interrupted = records.filter((record) => record.status === 'uploading');
+    if (!interrupted.length) return 0;
+
+    await Promise.all(interrupted.map((record) => updatePendingMediaState(record.pendingUrl, {
+        status: record.remoteUrl ? 'uploaded' : 'pending',
+        lastError: 'upload_interrupted',
+        attempts: Number(record.attempts || 0)
+    })));
+    return interrupted.length;
+}
+
+export async function deletePendingMediaUpload(idOrUrl, options = {}) {
     const record = await getPendingMediaRecord(idOrUrl);
     if (!record) return false;
 
@@ -225,7 +290,14 @@ export async function deletePendingMediaUpload(idOrUrl) {
     const tx = db.transaction(PENDING_MEDIA_STORE_NAME, 'readwrite');
     await wrapRequest(tx.objectStore(PENDING_MEDIA_STORE_NAME).delete(record.id));
     revokePendingMediaObjectUrl(record.pendingUrl);
+    syncMediaJournal(record, String(options.journalStatus || 'cancelled'));
+    emitQueueChange('deleted', record);
     return true;
+}
+
+export function subscribePendingMediaQueue(listener) {
+    queueListeners.add(listener);
+    return () => queueListeners.delete(listener);
 }
 
 export async function getPendingMediaObjectUrl(idOrUrl) {

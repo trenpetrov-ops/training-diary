@@ -1,7 +1,5 @@
-import { createKeyedBackgroundWriter } from '../background-write-queue.js';
-import { deleteDoc, deleteField, doc, setDoc, updateDoc } from '../firestore-ops.js';
-
-const mealsDocWriter = createKeyedBackgroundWriter({ delayMs: 420 });
+import { deleteField, doc } from '../firestore-ops.js';
+import { scheduleDurableFirestoreMutation } from '../durable-mutation-queue.js';
 export const MEAL_NOTES_FIELD = 'mealNotes';
 
 export function cloneMealItemsArray(items = []) {
@@ -64,32 +62,37 @@ export function saveMealsDataDocument(cycleRef, dateStr, mealsData, options = {}
 
     const snapshot = normalizeMealsDataSnapshot(mealsData, options);
     const mealRef = doc(cycleRef, 'meals', dateStr);
-    if (hasAnyMealField(snapshot) || hasAnyMealNotes(snapshot)) {
-        void setDoc(mealRef, snapshot).catch((error) => {
+    const hasContent = hasAnyMealField(snapshot) || hasAnyMealNotes(snapshot);
+    return scheduleDurableFirestoreMutation({
+        key: `firestore:${mealRef.path}`,
+        firestore: cycleRef.firestore,
+        operation: hasContent ? 'set' : 'delete',
+        path: mealRef.path,
+        data: hasContent ? snapshot : null,
+        onError: (error) => {
             console.error('[meal-save-document] failed:', error);
-        });
-        return Promise.resolve();
-    }
-    void deleteDoc(mealRef).catch((error) => {
-        console.error('[meal-delete-document] failed:', error);
-    });
-    return Promise.resolve();
+        }
+    }).then(() => undefined);
 }
 
 export function queueMealsDataSave(cycleRef, dateStr, mealsData, options = {}) {
     if (!cycleRef || !dateStr) return;
 
     const snapshot = normalizeMealsDataSnapshot(mealsData, options);
-    const writerKey = `${cycleRef.path}::${dateStr}`;
     const delayMs = Number.isFinite(options.delayMs) ? Math.max(0, Number(options.delayMs)) : 420;
     const onError = typeof options.onError === 'function' ? options.onError : null;
     const errorMessage = options.errorMessage || 'Не удалось сохранить изменения в питании';
 
-    void mealsDocWriter.schedule(
-        writerKey,
-        () => saveMealsDataDocument(cycleRef, dateStr, snapshot, options),
-        { delayMs }
-    ).catch((error) => {
+    const mealRef = doc(cycleRef, 'meals', dateStr);
+    const hasContent = hasAnyMealField(snapshot) || hasAnyMealNotes(snapshot);
+    void scheduleDurableFirestoreMutation({
+        key: `firestore:${mealRef.path}`,
+        firestore: cycleRef.firestore,
+        operation: hasContent ? 'set' : 'delete',
+        path: mealRef.path,
+        data: hasContent ? snapshot : null,
+        delayMs
+    }).catch((error) => {
         console.error('[meal-save] failed:', error);
         onError?.(error, errorMessage);
     });
@@ -109,28 +112,48 @@ export function updateMealsDataDocument(cycleRef, dateStr, patch, options = {}) 
         normalizedPatch[key] = deleteField();
     });
 
-    void updateDoc(doc(cycleRef, 'meals', dateStr), normalizedPatch).catch((error) => {
-        console.error('[meal-update-document] failed:', error);
-    });
-    return Promise.resolve();
+    const mealRef = doc(cycleRef, 'meals', dateStr);
+    return scheduleDurableFirestoreMutation({
+        key: `firestore:${mealRef.path}`,
+        firestore: cycleRef.firestore,
+        operation: 'update',
+        path: mealRef.path,
+        data: normalizedPatch,
+        onError: (error) => {
+            console.error('[meal-update-document] failed:', error);
+        }
+    }).then(() => undefined);
 }
 
 export function saveMealGoalConfigPatch(cycleRef, patch) {
     if (!cycleRef) return Promise.resolve();
-    void setDoc(cycleRef, {
-        mealGoalConfig: { ...(patch || {}) }
-    }, { merge: true }).catch((error) => {
-        console.error('[meal-goal-save] failed:', error);
-    });
-    return Promise.resolve();
+    return scheduleDurableFirestoreMutation({
+        key: `firestore:${cycleRef.path}`,
+        firestore: cycleRef.firestore,
+        operation: 'set',
+        path: cycleRef.path,
+        data: {
+            mealGoalConfig: { ...(patch || {}) }
+        },
+        merge: true,
+        onError: (error) => {
+            console.error('[meal-goal-save] failed:', error);
+        }
+    }).then(() => undefined);
 }
 
 export function clearMealGoalConfig(cycleRef) {
     if (!cycleRef) return Promise.resolve();
-    void updateDoc(cycleRef, {
-        mealGoalConfig: deleteField()
-    }).catch((error) => {
-        console.error('[meal-goal-clear] failed:', error);
-    });
-    return Promise.resolve();
+    return scheduleDurableFirestoreMutation({
+        key: `firestore:${cycleRef.path}`,
+        firestore: cycleRef.firestore,
+        operation: 'update',
+        path: cycleRef.path,
+        data: {
+            mealGoalConfig: deleteField()
+        },
+        onError: (error) => {
+            console.error('[meal-goal-clear] failed:', error);
+        }
+    }).then(() => undefined);
 }

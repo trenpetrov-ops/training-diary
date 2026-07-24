@@ -18,11 +18,28 @@ jobs:
           node-version: 20
           cache: npm
 
+      - name: Setup Java 21 for Firebase Emulator
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
       - name: Install dependencies
         run: npm ci
 
+      - name: Run unit and Firestore Rules tests
+        run: |
+          npm run test:unit
+          npm run test:rules
+
       - name: Build web app
         run: npm run build
+
+      - name: Install Playwright WebKit
+        run: npx playwright install webkit
+
+      - name: Run critical mobile scenarios
+        run: npx playwright test --config playwright.config.mjs
 
       - name: Add iOS platform if missing
         run: |

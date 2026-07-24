@@ -12,19 +12,42 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/artifacts/$(appIdVal)/users/$(clientUid)/linkedTrainers/$(request.auth.uid)).data.active == true;
     }
 
-    function ownerOrLinkedTrainer(appIdVal, clientUid) {
-      return isOwner(clientUid) || clientLinkedTrainerAccess(appIdVal, clientUid);
+    function linkedTrainerAccessData(appIdVal, clientUid) {
+      return get(/databases/$(database)/documents/artifacts/$(appIdVal)/users/$(clientUid)/linkedTrainers/$(request.auth.uid)).data;
+    }
+
+    function trainerCanAccessCycle(appIdVal, clientUid, cycleId) {
+      return clientLinkedTrainerAccess(appIdVal, clientUid)
+        && (
+          linkedTrainerAccessData(appIdVal, clientUid).fullCycleAccess == true
+          || (
+            linkedTrainerAccessData(appIdVal, clientUid).allowedCycleIds is list
+            && cycleId in linkedTrainerAccessData(appIdVal, clientUid).allowedCycleIds
+          )
+        );
+    }
+
+    function ownerOrCycleTrainer(appIdVal, clientUid, cycleId) {
+      return isOwner(clientUid) || trainerCanAccessCycle(appIdVal, clientUid, cycleId);
+    }
+
+    function trainerCanAccessMealLibrary(appIdVal, clientUid) {
+      return clientLinkedTrainerAccess(appIdVal, clientUid)
+        && (
+          linkedTrainerAccessData(appIdVal, clientUid).fullCycleAccess == true
+          || linkedTrainerAccessData(appIdVal, clientUid).mealLibraryAccess == true
+        );
     }
 
     match /artifacts/{appId}/users/{userId} {
       allow read, write: if isOwner(userId);
 
       match /mealLibraryFoods/{foodId} {
-        allow read, write: if isOwner(userId) || clientLinkedTrainerAccess(appId, userId);
+        allow read, write: if isOwner(userId) || trainerCanAccessMealLibrary(appId, userId);
       }
 
       match /mealLibraryRecipes/{recipeId} {
-        allow read, write: if isOwner(userId) || clientLinkedTrainerAccess(appId, userId);
+        allow read, write: if isOwner(userId) || trainerCanAccessMealLibrary(appId, userId);
       }
 
       match /account/{docId} {
@@ -80,30 +103,30 @@ service cloud.firestore {
       }
 
       match /cycles/{cycleId} {
-        allow read, write: if ownerOrLinkedTrainer(appId, userId);
+        allow read, write: if ownerOrCycleTrainer(appId, userId, cycleId);
 
         match /programs/{programId} {
-          allow read, write: if ownerOrLinkedTrainer(appId, userId);
+          allow read, write: if ownerOrCycleTrainer(appId, userId, cycleId);
         }
 
         match /reports/{reportId} {
-          allow read, write: if ownerOrLinkedTrainer(appId, userId);
+          allow read, write: if ownerOrCycleTrainer(appId, userId, cycleId);
         }
 
         match /supplements/{docId} {
-          allow read, write: if ownerOrLinkedTrainer(appId, userId);
+          allow read, write: if ownerOrCycleTrainer(appId, userId, cycleId);
         }
 
         match /foods/{foodId} {
-          allow read, write: if ownerOrLinkedTrainer(appId, userId);
+          allow read, write: if ownerOrCycleTrainer(appId, userId, cycleId);
         }
 
         match /meals/{mealId} {
-          allow read, write: if ownerOrLinkedTrainer(appId, userId);
+          allow read, write: if ownerOrCycleTrainer(appId, userId, cycleId);
         }
 
         match /recipes/{recipeId} {
-          allow read, write: if ownerOrLinkedTrainer(appId, userId);
+          allow read, write: if ownerOrCycleTrainer(appId, userId, cycleId);
         }
       }
 
@@ -150,7 +173,35 @@ service cloud.firestore {
       }
 
       match /journal/{docId} {
-        allow read, write: if ownerOrLinkedTrainer(appId, userId);
+        allow read, delete: if isOwner(userId)
+          || (
+            resource.data.cycleId is string
+            && trainerCanAccessCycle(appId, userId, resource.data.cycleId)
+          );
+        allow create: if isOwner(userId)
+          || (
+            request.resource.data.cycleId is string
+            && trainerCanAccessCycle(appId, userId, request.resource.data.cycleId)
+          );
+        allow update: if isOwner(userId)
+          || (
+            resource.data.cycleId is string
+            && request.resource.data.cycleId == resource.data.cycleId
+            && trainerCanAccessCycle(appId, userId, resource.data.cycleId)
+          );
+      }
+
+      match /supportTickets/{ticketId} {
+        allow create: if isOwner(userId)
+          && request.resource.data.status == 'new'
+          && request.resource.data.user.uid == request.auth.uid
+          && request.resource.data.message is string
+          && request.resource.data.message.size() >= 8
+          && request.resource.data.message.size() <= 1600
+          && request.resource.data.attachments is list
+          && request.resource.data.attachments.size() <= 3;
+        allow read: if isOwner(userId);
+        allow update, delete: if false;
       }
     }
 
@@ -178,8 +229,31 @@ service cloud.firestore {
       allow read: if request.auth != null;
       allow create: if request.auth != null
         && request.resource.data.createdByUid == request.auth.uid
-        && request.resource.data.keys().hasAll(['name', 'nameLower', 'createdByUid', 'createdAt']);
-      allow update, delete: if request.auth != null
+        && request.resource.data.keys().hasAll(['name', 'nameLower', 'createdByUid', 'createdAt'])
+        && (
+          !request.resource.data.keys().hasAny(['barcode'])
+          || (
+            request.resource.data.barcode is string
+            && request.resource.data.barcode.matches('^[0-9]{6,32}$')
+            && foodId == 'barcode_' + request.resource.data.barcode
+          )
+        );
+      allow update: if request.auth != null
+        && resource.data.createdByUid == request.auth.uid
+        && request.resource.data.createdByUid == resource.data.createdByUid
+        && (
+          (
+            !resource.data.keys().hasAny(['barcode'])
+            && !request.resource.data.keys().hasAny(['barcode'])
+          )
+          || (
+            resource.data.keys().hasAny(['barcode'])
+            && request.resource.data.keys().hasAny(['barcode'])
+            && request.resource.data.barcode == resource.data.barcode
+            && foodId == 'barcode_' + request.resource.data.barcode
+          )
+        );
+      allow delete: if request.auth != null
         && resource.data.createdByUid == request.auth.uid;
     }
   }

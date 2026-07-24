@@ -1,5 +1,6 @@
 const admin = require('firebase-admin');
 const { onRequest } = require('firebase-functions/v2/https');
+const { onDocumentDeleted, onDocumentWritten } = require('firebase-functions/v2/firestore');
 const { defineSecret } = require('firebase-functions/params');
 const crypto = require('crypto');
 
@@ -24,7 +25,9 @@ const FATSECRET_ENDPOINT = 'https://platform.fatsecret.com/rest/server.api';
 const APP_ARTIFACT_ID = admin.app().options.projectId || process.env.GCLOUD_PROJECT || 'training-diary-51f0f';
 
 const DAILY_LIMIT = 5000;
+const PER_USER_DAILY_LIMIT = 250;
 const QUOTA_DOC_PREFIX = 'fatsecret_basic';
+const fatSecretResponseCache = new Map();
 
 function utcDayKey(d = new Date()) {
   const y = d.getUTCFullYear();
@@ -98,28 +101,42 @@ function toFormBody(params) {
     .join('&');
 }
 
-async function checkAndIncrementQuota(cost = 1) {
+async function checkAndIncrementQuota(uid, cost = 1) {
   const db = admin.firestore();
   const day = utcDayKey();
   const docId = `${QUOTA_DOC_PREFIX}_${day}`;
-  const ref = db.collection('apiQuotas').doc(docId);
+  const globalRef = db.collection('apiQuotas').doc(docId);
+  const userRef = globalRef.collection('users').doc(String(uid));
 
   return await db.runTransaction(async (tx) => {
-    const snap = await tx.get(ref);
-    const used = Number(snap.exists ? snap.data()?.usedCalls : 0) || 0;
+    const [globalSnap, userSnap] = await Promise.all([
+      tx.get(globalRef),
+      tx.get(userRef)
+    ]);
+    const used = Number(globalSnap.exists ? globalSnap.data()?.usedCalls : 0) || 0;
+    const userUsed = Number(userSnap.exists ? userSnap.data()?.usedCalls : 0) || 0;
 
-    if (used + cost > DAILY_LIMIT) {
+    if (used + cost > DAILY_LIMIT || userUsed + cost > PER_USER_DAILY_LIMIT) {
       return {
         allowed: false,
         usedCalls: used,
         dailyLimit: DAILY_LIMIT,
+        userUsedCalls: userUsed,
+        userDailyLimit: PER_USER_DAILY_LIMIT,
         resetAt: nextUtcMidnightIso()
       };
     }
 
-    tx.set(ref, {
+    tx.set(globalRef, {
       usedCalls: used + cost,
       dailyLimit: DAILY_LIMIT,
+      day,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    }, { merge: true });
+    tx.set(userRef, {
+      uid,
+      usedCalls: userUsed + cost,
+      dailyLimit: PER_USER_DAILY_LIMIT,
       day,
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
     }, { merge: true });
@@ -128,8 +145,31 @@ async function checkAndIncrementQuota(cost = 1) {
       allowed: true,
       usedCalls: used + cost,
       dailyLimit: DAILY_LIMIT,
+      userUsedCalls: userUsed + cost,
+      userDailyLimit: PER_USER_DAILY_LIMIT,
       resetAt: nextUtcMidnightIso()
     };
+  });
+}
+
+function readCachedFatSecretResponse(key) {
+  const cached = fatSecretResponseCache.get(key);
+  if (!cached) return null;
+  if (cached.expiresAt <= Date.now()) {
+    fatSecretResponseCache.delete(key);
+    return null;
+  }
+  return cached.value;
+}
+
+function cacheFatSecretResponse(key, value, ttlMs) {
+  if (fatSecretResponseCache.size >= 300) {
+    const oldestKey = fatSecretResponseCache.keys().next().value;
+    if (oldestKey) fatSecretResponseCache.delete(oldestKey);
+  }
+  fatSecretResponseCache.set(key, {
+    value,
+    expiresAt: Date.now() + Math.max(1000, Number(ttlMs) || 0)
   });
 }
 
@@ -207,6 +247,21 @@ function readBearerToken(req) {
   return tokenMatch?.[1]?.trim() || '';
 }
 
+async function requireFirebaseUser(req, res) {
+  const token = readBearerToken(req);
+  if (!token) {
+    jsonResponse(res, 401, { ok: false, error: 'missing_token' });
+    return null;
+  }
+  try {
+    return await admin.auth().verifyIdToken(token);
+  } catch (error) {
+    console.warn('[api-auth] invalid Firebase token:', error?.code || error);
+    jsonResponse(res, 401, { ok: false, error: 'invalid_token' });
+    return null;
+  }
+}
+
 function normalizeSessionString(value, maxLength = 160) {
   return String(value || '').trim().slice(0, maxLength);
 }
@@ -263,14 +318,36 @@ function timingSafeHexEqual(leftHex, rightHex) {
   }
 }
 
+function parseImportedMetricNumber(value) {
+  if (typeof value === 'number') return value;
+  const raw = String(value ?? '').trim();
+  if (!raw) return NaN;
+  const compact = raw
+    .replace(/[\s\u00a0\u202f]/g, '')
+    .replace(/[^\d,.\-+]/g, '');
+  if (!compact) return NaN;
+
+  const commaIndex = compact.lastIndexOf(',');
+  const dotIndex = compact.lastIndexOf('.');
+  let normalized = compact;
+  if (commaIndex >= 0 && dotIndex >= 0) {
+    const decimalSeparator = commaIndex > dotIndex ? ',' : '.';
+    const groupingSeparator = decimalSeparator === ',' ? /\./g : /,/g;
+    normalized = compact.replace(groupingSeparator, '').replace(decimalSeparator, '.');
+  } else if (commaIndex >= 0) {
+    normalized = compact.replace(',', '.');
+  }
+  return Number(normalized);
+}
+
 function toWholeMetric(value, { nullable = false } = {}) {
-  const numeric = Number(value);
+  const numeric = parseImportedMetricNumber(value);
   if (!Number.isFinite(numeric) || numeric < 0) return nullable ? null : 0;
   return Math.round(numeric);
 }
 
 function toDecimalMetric(value, { nullable = false, precision = 2, mode = 'round' } = {}) {
-  const numeric = Number(value);
+  const numeric = parseImportedMetricNumber(value);
   if (!Number.isFinite(numeric) || numeric < 0) return nullable ? null : 0;
   const factor = 10 ** precision;
   if (mode === 'floor') {
@@ -398,16 +475,25 @@ exports.appleHealthImport = onRequest(
         }
       }
 
+      const activeKcal = toDecimalMetric(metrics.activeKcal, { precision: 1, mode: 'floor' });
+      const restingKcal = toDecimalMetric(metrics.restingKcal, { precision: 1, mode: 'floor' });
+      const explicitTotalBurned = toDecimalMetric(metrics.totalBurned, {
+        nullable: true,
+        precision: 1,
+        mode: 'floor'
+      });
       const payload = {
         date,
         steps: toWholeMetric(metrics.steps),
-        activeKcal: toDecimalMetric(metrics.activeKcal, { precision: 1, mode: 'floor' }),
-        restingKcal: toDecimalMetric(metrics.restingKcal, { precision: 1, mode: 'floor' }),
+        activeKcal,
+        restingKcal,
+        totalBurned: explicitTotalBurned ?? Math.round((activeKcal + restingKcal) * 10) / 10,
         exerciseMinutes: toWholeMetric(metrics.exerciseMinutes),
         distanceKm: toDecimalMetric(metrics.distanceKm, { precision: 2 }),
         heartRateAvg: toWholeMetric(metrics.heartRateAvg),
         standHours: toWholeMetric(metrics.standHours, { nullable: true }),
         source: 'apple_shortcuts',
+        importSchemaVersion: 2,
         updatedAt: admin.firestore.FieldValue.serverTimestamp()
       };
 
@@ -546,6 +632,8 @@ exports.fatsecretSearch = onRequest(
   async (req, res) => {
     if (withCors(req, res)) return;
     if (req.method !== 'POST') return jsonResponse(res, 405, { error: 'method_not_allowed' });
+    const user = await requireFirebaseUser(req, res);
+    if (!user) return;
 
     const q = String(req.body?.q || '').trim();
     const page = Math.max(0, Number(req.body?.page || 0) || 0);
@@ -563,7 +651,13 @@ exports.fatsecretSearch = onRequest(
       });
     }
 
-    const quota = await checkAndIncrementQuota(1);
+    const cacheKey = `search:${q.toLocaleLowerCase('en-US')}:${page}:${maxResults}`;
+    const cachedResponse = readCachedFatSecretResponse(cacheKey);
+    if (cachedResponse) {
+      return jsonResponse(res, 200, { ...cachedResponse, cached: true, quota: null });
+    }
+
+    const quota = await checkAndIncrementQuota(user.uid, 1);
     if (!quota.allowed) {
       return jsonResponse(res, 429, {
         error: 'quota_exhausted',
@@ -588,7 +682,7 @@ exports.fatsecretSearch = onRequest(
       const list = Array.isArray(foods) ? foods : (foods ? [foods] : []);
       const totalResults = Number(json?.foods?.total_results ?? 0) || 0;
 
-      return jsonResponse(res, 200, {
+      const responseData = {
         items: list.map((f) => ({
           id: f.food_id,
           name: f.food_name,
@@ -597,9 +691,10 @@ exports.fatsecretSearch = onRequest(
           type: f.food_type || null,
           url: f.food_url || null
         })),
-        quota,
         meta: { query: q, page, maxResults, totalResults }
-      });
+      };
+      cacheFatSecretResponse(cacheKey, responseData, 5 * 60 * 1000);
+      return jsonResponse(res, 200, { ...responseData, quota });
     } catch (e) {
       console.error('fatsecretSearch error', e);
       return jsonResponse(res, 502, {
@@ -619,6 +714,8 @@ exports.fatsecretFoodGet = onRequest(
   async (req, res) => {
     if (withCors(req, res)) return;
     if (req.method !== 'POST') return jsonResponse(res, 405, { error: 'method_not_allowed' });
+    const user = await requireFirebaseUser(req, res);
+    if (!user) return;
 
     const foodId = String(req.body?.foodId || '').trim();
     if (!foodId) return jsonResponse(res, 400, { error: 'bad_request', message: 'foodId is required' });
@@ -631,7 +728,13 @@ exports.fatsecretFoodGet = onRequest(
       });
     }
 
-    const quota = await checkAndIncrementQuota(1);
+    const cacheKey = `food:${foodId}`;
+    const cachedFood = readCachedFatSecretResponse(cacheKey);
+    if (cachedFood) {
+      return jsonResponse(res, 200, { food: cachedFood, cached: true });
+    }
+
+    const quota = await checkAndIncrementQuota(user.uid, 1);
     if (!quota.allowed) {
       return jsonResponse(res, 429, {
         error: 'quota_exhausted',
@@ -649,6 +752,7 @@ exports.fatsecretFoodGet = onRequest(
       });
 
       const food = json?.food;
+      cacheFatSecretResponse(cacheKey, food, 60 * 60 * 1000);
       return jsonResponse(res, 200, { food, quota });
     } catch (e) {
       console.error('fatsecretFoodGet error', e);
@@ -659,5 +763,112 @@ exports.fatsecretFoodGet = onRequest(
       });
     }
   }
+);
+
+async function deleteJournalRecordsForCycle(appId, userId, cycleId) {
+  const journal = admin.firestore().collection(
+    `artifacts/${appId}/users/${userId}/journal`
+  );
+  const snapshot = await journal.where('cycleId', '==', cycleId).get();
+  if (snapshot.empty) return 0;
+
+  const bulkWriter = admin.firestore().bulkWriter();
+  snapshot.docs.forEach((item) => bulkWriter.delete(item.ref));
+  await bulkWriter.close();
+  return snapshot.size;
+}
+
+exports.cleanupDeletedUserCycle = onDocumentDeleted(
+  'artifacts/{appId}/users/{userId}/cycles/{cycleId}',
+  async (event) => {
+    const deletedRef = event.data?.ref;
+    if (!deletedRef) return;
+    await Promise.all([
+      admin.firestore().recursiveDelete(deletedRef),
+      deleteJournalRecordsForCycle(
+        event.params.appId,
+        event.params.userId,
+        event.params.cycleId
+      )
+    ]);
+  }
+);
+
+exports.cleanupDeletedManualClient = onDocumentDeleted(
+  'artifacts/{appId}/users/{trainerUid}/clients/{clientId}',
+  async (event) => {
+    const deletedRef = event.data?.ref;
+    if (!deletedRef) return;
+    await admin.firestore().recursiveDelete(deletedRef);
+  }
+);
+
+exports.cleanupDeletedManualClientCycle = onDocumentDeleted(
+  'artifacts/{appId}/users/{trainerUid}/clients/{clientId}/cycles/{cycleId}',
+  async (event) => {
+    const deletedRef = event.data?.ref;
+    if (!deletedRef) return;
+
+    const clientJournal = admin.firestore().collection(
+      `artifacts/${event.params.appId}/users/${event.params.trainerUid}/clients/${event.params.clientId}/journal`
+    );
+    const journalSnapshot = await clientJournal.where('cycleId', '==', event.params.cycleId).get();
+    const bulkWriter = admin.firestore().bulkWriter();
+    journalSnapshot.docs.forEach((item) => bulkWriter.delete(item.ref));
+
+    await Promise.all([
+      admin.firestore().recursiveDelete(deletedRef),
+      bulkWriter.close()
+    ]);
+  }
+);
+
+function supplementWriterScore(entry) {
+  const serverMs = typeof entry?.updatedAt?.toMillis === 'function'
+    ? entry.updatedAt.toMillis()
+    : Number(entry?.updatedAt || 0);
+  const clientMs = Number(entry?.clientUpdatedAt || 0);
+  if (serverMs > 0 && clientMs > 0) {
+    const skew = 5 * 60 * 1000;
+    return Math.max(serverMs - skew, Math.min(clientMs, serverMs + skew));
+  }
+  return clientMs || serverMs || 0;
+}
+
+async function compactSupplementDoseWriters(documentRef) {
+  if (!documentRef) return;
+  await admin.firestore().runTransaction(async (tx) => {
+    const snapshot = await tx.get(documentRef);
+    if (!snapshot.exists) return;
+    const cells = snapshot.data()?.cells;
+    if (!cells || typeof cells !== 'object') return;
+
+    const patch = {};
+    Object.entries(cells).forEach(([cellKey, cell]) => {
+      const writers = cell?.writers;
+      if (!writers || typeof writers !== 'object') return;
+      const entries = Object.entries(writers);
+      if (entries.length <= 3) return;
+      entries.sort((a, b) => {
+        const scoreDiff = supplementWriterScore(b[1]) - supplementWriterScore(a[1]);
+        return scoreDiff || String(b[0]).localeCompare(String(a[0]));
+      });
+      patch[`cells.${cellKey}.writers`] = Object.fromEntries(entries.slice(0, 3));
+    });
+
+    if (Object.keys(patch).length) {
+      tx.update(documentRef, patch);
+    }
+  });
+}
+
+exports.compactUserSupplementDoseWriters = onDocumentWritten(
+  'artifacts/{appId}/users/{userId}/cycles/{cycleId}/supplements/{dayId}',
+  async (event) => compactSupplementDoseWriters(event.data?.after?.ref)
+);
+
+exports.compactManualClientSupplementDoseWriters = onDocumentWritten(
+  'artifacts/{appId}/users/{trainerUid}/clients/{clientId}/cycles/{cycleId}/supplements/{dayId}',
+  async (event) => compactSupplementDoseWriters(event.data?.after?.ref)
 );
 

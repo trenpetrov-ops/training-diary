@@ -5,11 +5,35 @@
  * Отключение без правок по всему проекту: в script.js замените импорт на ./nav/bottom-nav.stub.js
  */
 
-import lottie from 'lottie-web';
 import { bottomNavMarkup } from './bottom-nav-markup.js';
-import { handleSupplementTableBottomNavAttempt, shouldBlockSupplementTablePageNavigation } from '../pages/supplement.js';
+import {
+    handleSupplementTableBottomNavAttempt,
+    shouldBlockSupplementTablePageNavigation
+} from '../ui/supplement-page-bridge.js';
+import { deriveAppViewPolicy } from '../ui/app-view-policy.js';
+import { buildBottomSyncMessages } from '../offline/sync-diagnostics.js';
 
 let bottomNavStylesInjected = false;
+let lottieModulePromise = null;
+let bottomNavTrialText = '';
+let bottomNavSyncSnapshot = null;
+let bottomNavStatusIndex = 0;
+let bottomNavStatusTimer = 0;
+let bottomNavRenderedText = '';
+const BOTTOM_NAV_STATUS_INTERVAL_MS = 2800;
+
+function loadBottomNavLottie() {
+    if (!lottieModulePromise) {
+        lottieModulePromise = import('lottie-web')
+            .then((module) => module.default || module)
+            .catch((error) => {
+                lottieModulePromise = null;
+                console.warn('[bottom-nav] lottie unavailable:', error);
+                return null;
+            });
+    }
+    return lottieModulePromise;
+}
 
 function ensureBottomNavStyles() {
     if (bottomNavStylesInjected) return;
@@ -34,33 +58,85 @@ function ensureBottomNavTrialCountdownNote() {
     let note = document.body.querySelector('.navigation-trial-countdown');
     if (!note) {
         note = document.createElement('div');
-        note.className = 'navigation-trial-countdown';
+        note.className = 'navigation-trial-countdown navigation-status-line';
         note.hidden = true;
+        note.setAttribute('role', 'status');
+        note.setAttribute('aria-live', 'polite');
         document.body.appendChild(note);
     }
 
     return note;
 }
 
-export function syncBottomNavTrialCountdown(text = '') {
+function isBottomNavigationVisible() {
+    const nav = document.querySelector('.navigation');
+    const navStyles = nav ? window.getComputedStyle?.(nav) : null;
+    return Boolean(
+        nav
+        && navStyles
+        && navStyles.display !== 'none'
+        && navStyles.visibility !== 'hidden'
+        && !nav.classList.contains('navigation--suppressed')
+        && !nav.classList.contains('navigation--suppressed-fade-only')
+        && !document.body.classList.contains('app-keyboard-visible')
+    );
+}
+
+function scheduleBottomNavStatusRotation(messageCount) {
+    if (bottomNavStatusTimer) {
+        window.clearInterval(bottomNavStatusTimer);
+        bottomNavStatusTimer = 0;
+    }
+    if (messageCount <= 1) return;
+
+    bottomNavStatusTimer = window.setInterval(() => {
+        bottomNavStatusIndex = (bottomNavStatusIndex + 1) % messageCount;
+        renderBottomNavStatusLine();
+    }, BOTTOM_NAV_STATUS_INTERVAL_MS);
+}
+
+function renderBottomNavStatusLine({ restartRotation = false } = {}) {
     const note = ensureBottomNavTrialCountdownNote();
     if (!note) return;
 
-    const normalized = String(text || '').trim();
-    const nav = document.querySelector('.navigation');
-    const navStyles = nav ? window.getComputedStyle?.(nav) : null;
-    const isNavVisible = Boolean(
-        nav &&
-        navStyles &&
-        navStyles.display !== 'none' &&
-        navStyles.visibility !== 'hidden' &&
-        !nav.classList.contains('navigation--suppressed') &&
-        !nav.classList.contains('navigation--suppressed-fade-only') &&
-        !document.body.classList.contains('app-keyboard-visible')
-    );
+    const result = buildBottomSyncMessages(bottomNavSyncSnapshot || {}, bottomNavTrialText);
+    const messages = result.messages;
+    if (bottomNavStatusIndex >= messages.length) bottomNavStatusIndex = 0;
+    const nextText = String(messages[bottomNavStatusIndex] || '').trim();
 
-    note.textContent = normalized;
-    note.hidden = !normalized || !isNavVisible;
+    note.classList.toggle('navigation-status-line--transient', result.transient);
+    note.classList.toggle('navigation-status-line--error', Boolean(
+        !result.transient
+        && bottomNavSyncSnapshot?.hasError
+        && (
+            nextText.toLowerCase().includes('не ')
+            || nextText.toLowerCase().includes('ошибка')
+        )
+    ));
+
+    if (nextText !== bottomNavRenderedText) {
+        bottomNavRenderedText = nextText;
+        note.classList.remove('navigation-status-line--changed');
+        void note.offsetWidth;
+        note.textContent = nextText;
+        note.classList.add('navigation-status-line--changed');
+    }
+    note.hidden = !nextText || !isBottomNavigationVisible();
+
+    if (restartRotation) {
+        scheduleBottomNavStatusRotation(result.transient ? 1 : messages.length);
+    }
+}
+
+export function syncBottomNavTrialCountdown(text = '') {
+    bottomNavTrialText = String(text || '').trim();
+    renderBottomNavStatusLine({ restartRotation: !bottomNavStatusTimer });
+}
+
+export function syncBottomNavSyncDiagnostics(snapshot = null) {
+    bottomNavSyncSnapshot = snapshot && typeof snapshot === 'object' ? snapshot : null;
+    bottomNavStatusIndex = 0;
+    renderBottomNavStatusLine({ restartRotation: true });
 }
 
 let mealSearchNavOnBack = null;
@@ -500,16 +576,15 @@ export function syncBottomNavAfterRender(currentPage) {
     const navFon = document.querySelector('.navigation-fon');
     if (!navEl) return;
 
-    const hideNav =
-        currentPage === 'cycleReport' ||
-        currentPage === 'mealsReport' ||
-        currentPage === 'profile' ||
-        currentPage === 'support' ||
-        currentPage === 'accountSecurity' ||
-        (currentPage === 'reports' && ['form', 'details'].includes(String(window.state?.reportsView || 'list'))) ||
-        (currentPage === 'supplements' && Boolean(window.state?.supplementCalendarDetailDate)) ||
-        currentPage === 'modeSelect' ||
-        currentPage === 'auth';
+    const currentState = window.state || {};
+    const viewPolicy = deriveAppViewPolicy(
+        { ...currentState, currentPage },
+        {
+            authenticated: currentState.currentMode !== null,
+            modeSelected: currentState.currentMode !== null
+        }
+    );
+    const hideNav = !viewPolicy.bottomNavVisible;
 
     if (hideNav) {
         navEl.style.display = 'none';
@@ -594,11 +669,13 @@ function setupProgramsIconAnimation() {
     io.observe(btn);
 }
 
-function setupLottieNavClick(containerId, btnId, jsonPath) {
+async function setupLottieNavClick(containerId, btnId, jsonPath) {
     const container = document.getElementById(containerId);
     const btn = document.getElementById(btnId);
     if (!container || !btn) return;
 
+    const lottie = await loadBottomNavLottie();
+    if (!lottie || !container.isConnected || !btn.isConnected) return;
     const anim = lottie.loadAnimation({
         container,
         renderer: 'svg',
@@ -624,6 +701,19 @@ function setupLottieNavClick(containerId, btnId, jsonPath) {
 }
 
 function wireRouteHandlers() {
+    [
+        ['supplements-btn', 'supplements'],
+        ['meal-btn', 'meal'],
+        ['reports-btn', 'reports']
+    ].forEach(([buttonId, pageName]) => {
+        document.getElementById(buttonId)?.addEventListener('pointerdown', () => {
+            const preload = window.prefetchAppPageModule;
+            if (typeof preload === 'function') {
+                void preload(pageName).catch(() => {});
+            }
+        }, { passive: true });
+    });
+
     document.getElementById('programs-btn')?.addEventListener('click', () => {
         const state = st();
         if (!state?.currentMode) return;

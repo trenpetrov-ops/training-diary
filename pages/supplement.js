@@ -5,6 +5,7 @@ import { formatDayAndMonth } from '../script.js';
 import { dateToInputFormat } from '../script.js';
 import { generateDates } from '../script.js';
 import { getCycleDocRef } from '../script.js';
+import { getCycleDocRefForCycleId } from '../script.js';
 import { showToast } from '../script.js';
 import { openConfirmModal } from '../script.js';
 import { ensureCycleSelected } from '../script.js';
@@ -20,12 +21,17 @@ import {
     setMealBottomNavSuppressed,
     syncSupplementsBottomNavBadge
 } from '../nav/bottom-nav.js';
+import { registerSupplementPageBridge } from '../ui/supplement-page-bridge.js';
 import {
+    applySupplementDoseEditsOverlay,
     applySupplementIntakeOverlay,
+    diffSupplementPlanSnapshots,
     queueSupplementPlanSave,
+    resolveLatestSupplementStructurePlan,
     setSupplementDoseTakenState,
     setSupplementIntakeStateValue
 } from '../offline/repositories/supplements-repository.js';
+import { collection, getDocs } from '../offline/firestore-ops.js';
 
 function restoreSupplementsBottomNavForMainPage() {
     if (state.currentPage !== 'supplements' || state.supplementCalendarDetailDate) return;
@@ -1088,8 +1094,11 @@ export async function renderSupplementsPage() {
     // --- Проверяем план добавок ---
     if (!state.supplementPlan || !state.supplementPlan.data) {
         resetSupplementPlanHistoryState(state.selectedCycleId);
+        const loadMessage = state.supplementPlanLoadError
+            ? 'Не удалось загрузить план добавок. Повторите попытку.'
+            : 'Загружаем план добавок...';
         contentContainer.append(
-            createElement('div', 'muted', 'План добавок пока не загружен.')
+            createElement('div', 'muted', loadMessage)
         );
         root.append(contentContainer);
         requestSupplementChromeSync();
@@ -1124,6 +1133,7 @@ export async function renderSupplementsPage() {
     } else {
         const cycleForEnsure = state.cycles?.find((c) => c.id === state.selectedCycleId);
         if (cycleForEnsure && state.supplementPlan) {
+            const previousPlan = cloneSupplementPlanHistoryEntry(state.supplementPlan);
             const { changed } = ensureSupplementPlanMinimumWeeksFromCycleStart(
                 state.supplementPlan,
                 cycleForEnsure,
@@ -1131,7 +1141,9 @@ export async function renderSupplementsPage() {
             );
             if (changed) {
                 ensureSupplementEntrySlots(state.supplementPlan);
-                await updateSupplementPlanInFirestore(state.supplementPlan);
+                await updateSupplementPlanInFirestore(state.supplementPlan, {
+                    previousPlanOverride: previousPlan
+                });
                 resetSupplementPlanHistoryState(state.selectedCycleId);
                 syncSupplementPlanHistoryWithState(state.supplementPlan, state.selectedCycleId);
             }
@@ -1308,9 +1320,16 @@ if (planData.supplements.length === 0 && planData.data.length === 0) {
 
             doseInput.addEventListener('input', e => {
                 if (!state.supplementPlan?.data?.[dayIndex]) return;
+                const previousPlan = cloneSupplementPlanHistoryEntry(state.supplementPlan);
                 state.supplementPlan.data[dayIndex].doses = state.supplementPlan.data[dayIndex].doses || {};
                 state.supplementPlan.data[dayIndex].doses[supName] = e.target.value;
-                debouncedSaveDoseData();
+                syncSupplementPlanHistoryWithState(state.supplementPlan, state.selectedCycleId);
+                queueSupplementPlanBackgroundSave(getCycleDocRef(), state.supplementPlan, {
+                    delayMs: 0,
+                    flushNow: true,
+                    previousPlan,
+                    errorMessage: 'Не удалось сохранить дозировку'
+                });
             });
 
             td.append(doseInput);
@@ -1586,6 +1605,45 @@ function hasSupplementTableBufferedPlanChanges() {
 
 function hasSupplementTablePendingSaveChanges() {
     return isSupplementTableSheetDraftDirty() || hasSupplementTableBufferedPlanChanges();
+}
+
+export function preservePendingSupplementTableChanges(incomingPlan) {
+    if (!hasSupplementTablePendingSaveChanges() || !supplementTableSheetState.bufferedPlanBase) {
+        return incomingPlan;
+    }
+
+    const previousBase = cloneSupplementPlanHistoryEntry(supplementTableSheetState.bufferedPlanBase);
+    const pendingPlan = cloneSupplementPlanHistoryEntry(state.supplementPlan || previousBase);
+    const nextBase = cloneSupplementPlanHistoryEntry(incomingPlan);
+    const { doseUpdates, hasStructuralChanges } = diffSupplementPlanSnapshots(
+        previousBase,
+        pendingPlan
+    );
+
+    doseUpdates.forEach(({ dateStr, supplementName, value }) => {
+        const dayRecord = nextBase.data?.find((day) => day?.date === dateStr);
+        if (!dayRecord?.doses || !Object.prototype.hasOwnProperty.call(dayRecord.doses, supplementName)) {
+            return;
+        }
+        dayRecord.doses[supplementName] = cloneSupplementDoseValue(value);
+    });
+
+    if (hasStructuralChanges) {
+        nextBase.doseMerges = JSON.parse(JSON.stringify(pendingPlan.doseMerges || []));
+    }
+
+    supplementTableSheetState.bufferedPlanBase = cloneSupplementPlanHistoryEntry(incomingPlan);
+
+    let intakeState = state.supplementIntake || {};
+    getSupplementTablePendingIntakeMarks().forEach(({ dateStr, supplementName, taken }) => {
+        intakeState = setSupplementIntakeStateValue(
+            intakeState,
+            dateStr,
+            supplementName,
+            taken
+        );
+    });
+    return applySupplementIntakeOverlay(nextBase, intakeState);
 }
 
 export function shouldBlockSupplementTablePageNavigation() {
@@ -3042,8 +3100,33 @@ async function saveSupplementTableSheetSelection({ preserveSelection = false } =
     clearSupplementTableCellSelection({ preserveMenu: false, revertPreview: false });
 }
 
-function buildSupplementImportedPlan(sourceCycle, targetCycle, options = {}) {
+async function loadSupplementImportSourcePlan(sourceCycle) {
     const sourceRawPlan = sourceCycle?.supplementPlan || { supplements: [], data: [] };
+    const { plan: sourceBasePlan } = sanitizeSupplementPlan(
+        JSON.parse(JSON.stringify(sourceRawPlan))
+    );
+    const sourceCycleRef = getCycleDocRefForCycleId(sourceCycle?.id);
+    if (!sourceCycleRef) return sourceBasePlan;
+
+    const snapshot = await getDocs(collection(sourceCycleRef, 'supplements'));
+    const doseEdits = {};
+    const structureDocs = [];
+    snapshot.docs.forEach((doseDayDoc) => {
+        const doseDay = doseDayDoc.data() || {};
+        if (doseDay.kind === 'dose-day-v2') {
+            doseEdits[doseDayDoc.id] = doseDay;
+        } else if (doseDay.kind === 'structure-v2') {
+            structureDocs.push({ id: doseDayDoc.id, ...doseDay });
+        }
+    });
+    const resolvedPlan = resolveLatestSupplementStructurePlan(sourceBasePlan, structureDocs);
+    return applySupplementDoseEditsOverlay(resolvedPlan, doseEdits);
+}
+
+function buildSupplementImportedPlan(sourceCycle, targetCycle, options = {}) {
+    const sourceRawPlan = options.sourcePlan
+        || sourceCycle?.supplementPlan
+        || { supplements: [], data: [] };
     const { plan: sourcePlan } = sanitizeSupplementPlan(
         JSON.parse(JSON.stringify(sourceRawPlan))
     );
@@ -3242,6 +3325,7 @@ function openSupplementPlanImportModal() {
     let selectedSourceCycle = null;
     let selectedSourcePlan = null;
     let importMode = 'all';
+    let sourcePlanLoadId = 0;
 
     const cycleRow = createElement('div', 'add-program-dropdown-row');
     const cycleText = createElement('span', 'add-program-dropdown-text', 'Выберите цикл');
@@ -3320,13 +3404,10 @@ function openSupplementPlanImportModal() {
         updateConfirmState();
     }
 
-    function applySourceCycleSelection(cycleId) {
+    async function applySourceCycleSelection(cycleId) {
+        const loadId = ++sourcePlanLoadId;
         selectedSourceCycle = sourceCycles.find((cycle) => cycle.id === cycleId) || null;
-        selectedSourcePlan = selectedSourceCycle
-            ? sanitizeSupplementPlan(
-                JSON.parse(JSON.stringify(selectedSourceCycle.supplementPlan || { supplements: [], data: [] }))
-            ).plan
-            : null;
+        selectedSourcePlan = null;
 
         cycleDropdown.querySelectorAll('.add-program-dropdown-item').forEach((item) => {
             item.classList.toggle('active', item.dataset.id === cycleId);
@@ -3338,6 +3419,23 @@ function openSupplementPlanImportModal() {
         } else {
             cycleText.textContent = 'Выберите цикл';
             cycleText.classList.remove('add-program-dropdown-text--active');
+        }
+
+        updateConfirmState();
+        if (!selectedSourceCycle) return;
+
+        sourceHint.textContent = 'Загружаем актуальный план...';
+        try {
+            const loadedPlan = await loadSupplementImportSourcePlan(selectedSourceCycle);
+            if (loadId !== sourcePlanLoadId) return;
+            selectedSourcePlan = loadedPlan;
+        } catch (error) {
+            if (loadId !== sourcePlanLoadId) return;
+            console.error('[supplement-import] source dose data load failed:', error);
+            selectedSourcePlan = null;
+            sourceHint.textContent = 'Не удалось загрузить актуальный план. Проверьте интернет и повторите.';
+            updateConfirmState();
+            return;
         }
 
         const bounds = getSupplementImportPlanBounds(selectedSourcePlan);
@@ -3364,7 +3462,7 @@ function openSupplementPlanImportModal() {
         event.stopPropagation();
         const item = event.target.closest('.add-program-dropdown-item');
         if (!item) return;
-        applySourceCycleSelection(item.dataset.id);
+        void applySourceCycleSelection(item.dataset.id);
         closeAllDropdowns();
     });
 
@@ -3396,6 +3494,7 @@ function openSupplementPlanImportModal() {
         if (confirmBtn.disabled || !selectedSourceCycle) return;
 
         const nextPlan = buildSupplementImportedPlan(selectedSourceCycle, currentCycle, {
+            sourcePlan: selectedSourcePlan,
             importAll: importMode === 'all',
             startDate: startPicker.getValue() ? startPicker.getValue().split('-').reverse().join('.') : '',
             endDate: endPicker.getValue() ? endPicker.getValue().split('-').reverse().join('.') : ''
@@ -3447,7 +3546,7 @@ function openSupplementPlanImportModal() {
 
     updateModeUi();
     if (sourceCycles.length === 1) {
-        applySourceCycleSelection(sourceCycles[0].id);
+        void applySourceCycleSelection(sourceCycles[0].id);
     }
 }
 
@@ -6548,7 +6647,8 @@ async function updateSupplementPlanInFirestore(newPlan, options = {}) {
                 queueSupplementPlanBackgroundSave(cycleRef, sanitizedPlan, {
                     delayMs: Number.isFinite(options.delayMs) ? Math.max(0, Number(options.delayMs)) : 0,
                     errorMessage: options.errorMessage,
-                    intakeUpdates: options.intakeUpdates
+                    intakeUpdates: options.intakeUpdates,
+                    previousPlan
                 });
             }
             return true;
@@ -6565,7 +6665,8 @@ async function updateSupplementPlanInFirestore(newPlan, options = {}) {
         queueSupplementPlanBackgroundSave(cycleRef, sanitizedPlan, {
             delayMs: Number.isFinite(options.delayMs) ? Math.max(0, Number(options.delayMs)) : 0,
             errorMessage: options.errorMessage,
-            intakeUpdates: options.intakeUpdates
+            intakeUpdates: options.intakeUpdates,
+            previousPlan
         });
         // return true;
         // showToast('План добавок сохранен!');
@@ -6655,18 +6756,6 @@ function formatSupplementWeeksWordRu(n) {
     if (last >= 2 && last <= 4) return 'недели';
     return 'недель';
 }
-
-// Отложенное сохранение дозировки
-const debouncedSaveDoseData = debounce(() => {
-    const cycleRef = getCycleDocRef();
-    if (!cycleRef || !state.supplementPlan) return;
-
-    syncSupplementPlanHistoryWithState(state.supplementPlan, state.selectedCycleId);
-    queueSupplementPlanBackgroundSave(cycleRef, state.supplementPlan, {
-        delayMs: 650,
-        errorMessage: 'Не удалось сохранить дозировку'
-    });
-}, 120);
 
 // 🔥 НОВАЯ ЛОГИКА: Удаление последней недели (7 дней)
 async function removeLastWeek() {
@@ -8829,11 +8918,10 @@ function openPdfDateModalStyled(currentCycle) {
 // =================================================================
 // 🌟 НОВАЯ ФУНКЦИЯ: DEBOUNCE (Устранение потери фокуса при вводе)
 // =================================================================
-export function debounce(func, delay) {
-    let timeout;
-    return function(...args) {
-        const context = this;
-        clearTimeout(timeout);
-        timeout = setTimeout(() => func.apply(context, args), delay);
-    };
-}
+registerSupplementPageBridge({
+    cleanupTransientUi: cleanupSupplementTransientUi,
+    handleBottomNavAttempt: handleSupplementTableBottomNavAttempt,
+    isTableViewActive: isSupplementsTableViewActive,
+    preservePendingTableChanges: preservePendingSupplementTableChanges,
+    shouldBlockPageNavigation: shouldBlockSupplementTablePageNavigation
+});

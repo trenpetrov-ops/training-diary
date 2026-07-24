@@ -44,22 +44,32 @@ function getReadyReportPhotos(photos = []) {
         .map((photo) => ({ ...photo }));
 }
 
-function cleanupReportPhotoUrl(url) {
+function cleanupReportPhotoUrl(url, options = {}) {
     const normalizedUrl = normalizeReportPhotoUrl(url);
     if (!normalizedUrl) return;
 
     const cleanupTask = isLocalPendingReportPhotoUrl(normalizedUrl)
         ? discardPendingMediaDraftUrls([normalizedUrl])
-        : deleteUserFirebaseStorageFileByDownloadUrl(normalizedUrl);
+        : deleteUserFirebaseStorageFileByDownloadUrl(normalizedUrl, {
+            guardDocPath: options.guardDocPath
+        });
 
     void Promise.resolve(cleanupTask).catch((error) => {
         console.warn('[reports] photo cleanup failed:', error);
     });
 }
 
-function cleanupReportPhotoUrls(urls) {
+function cleanupReportPhotoUrls(urls, options = {}) {
     Array.from(new Set((urls || []).map(normalizeReportPhotoUrl).filter(Boolean)))
-        .forEach(cleanupReportPhotoUrl);
+        .forEach((url) => cleanupReportPhotoUrl(url, options));
+}
+
+function getReportDocumentPath(reportId) {
+    const reportsCollection = getReportsCollection();
+    const normalizedId = String(reportId || '').trim();
+    return reportsCollection?.path && normalizedId
+        ? `${reportsCollection.path}/${normalizedId}`
+        : '';
 }
 
 const REPORTS_WEEKDAY_SHORT_NAMES = ['Вс', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'];
@@ -1074,7 +1084,9 @@ function renderReportFormPage() {
             return;
         }
 
-        cleanupReportPhotoUrls(Array.from(draft.removedInitialPhotoUrls || []));
+        cleanupReportPhotoUrls(Array.from(draft.removedInitialPhotoUrls || []), {
+            guardDocPath: getReportDocumentPath(draft.id)
+        });
         closeReportFormPage({ saved: true });
     };
 
@@ -1442,7 +1454,9 @@ function removeReportPhotoWithConfirm(report, photoIndex, afterDelete = null) {
         const saved = await saveProgressReport(nextReport, report.id);
         if (!saved) return;
 
-        cleanupReportPhotoUrl(url);
+        cleanupReportPhotoUrl(url, {
+            guardDocPath: getReportDocumentPath(report.id)
+        });
         if (typeof afterDelete === 'function') afterDelete();
         render();
     }, { overlayClass: 'modal-overlay--above-report-photo-viewer' });
@@ -1986,7 +2000,9 @@ function renderReportsPageLegacy() {
         const saved = await saveProgressReport(reportToSave, reportToEdit.id);
         if (!saved) return;
 
-        cleanupReportPhotoUrls(Array.from(removedInitialPhotoUrls));
+        cleanupReportPhotoUrls(Array.from(removedInitialPhotoUrls), {
+            guardDocPath: getReportDocumentPath(reportToEdit.id)
+        });
         reportModalSaved = true;
         overlay.remove();
         render();
@@ -3082,7 +3098,9 @@ function deleteReport(reportId) {
         });
         state.reports = (Array.isArray(state.reports) ? state.reports : [])
             .filter((report) => report?.id !== reportId);
-        cleanupReportPhotoUrls(photoUrlsToCleanup);
+        cleanupReportPhotoUrls(photoUrlsToCleanup, {
+            guardDocPath: getReportDocumentPath(reportId)
+        });
         showToast('Отчет удален.');
         render();
     } catch (error) {

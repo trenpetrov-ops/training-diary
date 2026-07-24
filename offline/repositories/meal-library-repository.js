@@ -1,5 +1,6 @@
 import { deleteDoc, doc, setDoc, updateDoc } from '../firestore-ops.js';
 import { isNetworkOffline } from '../network-status.js';
+import { scheduleDurableFirestoreMutation } from '../durable-mutation-queue.js';
 
 function rejectGlobalOffline() {
     if (!isNetworkOffline()) return null;
@@ -8,54 +9,55 @@ function rejectGlobalOffline() {
     return Promise.reject(error);
 }
 
+function schedulePrivateLibraryMutation(reference, operation, data = null) {
+    return scheduleDurableFirestoreMutation({
+        key: `firestore:${reference.path}`,
+        firestore: reference.firestore,
+        operation,
+        path: reference.path,
+        data,
+        onError: (error) => {
+            console.error(`[meal-library-${operation}] failed:`, error);
+        }
+    });
+}
+
 export function createMealLibraryFood(foodsCollection, payload) {
     if (!foodsCollection) return Promise.reject(new Error('meal_library_foods_missing'));
     const foodRef = doc(foodsCollection);
-    void setDoc(foodRef, { ...payload }).catch((error) => {
-        console.error('[meal-library-food-create] failed:', error);
-    });
-    return Promise.resolve(foodRef);
+    return schedulePrivateLibraryMutation(foodRef, 'set', { ...payload })
+        .then(() => foodRef);
 }
 
 export function updateMealLibraryFood(foodRef, patch) {
     if (!foodRef) return Promise.reject(new Error('meal_food_ref_missing'));
-    void updateDoc(foodRef, { ...(patch || {}) }).catch((error) => {
-        console.error('[meal-library-food-update] failed:', error);
-    });
-    return Promise.resolve();
+    return schedulePrivateLibraryMutation(foodRef, 'update', { ...(patch || {}) })
+        .then(() => undefined);
 }
 
 export function deleteMealLibraryFood(foodRef) {
     if (!foodRef) return Promise.reject(new Error('meal_food_ref_missing'));
-    void deleteDoc(foodRef).catch((error) => {
-        console.error('[meal-library-food-delete] failed:', error);
-    });
-    return Promise.resolve();
+    return schedulePrivateLibraryMutation(foodRef, 'delete')
+        .then(() => undefined);
 }
 
 export function createMealLibraryRecipe(recipesCollection, payload) {
     if (!recipesCollection) return Promise.reject(new Error('meal_library_recipes_missing'));
     const recipeRef = doc(recipesCollection);
-    void setDoc(recipeRef, { ...payload }).catch((error) => {
-        console.error('[meal-library-recipe-create] failed:', error);
-    });
-    return Promise.resolve(recipeRef);
+    return schedulePrivateLibraryMutation(recipeRef, 'set', { ...payload })
+        .then(() => recipeRef);
 }
 
 export function updateMealLibraryRecipe(recipeRef, patch) {
     if (!recipeRef) return Promise.reject(new Error('meal_recipe_ref_missing'));
-    void updateDoc(recipeRef, { ...(patch || {}) }).catch((error) => {
-        console.error('[meal-library-recipe-update] failed:', error);
-    });
-    return Promise.resolve();
+    return schedulePrivateLibraryMutation(recipeRef, 'update', { ...(patch || {}) })
+        .then(() => undefined);
 }
 
 export function deleteMealLibraryRecipe(recipeRef) {
     if (!recipeRef) return Promise.reject(new Error('meal_recipe_ref_missing'));
-    void deleteDoc(recipeRef).catch((error) => {
-        console.error('[meal-library-recipe-delete] failed:', error);
-    });
-    return Promise.resolve();
+    return schedulePrivateLibraryMutation(recipeRef, 'delete')
+        .then(() => undefined);
 }
 
 export function setGlobalMealFoodRecord(globalCollection, recordId, payload, options = { merge: true }) {

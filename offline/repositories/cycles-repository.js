@@ -3,11 +3,22 @@ import {
     doc,
     getDoc,
     serverTimestamp,
-    setDoc,
-    updateDoc,
-    deleteDoc,
     writeBatch
 } from '../firestore-ops.js';
+import { scheduleDurableFirestoreMutation } from '../durable-mutation-queue.js';
+
+function scheduleCycleMutation(reference, operation, data = null) {
+    return scheduleDurableFirestoreMutation({
+        key: `firestore:${reference.path}`,
+        firestore: reference.firestore,
+        operation,
+        path: reference.path,
+        data,
+        onError: (error) => {
+            console.error(`[cycle-${operation}] failed:`, error);
+        }
+    });
+}
 
 export async function createCycle(firestoreDb, cyclesCollection, cycleData, options = {}) {
     if (!cyclesCollection) throw new Error('cycles_collection_missing');
@@ -31,26 +42,25 @@ export async function createCycle(firestoreDb, cyclesCollection, cycleData, opti
     }
 
     const cycleRef = doc(cyclesCollection);
-    void setDoc(cycleRef, { ...cycleData }).catch((error) => {
-        console.error('[cycle-create] failed:', error);
-    });
+    await scheduleCycleMutation(cycleRef, 'set', { ...cycleData });
     return cycleRef;
 }
 
 export function updateCycle(cyclesCollection, cycleId, patch) {
     if (!cyclesCollection || !cycleId) return Promise.reject(new Error('cycle_ref_missing'));
 
-    void updateDoc(doc(cyclesCollection, cycleId), { ...patch }).catch((error) => {
-        console.error('[cycle-update] failed:', error);
-    });
-    return Promise.resolve();
+    return scheduleCycleMutation(
+        doc(cyclesCollection, cycleId),
+        'update',
+        { ...patch }
+    ).then(() => undefined);
 }
 
 export function deleteCycle(cyclesCollection, cycleId) {
     if (!cyclesCollection || !cycleId) return Promise.reject(new Error('cycle_ref_missing'));
 
-    void deleteDoc(doc(cyclesCollection, cycleId)).catch((error) => {
-        console.error('[cycle-delete] failed:', error);
-    });
-    return Promise.resolve();
+    return scheduleCycleMutation(
+        doc(cyclesCollection, cycleId),
+        'delete'
+    ).then(() => undefined);
 }

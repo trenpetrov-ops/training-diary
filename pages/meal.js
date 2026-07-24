@@ -18,7 +18,6 @@
     writeBatch
 } from "../offline/firestore-ops.js";
 import { Capacitor } from '@capacitor/core';
-import { BarcodeFormat, BarcodeScanner, LensFacing } from '@capacitor-mlkit/barcode-scanning';
 const mealOpenState = JSON.parse(localStorage.getItem('mealOpenState') || '{}');
 import {
     getCycleDocRef,
@@ -39,6 +38,7 @@ import {
     renderTopBar,
     ensureCycleSelected,
     render,
+    getAuthenticatedApiHeaders,
     resolveServerApiUrl,
     requestAppChromeSync,
     requestAppViewportHeightSync,
@@ -51,7 +51,7 @@ import {
     uploadUserMediaFileOrQueueWithProgress,
     deleteUserFirebaseStorageFileByDownloadUrl
 } from '../script.js';
-import { debounce } from './supplement.js';
+import { debounce } from '../utils/debounce.js';
 import {
     cloneMealItemsArray,
     clearMealGoalConfig,
@@ -81,6 +81,63 @@ import {
     setMealBottomNavSuppressed
 } from '../nav/bottom-nav.js';
 import { openImageGallery, openImageMediaPicker } from '../media-picker.js';
+import { calculateMealMonthStats } from '../domain/meal-summary-stats.js';
+import {
+    deleteMealIndexedCacheRecord,
+    getMealIndexedCacheRecordSync,
+    hydrateMealIndexedCache,
+    listMealIndexedCacheKeys,
+    reconcileMealCycleDaySnapshots,
+    setMealIndexedCacheRecord
+} from '../offline/meal-indexed-cache.js';
+import { listPendingDurableFirestoreMutations } from '../offline/durable-mutation-queue.js';
+import {
+    buildMealBarcodeSummaryMarkup,
+    getGlobalBarcodeCatalogId,
+    normalizeMealBarcode
+} from './meal/barcode-view.js';
+import {
+    buildMealSearchTokens,
+    filterMealSearchRowsByText,
+    getMealSearchPrimaryToken,
+    getMealSearchWords,
+    mealSearchTextMatchesQuery,
+    normalizeMealSearchText as normalizeSearchText
+} from './meal/search-query.js';
+import {
+    areSameMealGoalDays as areSameDays,
+    getMealGoalProgress,
+    haveMealGoalDaysOverlap as hasDaysOverlap,
+    normalizeMealActivityTargets,
+    normalizeMealGoal as normalizeGoal,
+    normalizeMealGoalDays as normalizeDays,
+    resolveMealIntervalGoal as resolveIntervalGoal,
+    resolveMealWeekdayGoal as resolveWeekdayGoal
+} from './meal/goal-model.js';
+import {
+    buildFoodNutritionPayload,
+    FOOD_LOCKED_PORTION_AMOUNT,
+    FOOD_NUTRITION_BASIS_OPTIONS,
+    FOOD_PORTION_MEASURE_OPTIONS,
+    normalizeFoodPortionUnit,
+    resolveFoodNutritionBasis
+} from './meal/editor-model.js';
+import { collectMealHistoryEntries } from './meal/search-history-model.js';
+import {
+    formatMealSummaryMonthLabel,
+    formatMealSummaryStubDateLabel,
+    getMealSummaryMonthDays,
+    getMealSummaryMonthKey,
+    MEAL_SUMMARY_MONTH_NAMES,
+    MEAL_SUMMARY_MONTH_SHORT_NAMES,
+    MEAL_SUMMARY_WEEKDAY_SHORT_NAMES,
+    parseMealSummaryMonthKey
+} from './meal/summary-date.js';
+import {
+    getMealSearchSortOptions,
+    sortMealSearchFoods,
+    sortMealSearchRecipes
+} from './meal/search-sort.js';
 let unsubscribeMeals = null;
 let foodsMapCache = null;
 let foodsMapLibraryKey = null;
@@ -136,6 +193,7 @@ const mealMacrosHealthLoadInFlight = new Map();
 const mealMacrosHealthLoadCompletedAt = new Map();
 const APPLE_HEALTH_ONLINE_ONLY_MESSAGE = 'Apple Health доступен только онлайн. Подключитесь к интернету и повторите.';
 const APPLE_HEALTH_MEAL_MAIN_TARGET = 'mealMainBurned';
+const APPLE_HEALTH_DAILY_CACHE_PREFIX = 'appleHealthDaily:v1';
 const GLOBAL_CATALOG_ONLINE_ONLY_MESSAGE = 'Общая база продуктов доступна только онлайн. В офлайн-режиме используйте ваши локальные продукты и рецепты.';
 const MEAL_NO_GOAL_SUMMARY_VIEW_KEY = 'mealNoGoalSummaryView';
 let mealNoGoalSummaryCurrentMode = localStorage.getItem(MEAL_NO_GOAL_SUMMARY_VIEW_KEY) === 'current';
@@ -176,10 +234,15 @@ function readMealDaySnapshotCache(dateStr = state.selectedDate, cycleId = state.
     if (!key) return { hit: false, data: null };
 
     try {
-        const raw = localStorage.getItem(key);
-        if (!raw) return { hit: false, data: null };
-
-        const parsed = JSON.parse(raw);
+        const indexedKey = `day:${String(cycleId || '')}:${String(dateStr || '')}`;
+        let parsed = getMealIndexedCacheRecordSync(indexedKey);
+        if (!parsed) {
+            const raw = localStorage.getItem(key);
+            if (!raw) return { hit: false, data: null };
+            parsed = JSON.parse(raw);
+            void setMealIndexedCacheRecord(indexedKey, parsed);
+            localStorage.removeItem(key);
+        }
         if (String(parsed?.cycleId || '') !== String(cycleId || '')) return { hit: false, data: null };
         if (String(parsed?.dateStr || '') !== String(dateStr || '')) return { hit: false, data: null };
 
@@ -197,16 +260,19 @@ function writeMealDaySnapshotCache(dateStr = state.selectedDate, mealsData = {},
     const key = getMealDaySnapshotCacheKey(dateStr, cycleId);
     if (!key) return;
 
+    const snapshot = {
+        cycleId: String(cycleId || ''),
+        dateStr: String(dateStr || ''),
+        updatedAt: Date.now(),
+        data: normalizeMealsDataForMealUi(mealsData || {}, options)
+    };
+    void setMealIndexedCacheRecord(
+        `day:${String(cycleId || '')}:${String(dateStr || '')}`,
+        snapshot
+    );
     try {
-        localStorage.setItem(key, JSON.stringify({
-            cycleId: String(cycleId || ''),
-            dateStr: String(dateStr || ''),
-            updatedAt: Date.now(),
-            data: normalizeMealsDataForMealUi(mealsData || {}, options)
-        }));
-    } catch (error) {
-        console.warn('meal day snapshot cache write failed', error);
-    }
+        localStorage.removeItem(key);
+    } catch (_) {}
 }
 
 function getMealMonthIndexStorageKey(monthKey, cycleId = state.selectedCycleId) {
@@ -285,11 +351,13 @@ function writeMealMonthIndexCache(monthKey, index, cycleId = state.selectedCycle
     }, monthKey, cycleId);
     if (!normalized) return;
 
+    void setMealIndexedCacheRecord(
+        `month:${String(cycleId || '')}:${String(monthKey || '')}`,
+        normalized
+    );
     try {
-        localStorage.setItem(key, JSON.stringify(normalized));
-    } catch (error) {
-        console.warn('meal month index cache write failed', error);
-    }
+        localStorage.removeItem(key);
+    } catch (_) {}
 }
 
 function buildMealMonthIndexFromDaySnapshots(monthKey, cycleId = state.selectedCycleId, options = {}) {
@@ -321,9 +389,18 @@ function readMealMonthIndexCache(monthKey, cycleId = state.selectedCycleId, opti
 
     if (key) {
         try {
-            const raw = localStorage.getItem(key);
-            if (raw) {
-                parsedIndex = normalizeMealMonthIndexCache(JSON.parse(raw), monthKey, cycleId);
+            const indexedKey = `month:${String(cycleId || '')}:${String(monthKey || '')}`;
+            let rawIndex = getMealIndexedCacheRecordSync(indexedKey);
+            if (!rawIndex) {
+                const raw = localStorage.getItem(key);
+                if (raw) {
+                    rawIndex = JSON.parse(raw);
+                    void setMealIndexedCacheRecord(indexedKey, rawIndex);
+                    localStorage.removeItem(key);
+                }
+            }
+            if (rawIndex) {
+                parsedIndex = normalizeMealMonthIndexCache(rawIndex, monthKey, cycleId);
             }
         } catch (error) {
             console.warn('meal month index cache read failed', error);
@@ -1502,33 +1579,6 @@ function getCalendarMonthTitle(date) {
     return months[date.getMonth()];
 }
 
-const MEAL_SUMMARY_MONTH_NAMES = [
-    'январь', 'февраль', 'март', 'апрель', 'май', 'июнь',
-    'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь'
-];
-const MEAL_SUMMARY_MONTH_SHORT_NAMES = [
-    'янв.', 'февр.', 'март', 'апр.', 'май', 'июнь',
-    'июль', 'авг.', 'сент.', 'окт.', 'нояб.', 'дек.'
-];
-const MEAL_SUMMARY_WEEKDAY_SHORT_NAMES = ['Вс', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'];
-
-function getMealSummaryMonthKey(monthDate) {
-    return `${monthDate.getFullYear()}-${String(monthDate.getMonth() + 1).padStart(2, '0')}`;
-}
-
-function parseMealSummaryMonthKey(monthKey) {
-    const match = String(monthKey || '').match(/^(\d{4})-(\d{2})$/);
-    if (!match) return null;
-
-    const year = Number(match[1]);
-    const month = Number(match[2]);
-    if (!Number.isFinite(year) || !Number.isFinite(month) || month < 1 || month > 12) {
-        return null;
-    }
-
-    return new Date(year, month - 1, 1);
-}
-
 function getMealSummaryVisibleMonth() {
     const parsed = parseMealSummaryMonthKey(state.mealSummaryMonth);
     if (parsed) return parsed;
@@ -1539,27 +1589,6 @@ function getMealSummaryVisibleMonth() {
 
 function setMealSummaryVisibleMonth(monthDate) {
     state.mealSummaryMonth = getMealSummaryMonthKey(getMonthStart(monthDate));
-}
-
-function formatMealSummaryMonthLabel(monthDate) {
-    return `${MEAL_SUMMARY_MONTH_NAMES[monthDate.getMonth()]} ${monthDate.getFullYear()}`;
-}
-
-function formatMealSummaryStubDateLabel(dateStr) {
-    if (!dateStr) return '';
-    const date = parseLocalDate(dateStr);
-    return `${date.getDate()} ${MEAL_SUMMARY_MONTH_NAMES[date.getMonth()]} ${date.getFullYear()}`;
-}
-
-function getMealSummaryMonthDays(monthDate) {
-    const lastDay = new Date(monthDate.getFullYear(), monthDate.getMonth() + 1, 0).getDate();
-    const result = [];
-
-    for (let day = 1; day <= lastDay; day += 1) {
-        result.push(formatLocalDate(new Date(monthDate.getFullYear(), monthDate.getMonth(), day)));
-    }
-
-    return result;
 }
 
 function formatMacro(value, digits = 1) {
@@ -1615,129 +1644,13 @@ function normalizeMealGoalConfigForState(config = {}) {
     return next;
 }
 
-function normalizeMealActivityTargets(targets = {}) {
-    const activeKcal = Math.max(0, Math.round(Number(targets?.activeKcal || 0) || 0));
-    const steps = Math.max(0, Math.round(Number(targets?.steps || 0) || 0));
-    const normalized = {};
-
-    if (activeKcal > 0) normalized.activeKcal = activeKcal;
-    if (steps > 0) normalized.steps = steps;
-
-    if (targets?.updatedAt) {
-        normalized.updatedAt = targets.updatedAt;
-    }
-
-    return normalized;
-}
-
 function getMealGoalActivityTargets(config = getMealGoalConfigFromSelectedCycle()) {
     return normalizeMealActivityTargets(config?.activityTargets || {});
-}
-
-function normalizeDays(days = []) {
-    return [...new Set(days.map(Number).filter(Boolean))].sort((a, b) => a - b);
-}
-
-function areSameDays(a = [], b = []) {
-    const aNorm = normalizeDays(a);
-    const bNorm = normalizeDays(b);
-
-    if (aNorm.length !== bNorm.length) return false;
-    return aNorm.every((day, index) => day === bNorm[index]);
-}
-
-function hasDaysOverlap(a = [], b = []) {
-    const setB = new Set(normalizeDays(b));
-    return normalizeDays(a).some(day => setB.has(day));
 }
 
 function getMealGoalConfigFromSelectedCycle() {
     const currentCycle = getSelectedCycle();
     return currentCycle?.mealGoalConfig || null;
-}
-
-function getWeekdayNumberFromDateStr(dateStr) {
-    const d = parseLocalDate(dateStr);
-    const jsDay = d.getDay(); // вс=0, пн=1...
-    return jsDay === 0 ? 7 : jsDay; // пн=1 ... вс=7
-}
-
-function normalizeGoal(goal = {}) {
-    return {
-        calories: Number(goal.calories || 0),
-        protein: Number(goal.protein || 0),
-        fat: Number(goal.fat || 0),
-        carbs: Number(goal.carbs || 0)
-    };
-}
-
-function getDaysDiff(startDateStr, targetDateStr) {
-    const start = parseLocalDate(startDateStr);
-    const target = parseLocalDate(targetDateStr);
-
-    const startUTC = Date.UTC(start.getFullYear(), start.getMonth(), start.getDate());
-    const targetUTC = Date.UTC(target.getFullYear(), target.getMonth(), target.getDate());
-
-    return Math.floor((targetUTC - startUTC) / 86400000);
-}
-
-function resolveIntervalGoal(intervalPreset, dateStr) {
-    if (!intervalPreset?.startDate) return null;
-
-    const periods = Array.isArray(intervalPreset.periods)
-        ? intervalPreset.periods
-        : (
-            intervalPreset.firstSpanDays && intervalPreset.secondSpanDays
-                ? [
-                    {
-                        days: Number(intervalPreset.firstSpanDays || 0),
-                        goal: normalizeGoal(intervalPreset.firstGoal || {})
-                    },
-                    {
-                        days: Number(intervalPreset.secondSpanDays || 0),
-                        goal: normalizeGoal(intervalPreset.secondGoal || {})
-                    }
-                ]
-                : []
-        );
-
-    if (!periods.length) return null;
-
-    const normalizedPeriods = periods
-        .map(period => ({
-            days: Number(period?.days || 0),
-            goal: normalizeGoal(period?.goal || {})
-        }))
-        .filter(period => period.days > 0 && Number(period.goal.calories || 0) > 0);
-
-    if (!normalizedPeriods.length) return null;
-
-    const diff = getDaysDiff(intervalPreset.startDate, dateStr);
-    if (diff < 0) return null;
-
-    const cycleLen = normalizedPeriods.reduce((sum, period) => sum + period.days, 0);
-    if (!cycleLen) return null;
-
-    let dayInCycle = diff % cycleLen;
-
-    for (const period of normalizedPeriods) {
-        if (dayInCycle < period.days) {
-            return normalizeGoal(period.goal);
-        }
-        dayInCycle -= period.days;
-    }
-
-    return normalizeGoal(normalizedPeriods[0].goal);
-}
-
-function resolveWeekdayGoal(weekdayPresets = [], dateStr) {
-    const weekday = getWeekdayNumberFromDateStr(dateStr);
-
-    const matched = weekdayPresets.find(preset =>
-        Array.isArray(preset.days) && preset.days.includes(weekday)
-    );
-
-    return matched ? normalizeGoal(matched.goal) : null;
 }
 
 function getActiveMealGoalForDate(dateStr = state.selectedDate) {
@@ -1765,29 +1678,6 @@ function getSavedMealGoalFromSelectedCycle() {
 
 function clampMealPercent(value) {
     return Math.max(0, Math.min(100, Number(value || 0)));
-}
-
-function getMealGoalProgress(current, target) {
-    const currentNum = Number(current || 0);
-    const targetNum = Number(target || 0);
-
-    if (!targetNum) {
-        return {
-            current: currentNum,
-            target: 0,
-            eaten: currentNum,
-            remaining: 0,
-            percent: 0
-        };
-    }
-
-    return {
-        current: currentNum,
-        target: targetNum,
-        eaten: currentNum,
-        remaining: Math.max(0, targetNum - currentNum),
-        percent: clampMealPercent((currentNum / targetNum) * 100)
-    };
 }
 
 function buildMealProgressArc({ eaten, target }) {
@@ -2717,7 +2607,12 @@ async function saveFoodEntity(foodId, payload) {
     const cleanPayload = {
         name: String(payload.name || '').trim(),
         nameLower: normalizeSearchText(payload.name),
-        searchTokens: buildMealSearchTokens(payload.name),
+        searchTokens: buildMealSearchTokens([
+            payload.name,
+            payload.description,
+            payload.brand,
+            payload.barcode
+        ].filter(Boolean).join(' ')),
         description: String(payload.description || '').trim(),
         baseAmount: Number(payload.baseAmount || 0),
         baseUnit: String(payload.baseUnit || 'г').trim(),
@@ -2743,44 +2638,6 @@ async function saveFoodEntity(foodId, payload) {
     }
 
     return cleanPayload;
-}
-
-const FOOD_NUTRITION_BASIS_OPTIONS = ['г', 'мл', 'порция'];
-const FOOD_PORTION_MEASURE_OPTIONS = ['г', 'мл'];
-const FOOD_LOCKED_PORTION_AMOUNT = 100;
-
-function normalizeFoodPortionUnit(unit) {
-    return String(unit || '').trim() === 'мл' ? 'мл' : 'г';
-}
-
-function resolveFoodNutritionBasis(food) {
-    const savedBasis = String(food?.nutritionBasis || '').trim();
-    if (FOOD_NUTRITION_BASIS_OPTIONS.includes(savedBasis)) {
-        return savedBasis;
-    }
-
-    const baseUnit = String(food?.baseUnit || '').trim();
-    if (baseUnit === 'мл') return 'мл';
-    if (baseUnit === 'г') return 'г';
-    return 'порция';
-}
-
-function buildFoodNutritionPayload(selectedBasis, portionValue, portionMeasureUnit) {
-    const nutritionBasis = FOOD_NUTRITION_BASIS_OPTIONS.includes(selectedBasis) ? selectedBasis : 'г';
-    const baseUnit = nutritionBasis === 'порция'
-        ? normalizeFoodPortionUnit(portionMeasureUnit)
-        : (nutritionBasis === 'мл' ? 'мл' : 'г');
-    const baseAmount = nutritionBasis === 'порция'
-        ? Number(portionValue || 0)
-        : FOOD_LOCKED_PORTION_AMOUNT;
-
-    return {
-        nutritionBasis,
-        portionSizeUnit: baseUnit,
-        baseUnit,
-        baseAmount,
-        defaultAmount: baseAmount
-    };
 }
 
 function getFoodGlobalCatalogId(food = {}) {
@@ -2981,12 +2838,45 @@ function appendItemToSelectedMeal(item, mealId = state.currentMealId, options = 
     currentItems.push({ ...item });
     nextMealsData[mealId] = currentItems;
     applySelectedDateMealsData(nextMealsData, dateStr);
+    rememberMealHistoryIndexItem(item);
     invalidateMealHistoryPreviewCache();
-    if (state.mealSearchScrollByTab && typeof state.mealSearchScrollByTab === 'object') {
-        state.mealSearchScrollByTab.all = 0;
-    }
     queueMealsDataSave(cycleRef, dateStr, nextMealsData, options);
     return true;
+}
+
+function getMealHistoryIndexPrefix(cycleId = state.selectedCycleId) {
+    const normalizedCycleId = String(cycleId || '').trim();
+    return normalizedCycleId ? `history:${normalizedCycleId}:` : '';
+}
+
+export async function clearMealCycleIndexedCache(cycleId) {
+    const normalizedCycleId = String(cycleId || '').trim();
+    if (!normalizedCycleId) return 0;
+    await hydrateMealIndexedCache();
+    const prefixes = [
+        `day:${normalizedCycleId}:`,
+        `month:${normalizedCycleId}:`,
+        `history:${normalizedCycleId}:`
+    ];
+    const keys = listMealIndexedCacheKeys()
+        .filter((key) => prefixes.some((prefix) => key.startsWith(prefix)));
+    await Promise.allSettled(keys.map((key) => deleteMealIndexedCacheRecord(key)));
+    return keys.length;
+}
+
+function rememberMealHistoryIndexItem(item, cycleId = state.selectedCycleId) {
+    if (!item || typeof item !== 'object' || isMealPhotoItem(item)) return;
+    const type = item.recipeId || item.isRecipe ? 'recipe' : 'food';
+    const id = String(type === 'recipe' ? item.recipeId : item.foodId || '').trim();
+    const prefix = getMealHistoryIndexPrefix(cycleId);
+    if (!prefix || !id) return;
+    const lastUsedAt = Number(item.addedAt || item.usedAt || item.createdAt || Date.now());
+    void setMealIndexedCacheRecord(`${prefix}${type}:${id}`, {
+        type,
+        id,
+        item: { ...item },
+        lastUsedAt: Number.isFinite(lastUsedAt) && lastUsedAt > 0 ? lastUsedAt : Date.now()
+    });
 }
 
 function buildMealFoodItemSnapshot(food = {}, options = {}) {
@@ -3223,17 +3113,24 @@ function getMealGalleryIconMarkup() {
     `;
 }
 
-const MEAL_BARCODE_NATIVE_FORMATS = [
-    BarcodeFormat.Ean13,
-    BarcodeFormat.Ean8,
-    BarcodeFormat.UpcA,
-    BarcodeFormat.UpcE,
-    BarcodeFormat.Code128
-];
 const MEAL_BARCODE_WEB_FORMATS = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128'];
+let mealBarcodeScannerModule = null;
+let mealBarcodeScannerModulePromise = null;
 
-function normalizeMealBarcode(value) {
-    return String(value || '').replace(/\D+/g, '').slice(0, 32);
+function loadMealBarcodeScannerModule() {
+    if (mealBarcodeScannerModule) return Promise.resolve(mealBarcodeScannerModule);
+    if (!mealBarcodeScannerModulePromise) {
+        mealBarcodeScannerModulePromise = import('./meal/barcode-scanner.js')
+            .then((module) => {
+                mealBarcodeScannerModule = module;
+                return module;
+            })
+            .catch((error) => {
+                mealBarcodeScannerModulePromise = null;
+                throw error;
+            });
+    }
+    return mealBarcodeScannerModulePromise;
 }
 
 function isMealNativeBarcodeScannerAvailable() {
@@ -3256,83 +3153,16 @@ function getBarcodeValueFromNativeResult(result) {
 async function ensureMealBarcodeNativePermission() {
     const isGranted = (state) => state === 'granted' || state === 'limited';
     try {
-        const current = await BarcodeScanner.checkPermissions();
+        const { mealBarcodeScanner } = await loadMealBarcodeScannerModule();
+        const current = await mealBarcodeScanner.checkPermissions();
         if (isGranted(current?.camera)) return true;
 
-        const requested = await BarcodeScanner.requestPermissions();
+        const requested = await mealBarcodeScanner.requestPermissions();
         return isGranted(requested?.camera);
     } catch (error) {
         console.warn('barcode scanner permission failed', error);
         return false;
     }
-}
-
-function getGlobalBarcodeCatalogId(barcode) {
-    const safe = normalizeMealBarcode(barcode);
-    return safe ? `barcode_${safe}` : '';
-}
-
-const EAN_L_PATTERNS = ['0001101', '0011001', '0010011', '0111101', '0100011', '0110001', '0101111', '0111011', '0110111', '0001011'];
-const EAN_G_PATTERNS = ['0100111', '0110011', '0011011', '0100001', '0011101', '0111001', '0000101', '0010001', '0001001', '0010111'];
-const EAN_R_PATTERNS = ['1110010', '1100110', '1101100', '1000010', '1011100', '1001110', '1010000', '1000100', '1001000', '1110100'];
-const EAN_13_PARITY = ['LLLLLL', 'LLGLGG', 'LLGGLG', 'LLGGGL', 'LGLLGG', 'LGGLLG', 'LGGGLL', 'LGLGLG', 'LGLGGL', 'LGGLGL'];
-
-function buildMealBarcodeBits(barcode) {
-    let safe = normalizeMealBarcode(barcode);
-    if (safe.length === 12) safe = `0${safe}`;
-
-    if (safe.length === 13) {
-        const parity = EAN_13_PARITY[Number(safe[0])] || EAN_13_PARITY[0];
-        const left = safe.slice(1, 7).split('').map((digit, index) => (
-            parity[index] === 'G' ? EAN_G_PATTERNS[Number(digit)] : EAN_L_PATTERNS[Number(digit)]
-        )).join('');
-        const right = safe.slice(7).split('').map(digit => EAN_R_PATTERNS[Number(digit)]).join('');
-        return { bits: `101${left}01010${right}101`, guards: [[0, 2], [45, 49], [92, 94]] };
-    }
-
-    if (safe.length === 8) {
-        const left = safe.slice(0, 4).split('').map(digit => EAN_L_PATTERNS[Number(digit)]).join('');
-        const right = safe.slice(4).split('').map(digit => EAN_R_PATTERNS[Number(digit)]).join('');
-        return { bits: `101${left}01010${right}101`, guards: [[0, 2], [31, 35], [64, 66]] };
-    }
-
-    const payload = safe.split('').map((digit, index) => {
-        const pattern = EAN_L_PATTERNS[Number(digit)] || EAN_L_PATTERNS[0];
-        return `${index ? '0' : ''}${pattern}`;
-    }).join('');
-    const bits = `101${payload}101`;
-    return { bits, guards: [[0, 2], [Math.max(0, bits.length - 3), bits.length - 1]] };
-}
-
-function formatMealBarcodeDigits(barcode) {
-    const safe = normalizeMealBarcode(barcode);
-    if (safe.length === 13) return `${safe[0]}  ${safe.slice(1, 7)}  ${safe.slice(7)}`;
-    if (safe.length === 12) return `${safe.slice(0, 1)}  ${safe.slice(1, 6)}  ${safe.slice(6, 11)}  ${safe.slice(11)}`;
-    if (safe.length === 8) return `${safe.slice(0, 4)}  ${safe.slice(4)}`;
-    return safe.replace(/(\d{4})(?=\d)/g, '$1 ');
-}
-
-function buildMealBarcodeSummaryMarkup(barcode) {
-    const safe = normalizeMealBarcode(barcode);
-    if (!safe) return '';
-    const { bits, guards } = buildMealBarcodeBits(safe);
-    const offsetX = 8;
-    const viewWidth = bits.length + (offsetX * 2);
-    const isGuard = (index) => guards.some(([from, to]) => index >= from && index <= to);
-    const bars = bits.split('').map((bit, index) => {
-        if (bit !== '1') return '';
-        const height = isGuard(index) ? 55 : 47;
-        return `<rect x="${offsetX + index}" y="3" width="1" height="${height}" rx="0.15"></rect>`;
-    }).join('');
-
-    return `
-        <div class="meal-barcode-summary">
-            <svg class="meal-barcode-summary__svg" viewBox="0 0 ${viewWidth} 76" role="img" aria-label="Штрихкод ${safe}" preserveAspectRatio="xMidYMid meet">
-                <g class="meal-barcode-summary__bars">${bars}</g>
-                <text class="meal-barcode-summary__number" x="${viewWidth / 2}" y="72" text-anchor="middle">${formatMealBarcodeDigits(safe)}</text>
-            </svg>
-        </div>
-    `;
 }
 
 function createMealBarcodeSummary(barcode) {
@@ -3641,7 +3471,7 @@ function openMealBarcodeScreen({
         if (nativeScanActive) {
             nativeScanActive = false;
             try {
-                const stopPromise = BarcodeScanner.stopScan?.();
+                const stopPromise = mealBarcodeScannerModule?.mealBarcodeScanner?.stopScan?.();
                 stopPromise?.catch?.(() => {});
             } catch (_) {}
         }
@@ -3938,7 +3768,12 @@ function openMealBarcodeScreen({
             scannerFallback.textContent = 'Открываем камеру...';
 
             try {
-                const support = await BarcodeScanner.isSupported();
+                const {
+                    mealBarcodeBackLens,
+                    mealBarcodeNativeFormats,
+                    mealBarcodeScanner
+                } = await loadMealBarcodeScannerModule();
+                const support = await mealBarcodeScanner.isSupported();
                 if (!isScannerRunCurrent(runId)) return;
                 if (!support?.supported) {
                     nativeScanActive = false;
@@ -3960,7 +3795,7 @@ function openMealBarcodeScreen({
                 screen.classList.add('meal-barcode-screen--native-scanning');
                 document.body.classList.add('meal-barcode-native-scanner-active');
 
-                nativeScanListener = await BarcodeScanner.addListener('barcodeScanned', async (result) => {
+                nativeScanListener = await mealBarcodeScanner.addListener('barcodeScanned', async (result) => {
                     if (!isScannerRunCurrent(runId)) return;
                     const value = getBarcodeValueFromNativeResult(result);
                     if (!value) return;
@@ -3977,9 +3812,9 @@ function openMealBarcodeScreen({
                     return;
                 }
 
-                await BarcodeScanner.startScan({
-                    formats: MEAL_BARCODE_NATIVE_FORMATS,
-                    lensFacing: LensFacing.Back
+                await mealBarcodeScanner.startScan({
+                    formats: mealBarcodeNativeFormats,
+                    lensFacing: mealBarcodeBackLens
                 });
                 if (!isScannerRunCurrent(runId)) return;
 
@@ -3999,7 +3834,7 @@ function openMealBarcodeScreen({
                 }
                 nativeScanActive = false;
                 try {
-                    const stopPromise = BarcodeScanner.stopScan?.();
+                    const stopPromise = mealBarcodeScannerModule?.mealBarcodeScanner?.stopScan?.();
                     stopPromise?.catch?.(() => {});
                 } catch (_) {}
                 if (shouldShowError) {
@@ -4078,9 +3913,13 @@ function openMealBarcodeScreen({
         const nativeImagePath = String(file.__nativePath || '').trim();
         if (nativeImagePath && isMealNativeBarcodeScannerAvailable()) {
             try {
-                const result = await BarcodeScanner.readBarcodesFromImage({
+                const {
+                    mealBarcodeNativeFormats,
+                    mealBarcodeScanner
+                } = await loadMealBarcodeScannerModule();
+                const result = await mealBarcodeScanner.readBarcodesFromImage({
                     path: nativeImagePath,
-                    formats: MEAL_BARCODE_NATIVE_FORMATS
+                    formats: mealBarcodeNativeFormats
                 });
                 const value = getBarcodeValueFromNativeResult(result?.barcodes?.[0]);
                 if (value) {
@@ -4681,6 +4520,7 @@ function applyMealDocsToLocalCache(mealDocs = [], options = {}) {
     mealDocs.forEach((entry) => {
         const dateStr = String(entry?.id || entry?.date || '').trim();
         if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return;
+        if (options.skipDateIds?.has?.(dateStr)) return;
 
         const data = typeof entry?.data === 'function'
             ? entry.data()
@@ -4707,6 +4547,57 @@ function applyMealDocsToLocalCache(mealDocs = [], options = {}) {
     };
 }
 
+async function getPendingMealMutationDates(cycleRef, monthKey = '') {
+    if (!cycleRef?.path) return new Set();
+    const pathPrefix = `${cycleRef.path}/meals/`;
+    const pendingDates = new Set();
+    const records = await listPendingDurableFirestoreMutations();
+
+    const rememberAction = (operation, path) => {
+        if (operation === 'delete' || !String(path || '').startsWith(pathPrefix)) return;
+        const dateStr = String(path).slice(pathPrefix.length);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return;
+        if (monthKey && !dateStr.startsWith(`${monthKey}-`)) return;
+        pendingDates.add(dateStr);
+    };
+
+    records.forEach((record) => {
+        if (record.operation === 'batch') {
+            record.actions.forEach((action) => rememberAction(action.operation, action.path));
+            return;
+        }
+        rememberAction(record.operation, record.path);
+    });
+    return pendingDates;
+}
+
+function removeMealDatesFromLocalIndexes(dateStrings = [], cycleId = state.selectedCycleId) {
+    const datesByMonth = new Map();
+    (Array.isArray(dateStrings) ? dateStrings : []).forEach((dateStr) => {
+        const normalized = String(dateStr || '').trim();
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(normalized)) return;
+        const monthKey = normalized.slice(0, 7);
+        if (!datesByMonth.has(monthKey)) datesByMonth.set(monthKey, []);
+        datesByMonth.get(monthKey).push(normalized);
+    });
+
+    datesByMonth.forEach((dates, monthKey) => {
+        const index = readMealMonthIndexCache(monthKey, cycleId, {
+            hydrateFromDaySnapshots: false
+        });
+        if (index) {
+            dates.forEach((dateStr) => {
+                delete index.days[dateStr];
+            });
+            index.savedAt = Date.now();
+            writeMealMonthIndexCache(monthKey, index, cycleId);
+        }
+        const monthDate = parseMealSummaryMonthKey(monthKey);
+        if (monthDate) invalidateMealMonthRuntimeCaches(monthDate, cycleId);
+        dispatchMealMonthIndexUpdated(monthKey, cycleId);
+    });
+}
+
 async function refreshMealMonthFromServer(monthDate, options = {}) {
     const cycleId = options.cycleId || state.selectedCycleId;
     if (!cycleId || cycleId !== state.selectedCycleId || isOfflineModeActive()) return null;
@@ -4726,12 +4617,21 @@ async function refreshMealMonthFromServer(monthDate, options = {}) {
         getDocs(q),
         getFoodsMap().catch(() => null)
     ]);
+    const monthKey = getMealSummaryMonthKey(monthDate);
+    const pendingDates = await getPendingMealMutationDates(cycleRef, monthKey);
+    const removedDates = await reconcileMealCycleDaySnapshots({
+        cycleId,
+        monthKey,
+        remoteDateIds: (snap.docs || []).map((item) => item.id),
+        preserveDateIds: Array.from(pendingDates)
+    });
+    removeMealDatesFromLocalIndexes(removedDates, cycleId);
 
     const applied = applyMealDocsToLocalCache(snap.docs || [], {
         cycleId,
-        foodsMap
+        foodsMap,
+        skipDateIds: pendingDates
     });
-    const monthKey = getMealSummaryMonthKey(monthDate);
     invalidateMealMonthRuntimeCaches(monthDate, cycleId);
     dispatchMealMonthIndexUpdated(monthKey, cycleId);
     return applied;
@@ -4770,9 +4670,25 @@ export async function primeMealCycleLocalCacheFromDocs(mealDocs = [], options = 
         }
     }
 
+    if (options.reconcile === true) {
+        const cycleRef = getCycleDocRef();
+        const pendingDates = await getPendingMealMutationDates(cycleRef);
+        const removedDates = await reconcileMealCycleDaySnapshots({
+            cycleId,
+            remoteDateIds: mealDocs.map((item) => item?.id),
+            preserveDateIds: Array.from(pendingDates)
+        });
+        removeMealDatesFromLocalIndexes(removedDates, cycleId);
+        options = {
+            ...options,
+            pendingDates
+        };
+    }
+
     const applied = applyMealDocsToLocalCache(mealDocs, {
         cycleId,
-        foodsMap
+        foodsMap,
+        skipDateIds: options.pendingDates
     });
 
     applied.months.forEach((monthKey) => {
@@ -4814,7 +4730,8 @@ async function warmMealCycleLocalCache(options = {}) {
         const snap = await getDocs(collection(cycleRef, 'meals'));
         return primeMealCycleLocalCacheFromDocs(snap.docs || [], {
             cycleId,
-            force: options.force === true
+            force: options.force === true,
+            reconcile: true
         });
     })();
 
@@ -4915,6 +4832,75 @@ function buildMonthMealsDailySummaryEntry(dateStr, mealsDoc = {}, foodsMap = nul
     };
 }
 
+function normalizeAppleHealthUpdatedAt(value) {
+    if (!value) return null;
+
+    try {
+        const date = typeof value?.toDate === 'function'
+            ? value.toDate()
+            : Number.isFinite(Number(value?.seconds))
+                ? new Date(Number(value.seconds) * 1000)
+                : new Date(value);
+        return Number.isNaN(date.getTime()) ? null : date.toISOString();
+    } catch (_) {
+        return null;
+    }
+}
+
+function getAppleHealthDailyPersistentCacheKey(dateStr) {
+    const uid = String(getCurrentAuthUid() || '').trim();
+    const normalizedDate = String(dateStr || '').trim();
+    if (!uid || !/^\d{4}-\d{2}-\d{2}$/.test(normalizedDate)) return '';
+    return `${APPLE_HEALTH_DAILY_CACHE_PREFIX}:${uid}:${normalizedDate}`;
+}
+
+function readPersistedAppleHealthDaily(dateStr) {
+    const key = getAppleHealthDailyPersistentCacheKey(dateStr);
+    if (!key) return null;
+
+    try {
+        const raw = localStorage.getItem(key);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return null;
+        return normalizeAppleHealthDailyEntry(dateStr, parsed);
+    } catch (_) {
+        return null;
+    }
+}
+
+function persistAppleHealthDaily(dateStr, healthDaily) {
+    const key = getAppleHealthDailyPersistentCacheKey(dateStr);
+    if (!key || !healthDaily) return;
+
+    try {
+        localStorage.setItem(key, JSON.stringify(healthDaily));
+    } catch (error) {
+        console.warn('apple health local cache write failed', error);
+    }
+}
+
+function rememberAppleHealthDaily(dateStr, healthDaily) {
+    if (!healthDaily) return readPersistedAppleHealthDaily(dateStr);
+    const normalized = normalizeAppleHealthDailyEntry(dateStr, healthDaily);
+    mealDailyHealthCache.set(getMealHealthCacheKey(dateStr), normalized);
+    persistAppleHealthDaily(dateStr, normalized);
+    return normalized;
+}
+
+function getPersistedAppleHealthMonthMap(monthDate) {
+    if (state.currentMode !== 'own') return {};
+    const result = {};
+    getMealSummaryMonthDays(monthDate).forEach((dateStr) => {
+        const cached = mealDailyHealthCache.get(getMealHealthCacheKey(dateStr))
+            || readPersistedAppleHealthDaily(dateStr);
+        if (!cached) return;
+        result[dateStr] = cached;
+        mealDailyHealthCache.set(getMealHealthCacheKey(dateStr), cached);
+    });
+    return result;
+}
+
 function normalizeAppleHealthDailyEntry(dateStr, raw = {}) {
     const steps = Math.max(0, Math.round(Number(raw?.steps || 0) || 0));
     const activeKcalRaw = Number(raw?.activeKcal || 0);
@@ -4935,18 +4921,23 @@ function normalizeAppleHealthDailyEntry(dateStr, raw = {}) {
     const standHours = Number.isFinite(standHoursRaw) && standHoursRaw >= 0
         ? Math.round(standHoursRaw)
         : null;
+    const calculatedTotalBurned = Math.round((activeKcal + restingKcal) * 10) / 10;
+    const explicitTotalBurnedRaw = Number(raw?.totalBurned);
+    const explicitTotalBurned = Number.isFinite(explicitTotalBurnedRaw) && explicitTotalBurnedRaw > 0
+        ? Math.round(explicitTotalBurnedRaw * 10) / 10
+        : 0;
 
     return {
         date: dateStr,
         steps,
         activeKcal,
         restingKcal,
-        totalBurned: Math.round((activeKcal + restingKcal) * 10) / 10,
+        totalBurned: explicitTotalBurned > 0 ? explicitTotalBurned : calculatedTotalBurned,
         exerciseMinutes,
         distanceKm,
         heartRateAvg,
         standHours,
-        updatedAt: raw?.updatedAt || null,
+        updatedAt: normalizeAppleHealthUpdatedAt(raw?.updatedAt),
         source: raw?.source || ''
     };
 }
@@ -4955,22 +4946,44 @@ async function getAppleHealthDailyForDate(dateStr) {
     if (state.currentMode !== 'own') return null;
     const ref = getCurrentUserHealthDailyDocRef(dateStr);
     if (!ref) return null;
-    const snap = await getDoc(ref);
-    if (!snap.exists()) return null;
-    return normalizeAppleHealthDailyEntry(dateStr, snap.data() || {});
+
+    let fallback = mealDailyHealthCache.get(getMealHealthCacheKey(dateStr))
+        || readPersistedAppleHealthDaily(dateStr)
+        || null;
+
+    try {
+        const cachedSnap = await getDocFromCache(ref);
+        if (cachedSnap.exists()) {
+            fallback = rememberAppleHealthDaily(dateStr, cachedSnap.data() || {});
+        }
+    } catch (_) {}
+
+    if (isOfflineModeActive()) return fallback;
+
+    try {
+        const snap = await getDoc(ref);
+        if (!snap.exists()) return fallback;
+        return rememberAppleHealthDaily(dateStr, snap.data() || {});
+    } catch (error) {
+        if (fallback) return fallback;
+        throw error;
+    }
 }
 
 function getCachedMealHealthDailyForDate(dateStr) {
-    if (!dateStr) return null;
+    if (!dateStr || state.currentMode !== 'own') return null;
 
     if (monthMealsDailySummaryCycleId !== state.selectedCycleId) {
-        return mealDailyHealthCache.get(getMealHealthCacheKey(dateStr)) || null;
+        return mealDailyHealthCache.get(getMealHealthCacheKey(dateStr))
+            || readPersistedAppleHealthDaily(dateStr)
+            || null;
     }
 
     const monthDate = getMonthStart(parseLocalDate(dateStr));
     const cacheKey = getMonthMealsDailySummaryCacheKey(monthDate);
     return monthMealsDailySummaryCache?.[cacheKey]?.[dateStr]?.healthDaily
         || mealDailyHealthCache.get(getMealHealthCacheKey(dateStr))
+        || readPersistedAppleHealthDaily(dateStr)
         || null;
 }
 
@@ -5010,12 +5023,14 @@ function scheduleMealMacrosHealthLoad(dateStr = state.selectedDate) {
 
     const loadPromise = getAppleHealthDailyForDate(dateStr)
         .then((healthDaily) => {
-            mealDailyHealthCache.set(getMealHealthCacheKey(dateStr), healthDaily || null);
-            updateCachedMonthMealsDailySummaryHealthForDate(dateStr, healthDaily);
+            const stableHealthDaily = healthDaily
+                ? rememberAppleHealthDaily(dateStr, healthDaily)
+                : getCachedMealHealthDailyForDate(dateStr);
+            updateCachedMonthMealsDailySummaryHealthForDate(dateStr, stableHealthDaily);
 
             if (isAppleHealthSyncReturnForMealMain(dateStr)) {
                 state.appleHealthSyncReturn._mealMacrosLoaded = true;
-                if (healthDaily && !state.appleHealthSyncToastShown) {
+                if (stableHealthDaily && !state.appleHealthSyncToastShown) {
                     showToast('Данные Apple Health обновлены');
                     state.appleHealthSyncToastShown = true;
                 }
@@ -5043,20 +5058,67 @@ function scheduleMealMacrosHealthLoad(dateStr = state.selectedDate) {
 async function getAppleHealthMonthMap(monthDate) {
     if (state.currentMode !== 'own') return {};
     const healthCol = getCurrentUserHealthDailyCollection();
-    if (!healthCol) return {};
+    const result = getPersistedAppleHealthMonthMap(monthDate);
+    if (!healthCol) return result;
+    const cycleId = state.selectedCycleId;
 
     const { startStr, endStr } = getMonthDateRange(monthDate);
-    const result = {};
     const q = query(
         healthCol,
         where(documentId(), '>=', startStr),
         where(documentId(), '<=', endStr)
     );
-    const snap = await getDocs(q);
-    snap.forEach((docSnap) => {
-        result[docSnap.id] = normalizeAppleHealthDailyEntry(docSnap.id, docSnap.data() || {});
-    });
+
+    const mergeSnapshot = (snap) => {
+        snap.forEach((docSnap) => {
+            result[docSnap.id] = rememberAppleHealthDaily(docSnap.id, docSnap.data() || {});
+        });
+    };
+
+    try {
+        mergeSnapshot(await getDocsFromCache(q));
+    } catch (_) {}
+
+    if (isOfflineModeActive()) return result;
+
+    if (Object.keys(result).length > 0) {
+        void getDocs(q).then((snap) => {
+            mergeSnapshot(snap);
+            mergeAppleHealthMonthIntoRuntimeCache(monthDate, result, cycleId);
+        }).catch((error) => {
+            console.warn('apple health month live refresh failed; using local cache', error?.code || error);
+        });
+        return result;
+    }
+
+    try {
+        mergeSnapshot(await getDocs(q));
+    } catch (error) {
+        if (Object.keys(result).length === 0) throw error;
+        console.warn('apple health month live refresh failed; using local cache', error?.code || error);
+    }
     return result;
+}
+
+function mergeAppleHealthMonthIntoRuntimeCache(monthDate, healthMap, cycleId = state.selectedCycleId) {
+    if (monthMealsDailySummaryCycleId !== cycleId) return;
+    const monthKey = getMealSummaryMonthKey(monthDate);
+    const cacheKey = `${cycleId || 'no-cycle'}__${monthKey}`;
+    const cachedSummary = monthMealsDailySummaryCache[cacheKey];
+    if (!cachedSummary) return;
+
+    const mergedSummary = mergeAppleHealthIntoMonthSummary(monthDate, cachedSummary, healthMap);
+    const previousBurnedSignature = getMealSummaryMonthDays(monthDate)
+        .map((dateStr) => Math.round(Number(cachedSummary[dateStr]?.burnedCalories || 0)))
+        .join('|');
+    const nextBurnedSignature = getMealSummaryMonthDays(monthDate)
+        .map((dateStr) => Math.round(Number(mergedSummary[dateStr]?.burnedCalories || 0)))
+        .join('|');
+
+    monthMealsDailySummaryCache[cacheKey] = mergedSummary;
+    if (previousBurnedSignature !== nextBurnedSignature) {
+        dispatchMealMonthIndexUpdated(monthKey, cycleId);
+    }
 }
 
 function getMonthMealsDailySummaryCacheKey(monthDate) {
@@ -5080,7 +5142,10 @@ function updateCachedMonthMealsDailySummaryForDate(dateStr, mealsDoc = {}) {
     const foodsMap = foodsMapCache && foodsMapLibraryKey === getMealLibraryContextKey()
         ? foodsMapCache
         : null;
-    const cachedHealth = monthMealsDailySummaryCache[cacheKey]?.[dateStr]?.healthDaily || null;
+    const cachedHealth = monthMealsDailySummaryCache[cacheKey]?.[dateStr]?.healthDaily
+        || mealDailyHealthCache.get(getMealHealthCacheKey(dateStr))
+        || readPersistedAppleHealthDaily(dateStr)
+        || null;
 
     monthMealsDailySummaryCache[cacheKey] = {
         ...monthMealsDailySummaryCache[cacheKey],
@@ -5089,7 +5154,10 @@ function updateCachedMonthMealsDailySummaryForDate(dateStr, mealsDoc = {}) {
 }
 
 function updateCachedMonthMealsDailySummaryHealthForDate(dateStr, healthDaily = null) {
-    if (!dateStr) return;
+    if (!dateStr || !healthDaily) return;
+
+    const stableHealthDaily = rememberAppleHealthDaily(dateStr, healthDaily);
+    if (!stableHealthDaily) return;
 
     const cycleId = state.selectedCycleId;
     if (monthMealsDailySummaryCycleId !== cycleId) {
@@ -5109,14 +5177,12 @@ function updateCachedMonthMealsDailySummaryHealthForDate(dateStr, healthDaily = 
             ...cachedMonthSummary,
             [dateStr]: {
                 ...existingEntry,
-                burnedCalories: healthDaily?.totalBurned ?? null,
-                healthDaily: healthDaily || null
+                burnedCalories: stableHealthDaily.totalBurned ?? existingEntry.burnedCalories ?? null,
+                healthDaily: stableHealthDaily
             }
         };
         return;
     }
-
-    if (!healthDaily) return;
 
     const foodsMap = foodsMapCache && foodsMapLibraryKey === getMealLibraryContextKey()
         ? foodsMapCache
@@ -5130,8 +5196,28 @@ function updateCachedMonthMealsDailySummaryHealthForDate(dateStr, healthDaily = 
 
     monthMealsDailySummaryCache[cacheKey] = {
         ...cachedMonthSummary,
-        [dateStr]: buildMonthMealsDailySummaryEntry(dateStr, localMealsDoc, foodsMap, healthDaily)
+        [dateStr]: buildMonthMealsDailySummaryEntry(dateStr, localMealsDoc, foodsMap, stableHealthDaily)
     };
+}
+
+function mergeAppleHealthIntoMonthSummary(monthDate, dailySummary = {}, healthMap = {}) {
+    const merged = { ...(dailySummary || {}) };
+    Object.entries(healthMap || {}).forEach(([dateStr, healthDaily]) => {
+        if (!healthDaily) return;
+        const stableHealthDaily = rememberAppleHealthDaily(dateStr, healthDaily);
+        const existingEntry = merged[dateStr];
+        if (existingEntry) {
+            merged[dateStr] = {
+                ...existingEntry,
+                burnedCalories: stableHealthDaily.totalBurned ?? existingEntry.burnedCalories ?? null,
+                healthDaily: stableHealthDaily
+            };
+            return;
+        }
+
+        merged[dateStr] = buildMonthMealsDailySummaryEntry(dateStr, {}, null, stableHealthDaily);
+    });
+    return merged;
 }
 
 async function getMonthMealsDailySummary(monthDate) {
@@ -5145,7 +5231,13 @@ async function getMonthMealsDailySummary(monthDate) {
 
     const cacheKey = getMonthMealsDailySummaryCacheKey(monthDate);
     if (monthMealsDailySummaryCache[cacheKey]) {
-        return monthMealsDailySummaryCache[cacheKey];
+        const mergedCachedSummary = mergeAppleHealthIntoMonthSummary(
+            monthDate,
+            monthMealsDailySummaryCache[cacheKey],
+            getPersistedAppleHealthMonthMap(monthDate)
+        );
+        monthMealsDailySummaryCache[cacheKey] = mergedCachedSummary;
+        return mergedCachedSummary;
     }
 
     const cycleRef = getCycleDocRef();
@@ -5161,9 +5253,9 @@ async function getMonthMealsDailySummary(monthDate) {
 
     const localSummary = getMealMonthDailySummaryFromLocalIndex(monthDate, foodsMap, healthMap, { cycleId });
     if (localSummary) {
-        monthMealsDailySummaryCache[cacheKey] = localSummary;
+        monthMealsDailySummaryCache[cacheKey] = mergeAppleHealthIntoMonthSummary(monthDate, localSummary, healthMap);
         scheduleMealMonthLiveRefresh(monthDate, { cycleId });
-        return localSummary;
+        return monthMealsDailySummaryCache[cacheKey];
     }
 
     const mealsCol = collection(cycleRef, 'meals');
@@ -5211,43 +5303,15 @@ async function getMonthMealsDailySummary(monthDate) {
         }
     }
 
-    monthMealsDailySummaryCache[cacheKey] = result;
-    return result;
+    monthMealsDailySummaryCache[cacheKey] = mergeAppleHealthIntoMonthSummary(monthDate, result, healthMap);
+    return monthMealsDailySummaryCache[cacheKey];
 }
 
 function getMonthMealsDailySummaryStats(monthDate, dailySummary = {}) {
-    let totalEaten = 0;
-    let totalBurned = 0;
-    let eatenDaysCount = 0;
-    let percentSum = 0;
-    let percentCount = 0;
-
-    getMealSummaryMonthDays(monthDate).forEach(dateStr => {
-        const entry = dailySummary[dateStr];
-        if (!entry) return;
-
-        totalEaten += Number(entry.eatenCalories || 0);
-        totalBurned += Number(entry.burnedCalories || 0);
-
-        if (entry.hasFood) {
-            eatenDaysCount += 1;
-        }
-
-        if (Number.isFinite(entry.eatenPercent)) {
-            percentSum += Number(entry.eatenPercent || 0);
-            percentCount += 1;
-        }
-    });
-
-    return {
-        totalEaten: Math.round(totalEaten),
-        averageEaten: eatenDaysCount ? Math.round(totalEaten / eatenDaysCount) : 0,
-        averagePercent: percentCount ? Math.round(percentSum / percentCount) : null,
-        totalBurned: totalBurned > 0 ? Math.round(totalBurned) : null,
-        averageBurned: eatenDaysCount && totalBurned > 0 ? Math.round(totalBurned / eatenDaysCount) : null,
-        totalDifference: Math.round(totalEaten - totalBurned),
-        averageDifference: eatenDaysCount ? Math.round((totalEaten - totalBurned) / eatenDaysCount) : null
-    };
+    return calculateMealMonthStats(
+        getMealSummaryMonthDays(monthDate),
+        dailySummary
+    );
 }
 
 async function getWeekMealsPresence(weekDates) {
@@ -7756,13 +7820,14 @@ function renderMealMonthlySummaryPage() {
     function getInstantMonthDailySummary(monthDate) {
         const cycleId = state.selectedCycleId;
         if (!cycleId) return null;
+        const cachedHealthMap = getPersistedAppleHealthMonthMap(monthDate);
 
         if (monthMealsDailySummaryCycleId === cycleId) {
             const cached = monthMealsDailySummaryCache[getMonthMealsDailySummaryCacheKey(monthDate)];
-            if (cached) return cached;
+            if (cached) return mergeAppleHealthIntoMonthSummary(monthDate, cached, cachedHealthMap);
         }
 
-        return getMealMonthDailySummaryFromLocalIndex(monthDate, null, {}, { cycleId });
+        return getMealMonthDailySummaryFromLocalIndex(monthDate, null, cachedHealthMap, { cycleId });
     }
 
     function renderInstantMonthIfAvailable(monthDate) {
@@ -7948,6 +8013,7 @@ function renderMealBurnedSummaryStubPage() {
         && (!state.appleHealthSyncReturn.date || state.appleHealthSyncReturn.date === dateStr)
             ? state.appleHealthSyncReturn
             : null;
+    let dailyHealthLoadPromise = null;
 
     if (!isAppleShortcutsLaunchSupported()) {
         iosHint.style.display = '';
@@ -8154,7 +8220,7 @@ function renderMealBurnedSummaryStubPage() {
         setNotice('muted', 'Команда завершена, но данные за этот день пока не найдены. Проверьте Shortcut и токен.');
     }
 
-    async function loadDailyHealth() {
+    async function performDailyHealthLoad() {
         if (state.currentMode !== 'own') {
             syncBtn.disabled = true;
             renderMessageCard(
@@ -8167,11 +8233,19 @@ function renderMealBurnedSummaryStubPage() {
 
         if (isOfflineModeActive()) {
             syncBtn.disabled = true;
-            setNotice('muted', APPLE_HEALTH_ONLINE_ONLY_MESSAGE);
-            renderMessageCard(
-                'Apple Health доступен только онлайн',
-                'Подключитесь к интернету, чтобы загрузить данные из Apple Health и запустить синхронизацию через Shortcut.'
-            );
+            const cachedHealthDaily = getCachedMealHealthDailyForDate(dateStr)
+                || readPersistedAppleHealthDaily(dateStr);
+            const cachedEatenKcal = await getMealEatenCaloriesForDate(dateStr).catch(() => 0);
+            if (cachedHealthDaily) {
+                setNotice('muted', 'Показаны последние сохраненные данные. Для обновления подключитесь к интернету.');
+                renderHealthCard(cachedHealthDaily, cachedEatenKcal);
+            } else {
+                setNotice('muted', APPLE_HEALTH_ONLINE_ONLY_MESSAGE);
+                renderMessageCard(
+                    'Нет сохраненных данных Apple Health',
+                    'Подключитесь к интернету и получите данные один раз. После этого они будут доступны офлайн.'
+                );
+            }
             return;
         }
 
@@ -8184,12 +8258,14 @@ function renderMealBurnedSummaryStubPage() {
                 getMealEatenCaloriesForDate(dateStr)
             ]);
 
-            mealDailyHealthCache.set(getMealHealthCacheKey(dateStr), healthDaily || null);
-            updateCachedMonthMealsDailySummaryHealthForDate(dateStr, healthDaily);
+            const stableHealthDaily = healthDaily
+                ? rememberAppleHealthDaily(dateStr, healthDaily)
+                : getCachedMealHealthDailyForDate(dateStr);
+            updateCachedMonthMealsDailySummaryHealthForDate(dateStr, stableHealthDaily);
 
-            updateNotice(healthDaily);
+            updateNotice(stableHealthDaily);
 
-            if (!healthDaily) {
+            if (!stableHealthDaily) {
                 renderMessageCard(
                     'Нет данных Apple Health',
                     'Нажмите «Получить данные Apple Watch» или дождитесь автоматической синхронизации из приложения Команды.'
@@ -8197,7 +8273,7 @@ function renderMealBurnedSummaryStubPage() {
                 return;
             }
 
-            renderHealthCard(healthDaily, eatenKcal);
+            renderHealthCard(stableHealthDaily, eatenKcal);
         } catch (error) {
             console.error(error);
             setNotice('error', 'Не удалось загрузить данные Apple Health.');
@@ -8206,6 +8282,18 @@ function renderMealBurnedSummaryStubPage() {
                 'Попробуйте открыть страницу ещё раз или повторно запустить синхронизацию.'
             );
         }
+    }
+
+    function loadDailyHealth() {
+        if (dailyHealthLoadPromise) return dailyHealthLoadPromise;
+        const run = performDailyHealthLoad();
+        const trackedRun = run.finally(() => {
+            if (dailyHealthLoadPromise === trackedRun) {
+                dailyHealthLoadPromise = null;
+            }
+        });
+        dailyHealthLoadPromise = trackedRun;
+        return trackedRun;
     }
 
     syncBtn.onclick = () => {
@@ -11701,7 +11789,12 @@ async function renderEditFood() {
             ...(editBarcode ? { barcode: editBarcode } : {}),
             name: name.value.trim(),
             nameLower: normalizeSearchText(name.value),
-            searchTokens: buildMealSearchTokens(name.value),
+            searchTokens: buildMealSearchTokens([
+                name.value,
+                description.value,
+                food.brand,
+                editBarcode
+            ].filter(Boolean).join(' ')),
             description: description.value.trim(),
             ...nutritionPayload,
             protein: Number(protein.value),
@@ -11711,25 +11804,37 @@ async function renderEditFood() {
         };
 
         await updateMealLibraryFood(foodRef, updatedFood);
-        await syncSharedFoodToGlobalCatalogIfNeeded(state.currentFoodId, updatedFood);
+        const barcodeChanged = Boolean(editBarcode && editBarcode !== initialBarcode);
+        const previousGlobalCatalogId = getFoodGlobalCatalogId(food);
 
-        if (editBarcode && !initialBarcode && !getFoodGlobalCatalogId(food)) {
+        if (barcodeChanged) {
             try {
-                await publishBarcodeFoodToGlobalCatalog(state.currentFoodId, {
+                const nextGlobalCatalogId = await publishBarcodeFoodToGlobalCatalog(state.currentFoodId, {
                     ...food,
                     ...updatedFood
                 });
-                updatedFood.sharedGlobalCatalogId = getGlobalBarcodeCatalogId(editBarcode);
+                updatedFood.sharedGlobalCatalogId = nextGlobalCatalogId;
                 updatedFood.sharedGlobalSharedAt = Date.now();
                 updatedFood.sharedGlobalCreatedByUid = getCurrentAuthUid();
+                if (previousGlobalCatalogId && previousGlobalCatalogId !== nextGlobalCatalogId) {
+                    const globalCollection = getGlobalFoodCatalogCollection();
+                    if (globalCollection) {
+                        void deleteGlobalMealFoodRecord(globalCollection, previousGlobalCatalogId)
+                            .catch((error) => {
+                                console.warn('old barcode catalog record cleanup failed', error?.code || error);
+                            });
+                    }
+                }
             } catch (error) {
                 console.warn('edited food barcode publish failed', error?.code || error);
                 showToast(
                     error?.code === 'meal/barcode-duplicate'
                         ? 'Продукт изменён, но такой штрихкод уже есть в общей базе'
-                        : 'Продукт изменён локально. Не удалось добавить его в общую базу.'
+                    : 'Продукт изменён локально. Не удалось добавить его в общую базу.'
                 );
             }
+        } else {
+            await syncSharedFoodToGlobalCatalogIfNeeded(state.currentFoodId, updatedFood);
         }
 
         if (foodsMapCache && foodsMapLibraryKey === getMealLibraryContextKey()) {
@@ -11945,7 +12050,7 @@ async function renderFoodDetails() {
             try {
                 const resp = await fetch(resolveServerApiUrl('/api/fatsecret/food'), {
                     method: 'POST',
-                    headers: { 'content-type': 'application/json' },
+                    headers: await getAuthenticatedApiHeaders({ 'content-type': 'application/json' }),
                     body: JSON.stringify({ foodId: fatId })
                 });
                 const data = await resp.json().catch(() => null);
@@ -14749,7 +14854,9 @@ async function removeFoodFromMeal(mealId, index){
                 console.warn('meal pending photo cleanup failed', error);
             });
         } else {
-            void deleteUserFirebaseStorageFileByDownloadUrl(removed.photoUrl).catch((error) => {
+            void deleteUserFirebaseStorageFileByDownloadUrl(removed.photoUrl, {
+                guardDocPath: `${cycleRef.path}/meals/${state.selectedDate}`
+            }).catch((error) => {
                 console.warn('meal photo cleanup failed', error);
             });
         }
@@ -14982,23 +15089,7 @@ function setMealSearchCurrentSort(sortId, tabKey = state.mealSearchTab || 'all')
 }
 
 function getMealSearchSortOptionsByTab(tab = state.mealSearchTab || 'all') {
-    if (tab === 'all') {
-        return [
-            { id: 'recentlyUsed', label: 'Недавно употребляемые' },
-            { id: 'mostUsed', label: 'Наиболее употребляемые' }
-        ];
-    }
-
-    if (tab === 'products' || tab === 'recipes') {
-        return [
-            { id: 'new', label: 'Новые' },
-            { id: 'popular', label: 'Популярные' },
-            { id: 'az', label: 'По алфавиту А–Я' },
-            { id: 'za', label: 'По алфавиту Я–А' }
-        ];
-    }
-
-    return [];
+    return getMealSearchSortOptions(tab);
 }
 
 function getMealSearchSectionTitle() {
@@ -15014,127 +15105,15 @@ function getMealSearchSortLabel() {
 }
 
 function sortFoodsForMealSearch(foods = [], opts = null) {
-    const list = [...foods];
     const tab = (opts && opts.tab) ? opts.tab : (state.mealSearchTab || 'all');
     const sort = (opts && opts.sort) ? opts.sort : getMealSearchSortForTab(tab);
-
-    if (tab === 'all') {
-        if (sort === 'mostUsed') {
-            return list.sort((a, b) => {
-                const countDiff = Number(b.usageCount || 0) - Number(a.usageCount || 0);
-                if (countDiff !== 0) return countDiff;
-
-                const recentDiff = Number(b.lastUsedAt || 0) - Number(a.lastUsedAt || 0);
-                if (recentDiff !== 0) return recentDiff;
-
-                return String(a.name || '').localeCompare(String(b.name || ''), 'ru');
-            });
-        }
-
-        return list.sort((a, b) => {
-            const recentDiff = Number(b.lastUsedAt || 0) - Number(a.lastUsedAt || 0);
-            if (recentDiff !== 0) return recentDiff;
-
-            const createdDiff = Number(b.createdAt || 0) - Number(a.createdAt || 0);
-            if (createdDiff !== 0) return createdDiff;
-
-            return String(a.name || '').localeCompare(String(b.name || ''), 'ru');
-        });
-    }
-
-    if (sort === 'popular') {
-        return list.sort((a, b) => {
-            const countDiff = Number(b.usageCount || 0) - Number(a.usageCount || 0);
-            if (countDiff !== 0) return countDiff;
-
-            const recentDiff = Number(b.lastUsedAt || 0) - Number(a.lastUsedAt || 0);
-            if (recentDiff !== 0) return recentDiff;
-
-            return String(a.name || '').localeCompare(String(b.name || ''), 'ru');
-        });
-    }
-
-    if (sort === 'az') {
-        return list.sort((a, b) =>
-            String(a.name || '').localeCompare(String(b.name || ''), 'ru')
-        );
-    }
-
-    if (sort === 'za') {
-        return list.sort((a, b) =>
-            String(b.name || '').localeCompare(String(a.name || ''), 'ru')
-        );
-    }
-
-    // new
-    return list.sort((a, b) => {
-        const createdDiff = Number(b.createdAt || 0) - Number(a.createdAt || 0);
-        if (createdDiff !== 0) return createdDiff;
-
-        return String(a.name || '').localeCompare(String(b.name || ''), 'ru');
-    });
+    return sortMealSearchFoods(foods, { tab, sort });
 }
 
 function sortRecipesForMealSearch(recipes = [], opts = null) {
-    const list = [...recipes];
     const tab = (opts && opts.tab) ? opts.tab : (state.mealSearchTab || 'all');
     const sort = (opts && opts.sort) ? opts.sort : getMealSearchSortForTab(tab);
-
-    if (tab === 'all') {
-        if (sort === 'mostUsed') {
-            return list.sort((a, b) => {
-                const countDiff = Number(b.usageCount || 0) - Number(a.usageCount || 0);
-                if (countDiff !== 0) return countDiff;
-
-                const recentDiff = Number(b.lastUsedAt || 0) - Number(a.lastUsedAt || 0);
-                if (recentDiff !== 0) return recentDiff;
-
-                return String(a.title || '').localeCompare(String(b.title || ''), 'ru');
-            });
-        }
-
-        return list.sort((a, b) => {
-            const recentDiff = Number(b.lastUsedAt || 0) - Number(a.lastUsedAt || 0);
-            if (recentDiff !== 0) return recentDiff;
-
-            const createdDiff = Number(b.createdAt || 0) - Number(a.createdAt || 0);
-            if (createdDiff !== 0) return createdDiff;
-
-            return String(a.title || '').localeCompare(String(b.title || ''), 'ru');
-        });
-    }
-
-    if (sort === 'popular') {
-        return list.sort((a, b) => {
-            const countDiff = Number(b.usageCount || 0) - Number(a.usageCount || 0);
-            if (countDiff !== 0) return countDiff;
-
-            const recentDiff = Number(b.lastUsedAt || 0) - Number(a.lastUsedAt || 0);
-            if (recentDiff !== 0) return recentDiff;
-
-            return String(a.title || '').localeCompare(String(b.title || ''), 'ru');
-        });
-    }
-
-    if (sort === 'az') {
-        return list.sort((a, b) =>
-            String(a.title || '').localeCompare(String(b.title || ''), 'ru')
-        );
-    }
-
-    if (sort === 'za') {
-        return list.sort((a, b) =>
-            String(b.title || '').localeCompare(String(a.title || ''), 'ru')
-        );
-    }
-
-    // new
-    return list.sort((a, b) => {
-        const createdDiff = Number(b.createdAt || 0) - Number(a.createdAt || 0);
-        if (createdDiff !== 0) return createdDiff;
-
-        return String(a.title || '').localeCompare(String(b.title || ''), 'ru');
-    });
+    return sortMealSearchRecipes(recipes, { tab, sort });
 }
 
 // ================ bottom-sheet сортировки
@@ -16039,7 +16018,12 @@ function renderMealSearch() {
                 const docs = snap.docs || [];
                 const rawItems = docs.map(d => ({ id: d.id, ...d.data() }));
                 const items = hasSearch
-                    ? filterMealSearchRowsByText(rawItems, pager.query, item => item.name || '')
+                    ? filterMealSearchRowsByText(rawItems, pager.query, item => [
+                        item.name,
+                        item.description,
+                        item.brand,
+                        item.barcode
+                    ].filter(Boolean).join(' '))
                     : rawItems;
                 pager.pages.push({
                     type: 'foods',
@@ -16075,7 +16059,10 @@ function renderMealSearch() {
                 const docs = snap.docs || [];
                 const rawItems = docs.map(d => ({ id: d.id, ...d.data() }));
                 const items = hasSearch
-                    ? filterMealSearchRowsByText(rawItems, pager.query, item => item.title || '')
+                    ? filterMealSearchRowsByText(rawItems, pager.query, item => [
+                        item.title,
+                        item.description
+                    ].filter(Boolean).join(' '))
                     : rawItems;
                 pager.pages.push({
                     type: 'recipes',
@@ -16741,6 +16728,28 @@ function renderMealSearch() {
         }
     }
 
+    function getHistoryScrollTopForRender() {
+        const hasRenderedHistory = Boolean(listAll.querySelector('.meal-search-item'));
+        const sourceValue = hasRenderedHistory
+            ? listAll.scrollTop
+            : state.mealSearchScrollByTab?.all;
+        return Math.max(0, Number(sourceValue || 0));
+    }
+
+    function renderHistoryPreviewPreservingScroll(preview, preservedScrollTop = getHistoryScrollTopForRender()) {
+        renderMixedFoodAndRecipes(
+            listAll,
+            preview?.foods || [],
+            preview?.recipes || [],
+            loadAndRender
+        );
+
+        listAll.scrollTop = preservedScrollTop;
+        if (state.mealSearchScrollByTab && typeof state.mealSearchScrollByTab === 'object') {
+            state.mealSearchScrollByTab.all = preservedScrollTop;
+        }
+    }
+
     async function loadAndRender() {
         if (state._mealSearchRestoreSkipCarouselSyncOnce) {
             state._mealSearchRestoreSkipCarouselSyncOnce = false;
@@ -16749,6 +16758,7 @@ function renderMealSearch() {
             syncMealSearchTabFromCarouselScroll();
         }
         const requestId = ++loadRequestId;
+        const historyScrollTopBeforeLoad = getHistoryScrollTopForRender();
         const qProducts = String(state.mealSearchQueryByTab?.products || '').toLowerCase().trim();
         const qRecipes = String(state.mealSearchQueryByTab?.recipes || '').toLowerCase().trim();
         const qBase = String(state.mealSearchQueryByTab?.base || '').toLowerCase().trim();
@@ -16774,19 +16784,11 @@ function renderMealSearch() {
         const historyPreview = await getHistoryPreview('recentlyUsed', 20, {
             onLiveRefresh: (freshPreview) => {
                 if (requestId !== loadRequestId || !listAll?.isConnected) return;
-
-                const previousScrollTop = listAll.scrollTop;
-                renderMixedFoodAndRecipes(
-                    listAll,
-                    freshPreview?.foods || [],
-                    freshPreview?.recipes || [],
-                    loadAndRender
-                );
-                listAll.scrollTop = previousScrollTop;
+                renderHistoryPreviewPreservingScroll(freshPreview);
             }
         });
         if (requestId !== loadRequestId) return;
-        renderMixedFoodAndRecipes(listAll, historyPreview?.foods || [], historyPreview?.recipes || [], loadAndRender);
+        renderHistoryPreviewPreservingScroll(historyPreview, historyScrollTopBeforeLoad);
 
         // Продукты / рецепты: постранично по сортировке + поиск по searchTokens любого слова.
         const sortProducts = state.mealSearchSortByTab?.products || 'new';
@@ -17195,7 +17197,7 @@ function renderMealSearch() {
         try {
             const resp = await fetch(resolveServerApiUrl('/api/fatsecret/search'), {
                 method: 'POST',
-                headers: { 'content-type': 'application/json' },
+                headers: await getAuthenticatedApiHeaders({ 'content-type': 'application/json' }),
                 body: JSON.stringify({ q: query, page: basePager.page, maxResults: basePager.maxResults })
             });
             data = await resp.json().catch(() => null);
@@ -17416,7 +17418,7 @@ function renderMealSearch() {
             }
             const resp = await fetch(resolveServerApiUrl('/api/fatsecret/food'), {
                 method: 'POST',
-                headers: { 'content-type': 'application/json' },
+                headers: await getAuthenticatedApiHeaders({ 'content-type': 'application/json' }),
                 body: JSON.stringify({ foodId: fatId })
             });
             const data = await resp.json().catch(() => null);
@@ -19540,6 +19542,26 @@ async function getRecipes(query = '') {
         });
 }
 // ========================= helper для одной карточки продукта со свайпом
+function promoteMealHistorySearchItem(item) {
+    const historyPanel = item?.closest?.('.meal-search-tab-panel[data-tab="all"]');
+    const historyList = historyPanel?.querySelector('.meal-search-list');
+    if (!historyList || !historyList.contains(item)) return false;
+
+    const preservedScrollTop = Math.max(0, Number(historyList.scrollTop || 0));
+    item.querySelector('button:focus')?.blur();
+
+    if (historyList.firstElementChild !== item) {
+        historyList.prepend(item);
+    }
+
+    historyList.scrollTop = preservedScrollTop;
+    if (state.mealSearchScrollByTab && typeof state.mealSearchScrollByTab === 'object') {
+        state.mealSearchScrollByTab.all = preservedScrollTop;
+    }
+
+    return true;
+}
+
 function createFoodSearchSwipeItem(food, onDeleted) {
     const item = createElement('div', 'food-item meal-search-item');
     item.dataset.foodId = food.id;
@@ -19601,7 +19623,8 @@ function createFoodSearchSwipeItem(food, onDeleted) {
             await addFoodToMeal(food);
             showToast('Продукт добавлен в прием');
             await showMealSearchAddButtonConfirm(addBtn);
-            if (typeof onDeleted === 'function') {
+            const promotedInHistory = promoteMealHistorySearchItem(item);
+            if (!promotedInHistory && typeof onDeleted === 'function') {
                 void onDeleted();
             }
         } catch (error) {
@@ -19753,7 +19776,8 @@ function createRecipeSearchSwipeItem(recipe, onDeleted = null) {
             await addRecipeToCurrentMeal(recipe, Number(recipe.defaultServings || recipe.servings || 1));
             showToast('Рецепт добавлен в прием');
             await showMealSearchAddButtonConfirm(addBtn);
-            if (typeof onDeleted === 'function') {
+            const promotedInHistory = promoteMealHistorySearchItem(item);
+            if (!promotedInHistory && typeof onDeleted === 'function') {
                 void onDeleted();
             }
         } catch (error) {
@@ -20296,7 +20320,12 @@ async function addFood(food, opts = {}) {
         ...food,
         ...(barcode ? { barcode } : {}),
         nameLower: normalizeSearchText(food?.name),
-        searchTokens: buildMealSearchTokens(food?.name),
+        searchTokens: buildMealSearchTokens([
+            food?.name,
+            food?.description,
+            food?.brand,
+            barcode
+        ].filter(Boolean).join(' ')),
         createdAt: Date.now()
     };
 
@@ -20615,51 +20644,6 @@ async function getFoodsMap(force = false) {
 // =================================================================
 const MEAL_SEARCH_PREVIEW_LIMIT = 20;
 
-function normalizeSearchText(s) {
-    return String(s || '').toLowerCase().replace(/ё/g, 'е').trim();
-}
-
-function getMealSearchWords(value) {
-    return normalizeSearchText(value)
-        .split(/[^a-zа-я0-9]+/iu)
-        .map(word => word.trim())
-        .filter(word => word.length >= 2);
-}
-
-function buildMealSearchTokens(value) {
-    const tokens = new Set();
-    getMealSearchWords(value).forEach(word => {
-        const maxLen = Math.min(word.length, 32);
-        for (let len = 2; len <= maxLen; len += 1) {
-            tokens.add(word.slice(0, len));
-        }
-    });
-    return Array.from(tokens).slice(0, 240);
-}
-
-function getMealSearchPrimaryToken(value) {
-    return getMealSearchWords(value)
-        .sort((a, b) => b.length - a.length || a.localeCompare(b, 'ru'))[0] || '';
-}
-
-function mealSearchTextMatchesQuery(text, queryText) {
-    const queryWords = getMealSearchWords(queryText);
-    if (!queryWords.length) return true;
-
-    const textWords = getMealSearchWords(text);
-    if (!textWords.length) return false;
-
-    return queryWords.every(queryWord =>
-        textWords.some(textWord => textWord.startsWith(queryWord))
-    );
-}
-
-function filterMealSearchRowsByText(rows, queryText, getText) {
-    const queryWords = getMealSearchWords(queryText);
-    if (!queryWords.length) return rows;
-    return rows.filter(row => mealSearchTextMatchesQuery(getText(row), queryText));
-}
-
 async function ensureMealSearchIndexFieldsOnce() {
     const libKey = getMealLibraryContextKey();
     if (!libKey || libKey === 'none') return;
@@ -20668,12 +20652,13 @@ async function ensureMealSearchIndexFieldsOnce() {
     const recipesCol = getMealLibraryRecipesCollection();
     if (!foodsCol && !recipesCol) return;
 
-    const key = `mealSearchIndexLibraryV6:${libKey}`;
+    const key = `mealSearchIndexLibraryV8:${libKey}`;
     if (localStorage.getItem(key) === '1') return;
 
     try {
         const db = foodsCol?.firestore || recipesCol?.firestore;
         if (!db) return;
+        let migrationSucceeded = true;
 
         if (foodsCol) {
             try {
@@ -20685,13 +20670,25 @@ async function ensureMealSearchIndexFieldsOnce() {
                 for (const d of docs) {
                     const data = d.data() || {};
                     const patch = {};
+                    const expectedSearchTokens = buildMealSearchTokens([
+                        data.name,
+                        data.description,
+                        data.brand,
+                        data.barcode
+                    ].filter(Boolean).join(' '));
 
                     if (!(typeof data.nameLower === 'string' && data.nameLower.length)) {
                         patch.nameLower = normalizeSearchText(data.name || '');
                     }
 
-                    if (!Array.isArray(data.searchTokens) || !data.searchTokens.length) {
-                        patch.searchTokens = buildMealSearchTokens(data.name || '');
+                    const currentSearchTokens = Array.isArray(data.searchTokens)
+                        ? new Set(data.searchTokens.map(String))
+                        : new Set();
+                    if (
+                        expectedSearchTokens.length !== currentSearchTokens.size ||
+                        expectedSearchTokens.some(token => !currentSearchTokens.has(token))
+                    ) {
+                        patch.searchTokens = expectedSearchTokens;
                     }
 
                     if (!Object.keys(patch).length) continue;
@@ -20707,6 +20704,7 @@ async function ensureMealSearchIndexFieldsOnce() {
                 if (ops) await batch.commit();
             } catch (e) {
                 console.warn('ensureMealSearchIndexFieldsOnce foods', e?.code);
+                migrationSucceeded = false;
             }
         }
 
@@ -20720,13 +20718,23 @@ async function ensureMealSearchIndexFieldsOnce() {
                 for (const d of docs) {
                     const data = d.data() || {};
                     const patch = {};
+                    const expectedSearchTokens = buildMealSearchTokens([
+                        data.title,
+                        data.description
+                    ].filter(Boolean).join(' '));
 
                     if (!(typeof data.titleLower === 'string' && data.titleLower.length)) {
                         patch.titleLower = normalizeSearchText(data.title || '');
                     }
 
-                    if (!Array.isArray(data.searchTokens) || !data.searchTokens.length) {
-                        patch.searchTokens = buildMealSearchTokens(data.title || '');
+                    const currentSearchTokens = Array.isArray(data.searchTokens)
+                        ? new Set(data.searchTokens.map(String))
+                        : new Set();
+                    if (
+                        expectedSearchTokens.length !== currentSearchTokens.size ||
+                        expectedSearchTokens.some(token => !currentSearchTokens.has(token))
+                    ) {
+                        patch.searchTokens = expectedSearchTokens;
                     }
 
                     if (data.createdAt === undefined || data.createdAt === null) {
@@ -20753,10 +20761,13 @@ async function ensureMealSearchIndexFieldsOnce() {
                 if (ops) await batch.commit();
             } catch (e) {
                 console.warn('ensureMealSearchIndexFieldsOnce recipes', e?.code);
+                migrationSucceeded = false;
             }
         }
 
-        localStorage.setItem(key, '1');
+        if (migrationSucceeded) {
+            localStorage.setItem(key, '1');
+        }
     } catch (e) {
         console.warn('ensureMealSearchIndexFieldsOnce failed', e);
     }
@@ -20853,50 +20864,53 @@ function mergeSelectedDateMealsIntoHistoryDocs(mealDocs = []) {
     return docs;
 }
 
-async function buildHistoryPreviewFromMealDocs(mealDocs = [], take = 20) {
-    const foodLast = new Map();
-    const foodLastItem = new Map();
-    const recipeLast = new Map();
-    const recipeLastItem = new Map();
-    let seq = 0;
+async function reconcileMealHistoryIndex(foodLast, foodLastItem, recipeLast, recipeLastItem) {
+    const prefix = getMealHistoryIndexPrefix();
+    if (!prefix) return;
+    const validKeys = new Set();
+    const writes = [];
 
-    const getHistoryScore = (item, fallbackSeq) => {
-        const timestamp = Number(item?.addedAt || item?.usedAt || item?.createdAt || 0);
-        return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : fallbackSeq;
-    };
+    for (const [id, lastUsedAt] of foodLast) {
+        const key = `${prefix}food:${id}`;
+        validKeys.add(key);
+        writes.push(setMealIndexedCacheRecord(key, {
+            type: 'food',
+            id,
+            item: { ...(foodLastItem.get(id) || {}) },
+            lastUsedAt
+        }));
+    }
+    for (const [id, lastUsedAt] of recipeLast) {
+        const key = `${prefix}recipe:${id}`;
+        validKeys.add(key);
+        writes.push(setMealIndexedCacheRecord(key, {
+            type: 'recipe',
+            id,
+            item: { ...(recipeLastItem.get(id) || {}) },
+            lastUsedAt
+        }));
+    }
+    for (const key of listMealIndexedCacheKeys(prefix)) {
+        if (!validKeys.has(key)) writes.push(deleteMealIndexedCacheRecord(key));
+    }
+    await Promise.allSettled(writes);
+}
 
-    const rememberLatest = (lastMap, itemMap, id, item, score) => {
-        const prevScore = Number(lastMap.get(id) ?? -Infinity);
-        if (score >= prevScore) {
-            lastMap.set(id, score);
-            itemMap.set(id, item);
-        }
-    };
+async function buildHistoryPreviewFromMealDocs(mealDocs = [], take = 20, options = {}) {
+    const {
+        foodLast,
+        foodLastItem,
+        recipeLast,
+        recipeLastItem
+    } = collectMealHistoryEntries(mealDocs, getMealKeysFromData);
 
-    const dayDocs = (Array.isArray(mealDocs) ? mealDocs : [])
-        .slice()
-        .sort((a, b) => String(a.id).localeCompare(String(b.id)));
-    for (const d of dayDocs) {
-        const data = d.data() || {};
-        const mealKeys = getMealKeysFromData(data);
-        for (const mealId of mealKeys) {
-            const items = data[mealId];
-            if (!Array.isArray(items)) continue;
-            for (const item of items) {
-                if (!item || typeof item !== 'object') continue;
-                const historyScore = getHistoryScore(item, seq);
-                if (item.recipeId || item.isRecipe) {
-                    const rid = String(item.recipeId || '').trim();
-                    if (!rid) continue;
-                    rememberLatest(recipeLast, recipeLastItem, rid, item, historyScore);
-                } else if (item.foodId) {
-                    const fid = String(item.foodId).trim();
-                    if (!fid) continue;
-                    rememberLatest(foodLast, foodLastItem, fid, item, historyScore);
-                }
-                seq += 1;
-            }
-        }
+    if (options.reconcileIndex !== false) {
+        await reconcileMealHistoryIndex(
+            foodLast,
+            foodLastItem,
+            recipeLast,
+            recipeLastItem
+        );
     }
 
     const foodsMap = await getFoodsMap();
@@ -20978,6 +20992,25 @@ async function buildHistoryPreviewFromMealDocs(mealDocs = [], take = 20) {
     return { foods, recipes };
 }
 
+async function getHistoryPreviewFromIndexedCache(take = 20) {
+    await hydrateMealIndexedCache();
+    const prefix = getMealHistoryIndexPrefix();
+    if (!prefix) return null;
+    const records = listMealIndexedCacheKeys(prefix)
+        .map((key) => getMealIndexedCacheRecordSync(key))
+        .filter((record) => record?.id && record?.item)
+        .sort((a, b) => Number(b.lastUsedAt || 0) - Number(a.lastUsedAt || 0));
+    if (!records.length) return null;
+
+    const historyItems = records.map((record) => ({
+        ...record.item,
+        addedAt: Number(record.lastUsedAt || record.item?.addedAt || 0)
+    }));
+    return buildHistoryPreviewFromMealDocs([
+        createMealHistoryDocSnapshot('indexed-history', { meal1: historyItems })
+    ], take, { reconcileIndex: false });
+}
+
 function scheduleMealHistoryLiveRefresh({ cycleRef, cycleKey, libKey, cacheKey, take, sourceSignature }) {
     if (!cycleRef || isOfflineModeActive()) return Promise.resolve(null);
 
@@ -21050,6 +21083,15 @@ async function getHistoryPreview(sortId, take = 20, options = {}) {
     if (historyPreviewCache && historyPreviewCacheKey === cacheKey) {
         refreshInBackground(historyPreviewSourceSignature);
         return historyPreviewCache;
+    }
+
+    const indexedPreview = await getHistoryPreviewFromIndexedCache(take);
+    if (indexedPreview) {
+        historyPreviewCache = indexedPreview;
+        historyPreviewCacheKey = cacheKey;
+        historyPreviewSourceSignature = '';
+        refreshInBackground('');
+        return indexedPreview;
     }
 
     let mealDocsSnap;

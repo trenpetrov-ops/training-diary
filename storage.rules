@@ -1,15 +1,80 @@
 rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
+    function isOwner(userId) {
+      return request.auth != null && request.auth.uid == userId;
+    }
+
+    function isActiveLinkedTrainer(userId) {
+      return request.auth != null
+        && firestore.exists(
+          /databases/(default)/documents/artifacts/training-diary-51f0f/users/$(userId)/linkedTrainers/$(request.auth.uid)
+        )
+        && firestore.get(
+          /databases/(default)/documents/artifacts/training-diary-51f0f/users/$(userId)/linkedTrainers/$(request.auth.uid)
+        ).data.active == true;
+    }
+
+    function linkedTrainerAccessData(userId) {
+      return firestore.get(
+        /databases/(default)/documents/artifacts/training-diary-51f0f/users/$(userId)/linkedTrainers/$(request.auth.uid)
+      ).data;
+    }
+
+    function trainerCanAccessCycleMedia(userId, cycleId) {
+      return isActiveLinkedTrainer(userId)
+        && cycleId is string
+        && cycleId.size() > 0
+        && (
+          linkedTrainerAccessData(userId).fullCycleAccess == true
+          || (
+            linkedTrainerAccessData(userId).allowedCycleIds is list
+            && cycleId in linkedTrainerAccessData(userId).allowedCycleIds
+          )
+        );
+    }
+
+    function trainerCanReadLegacyOwnUpload(userId) {
+      return isActiveLinkedTrainer(userId)
+        && resource.metadata.keys().hasAny(['uploaderUid'])
+        && resource.metadata.uploaderUid == request.auth.uid;
+    }
+
+    function trainerCanReadStoredMedia(userId) {
+      return (
+          resource.metadata.keys().hasAny(['cycleId'])
+          && trainerCanAccessCycleMedia(userId, resource.metadata.cycleId)
+        )
+        || trainerCanReadLegacyOwnUpload(userId);
+    }
+
+    function trainerCanWriteRequestedMedia(userId) {
+      return request.resource.metadata.keys().hasAny(['cycleId'])
+        && trainerCanAccessCycleMedia(userId, request.resource.metadata.cycleId);
+    }
+
     // Каждый авторизованный пользователь работает только со своей папкой users/{его uid}/...
     match /users/{userId}/{allPaths=**} {
-      allow read: if request.auth != null;
+      allow read: if isOwner(userId) || trainerCanReadStoredMedia(userId);
 
-      allow create, update: if request.auth != null
-        && request.auth.uid == userId
-        && request.resource.size <= 104857600;
+      allow create: if (isOwner(userId) || trainerCanWriteRequestedMedia(userId))
+        && request.resource.size <= 31457280
+        && (
+          request.resource.contentType.matches('image/.*')
+          || request.resource.contentType.matches('video/.*')
+        );
 
-      allow delete: if request.auth != null && request.auth.uid == userId;
+      allow update: if (isOwner(userId) || (
+          trainerCanReadStoredMedia(userId)
+          && trainerCanWriteRequestedMedia(userId)
+        ))
+        && request.resource.size <= 31457280
+        && (
+          request.resource.contentType.matches('image/.*')
+          || request.resource.contentType.matches('video/.*')
+        );
+
+      allow delete: if isOwner(userId) || trainerCanReadStoredMedia(userId);
     }
 
     match /{allPaths=**} {

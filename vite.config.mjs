@@ -18,7 +18,16 @@ export default defineConfig({
         target: 'es2020',
         cssMinify: false,
         rollupOptions: {
-            input: resolve(process.cwd(), 'index.html')
+            input: resolve(process.cwd(), 'index.html'),
+            output: {
+                manualChunks(id) {
+                    const normalizedId = id.replace(/\\/g, '/');
+                    if (normalizedId.includes('/node_modules/firebase/')) return 'vendor-firebase';
+                    if (normalizedId.includes('/node_modules/@capacitor')) return 'vendor-capacitor';
+                    if (normalizedId.includes('/node_modules/lottie-web/')) return 'vendor-lottie';
+                    return undefined;
+                }
+            }
         }
     }
 });

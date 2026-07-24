@@ -4,23 +4,14 @@ import "@fontsource/inter/400.css";
 import "@fontsource/inter/500.css";
 import "@fontsource/inter/600.css";
 import "@fontsource/inter/700.css";
-import { renderMealPage } from './pages/meal.js';
-import { renderReportsPage } from './pages/reports.js';
-import { renderProfilePage } from './pages/profile.js';
-import { renderSupportPage } from './pages/support.js';
-import { renderAccountSecurityPage } from './pages/account-security.js';
-import { renderSupplementsPage } from './pages/supplement.js';
-import { cleanupSupplementTransientUi } from './pages/supplement.js';
-import { openPdfDateModal } from './pages/supplement.js';
-import { closeSupplementDayDetailsPage } from './pages/supplement.js';
-import { isSupplementsTableViewActive } from './pages/supplement.js';
-
-import { openMealsPdfModal } from './pages/meal.js';
-import { generateMealsPdf } from './pages/meal.js';
-import { renderMealsReportPage } from './pages/meal.js';
-import { destroyMealShellState, primeMealCycleLocalCacheFromDocs, resetMealsState } from './pages/meal.js';
+import {
+    cleanupSupplementTransientUi,
+    isSupplementsTableViewActive,
+    preservePendingSupplementTableChanges
+} from './ui/supplement-page-bridge.js';
 
 import { resolveSwipePanAxis } from './gestures.js';
+import { deriveAppViewPolicy } from './ui/app-view-policy.js';
 import {
     attachSwipeRow,
     closeSwipeRowVisual,
@@ -28,14 +19,247 @@ import {
     SWIPE_SPRING_MS
 } from './swipe-engine.js';
 
-import { renderCycleReportPage } from './pages/supplement.js';
-import { resetSupplementsListener } from './pages/supplement.js';
-import { getSupplementPlanSnapshotSignature } from './pages/supplement.js';
-import { sanitizeSupplementPlan } from './pages/supplement.js';
+let mealPageModule = null;
+let mealPageModulePromise = null;
+let reportsPageModule = null;
+let reportsPageModulePromise = null;
+let supplementPageModule = null;
+let supplementPageModulePromise = null;
+let profilePageModulePromise = null;
+let syncHistoryPageModulePromise = null;
+let supportPageModulePromise = null;
+let accountSecurityPageModulePromise = null;
+const lazyPageRenderTokens = new Map();
+const deferredFullRenderTokens = new Map();
+
+function loadMealPageModule() {
+    if (mealPageModule) return Promise.resolve(mealPageModule);
+    if (!mealPageModulePromise) {
+        mealPageModulePromise = import('./pages/meal.js')
+            .then((module) => {
+                mealPageModule = module;
+                return module;
+            })
+            .catch((error) => {
+                mealPageModulePromise = null;
+                throw error;
+            });
+    }
+    return mealPageModulePromise;
+}
+
+function loadReportsPageModule() {
+    if (reportsPageModule) return Promise.resolve(reportsPageModule);
+    if (!reportsPageModulePromise) {
+        reportsPageModulePromise = import('./pages/reports.js')
+            .then((module) => {
+                reportsPageModule = module;
+                return module;
+            })
+            .catch((error) => {
+                reportsPageModulePromise = null;
+                throw error;
+            });
+    }
+    return reportsPageModulePromise;
+}
+
+function loadSupplementPageModule() {
+    if (supplementPageModule) return Promise.resolve(supplementPageModule);
+    if (!supplementPageModulePromise) {
+        supplementPageModulePromise = import('./pages/supplement.js')
+            .then((module) => {
+                supplementPageModule = module;
+                return module;
+            })
+            .catch((error) => {
+                supplementPageModulePromise = null;
+                throw error;
+            });
+    }
+    return supplementPageModulePromise;
+}
+
+function prefetchAppPageModule(pageName) {
+    if (pageName === 'meal') return loadMealPageModule();
+    if (pageName === 'reports') return loadReportsPageModule();
+    if (pageName === 'supplements') return loadSupplementPageModule();
+    return Promise.resolve(null);
+}
+
+window.prefetchAppPageModule = (pageName) => {
+    return prefetchAppPageModule(pageName).catch((error) => {
+        console.warn(`[lazy-page] ${pageName} prefetch failed:`, error);
+        throw error;
+    });
+};
+
+function deferFullRenderUntilPageModuleReady(pageKey, loader) {
+    const token = Symbol(pageKey);
+    deferredFullRenderTokens.set(pageKey, token);
+    void loader()
+        .then(() => {
+            if (
+                deferredFullRenderTokens.get(pageKey) === token
+                && state.currentPage === pageKey
+            ) {
+                render();
+            }
+        })
+        .catch((error) => {
+            console.error(`[lazy-page] ${pageKey} preload failed:`, error);
+            if (state.currentPage === pageKey) {
+                showToast('РќРµ СѓРґР°Р»РѕСЃСЊ РѕС‚РєСЂС‹С‚СЊ СЃС‚СЂР°РЅРёС†Сѓ. РџРѕРїСЂРѕР±СѓР№С‚Рµ РµС‰С‘ СЂР°Р·.');
+            }
+        });
+}
+
+function renderLazyPage(loader, exportName, expectedPage) {
+    const renderToken = Symbol(expectedPage);
+    lazyPageRenderTokens.set(expectedPage, renderToken);
+    return loader()
+        .then((module) => {
+            if (
+                state.currentPage !== expectedPage
+                || lazyPageRenderTokens.get(expectedPage) !== renderToken
+            ) {
+                return;
+            }
+            const renderPage = module?.[exportName];
+            if (typeof renderPage !== 'function') {
+                throw new Error(`Page renderer "${exportName}" is unavailable`);
+            }
+            return renderPage();
+        })
+        .catch((error) => {
+            console.error(`[lazy-page] ${expectedPage} failed:`, error);
+            if (state.currentPage === expectedPage) {
+                showToast('Не удалось открыть страницу. Попробуйте ещё раз.');
+            }
+        });
+}
+
+function renderMealPage() {
+    return renderLazyPage(loadMealPageModule, 'renderMealPage', 'meal');
+}
+
+function renderReportsPage() {
+    return renderLazyPage(loadReportsPageModule, 'renderReportsPage', 'reports');
+}
+
+function renderSupplementsPage() {
+    return renderLazyPage(loadSupplementPageModule, 'renderSupplementsPage', 'supplements');
+}
+
+function renderCycleReportPage(htmlContent) {
+    return loadSupplementPageModule()
+        .then((module) => {
+            if (state.currentPage === 'cycleReport') {
+                return module.renderCycleReportPage?.(htmlContent);
+            }
+        })
+        .catch((error) => {
+            console.error('[supplements] render cycle report failed:', error);
+            if (state.currentPage === 'cycleReport') {
+                showToast('РќРµ СѓРґР°Р»РѕСЃСЊ РѕС‚РєСЂС‹С‚СЊ РѕС‚С‡С‘С‚.');
+            }
+        });
+}
+
+function openPdfDateModal(cycle) {
+    void loadSupplementPageModule()
+        .then((module) => module.openPdfDateModal?.(cycle))
+        .catch((error) => {
+            console.error('[supplements] open PDF modal failed:', error);
+            showToast('РќРµ СѓРґР°Р»РѕСЃСЊ РѕС‚РєСЂС‹С‚СЊ С„РѕСЂРјРёСЂРѕРІР°РЅРёРµ РѕС‚С‡С‘С‚Р°.');
+        });
+}
+
+function closeSupplementDayDetailsPage() {
+    if (supplementPageModule?.closeSupplementDayDetailsPage) {
+        return supplementPageModule.closeSupplementDayDetailsPage();
+    }
+    void loadSupplementPageModule()
+        .then((module) => module.closeSupplementDayDetailsPage?.())
+        .catch((error) => console.error('[supplements] close day details failed:', error));
+}
+
+function renderProfilePage() {
+    if (!profilePageModulePromise) {
+        profilePageModulePromise = import('./pages/profile.js');
+    }
+    return renderLazyPage(() => profilePageModulePromise, 'renderProfilePage', 'profile');
+}
+
+function renderSyncHistoryPage() {
+    if (!syncHistoryPageModulePromise) {
+        syncHistoryPageModulePromise = import('./pages/sync-history.js');
+    }
+    return renderLazyPage(
+        () => syncHistoryPageModulePromise,
+        'renderSyncHistoryPage',
+        'syncHistory'
+    );
+}
+
+function renderSupportPage() {
+    if (!supportPageModulePromise) {
+        supportPageModulePromise = import('./pages/support.js');
+    }
+    return renderLazyPage(() => supportPageModulePromise, 'renderSupportPage', 'support');
+}
+
+function renderAccountSecurityPage() {
+    if (!accountSecurityPageModulePromise) {
+        accountSecurityPageModulePromise = import('./pages/account-security.js');
+    }
+    return renderLazyPage(() => accountSecurityPageModulePromise, 'renderAccountSecurityPage', 'accountSecurity');
+}
+
+function resetMealsState() {
+    mealPageModule?.resetMealsState?.();
+}
+
+function destroyMealShellState() {
+    mealPageModule?.destroyMealShellState?.();
+}
+
+async function clearMealCycleIndexedCache(cycleId) {
+    const module = await loadMealPageModule();
+    return module.clearMealCycleIndexedCache?.(cycleId);
+}
+
+async function primeMealCycleLocalCacheFromDocs(mealDocs, options) {
+    const module = await loadMealPageModule();
+    return module.primeMealCycleLocalCacheFromDocs?.(mealDocs, options);
+}
+
+function openMealsPdfModal(cycle) {
+    void loadMealPageModule()
+        .then((module) => module.openMealsPdfModal?.(cycle))
+        .catch((error) => {
+            console.error('[meal] open PDF modal failed:', error);
+            showToast('Не удалось открыть формирование отчёта.');
+        });
+}
+
+function renderMealsReportPage(htmlContent) {
+    void loadMealPageModule()
+        .then((module) => {
+            if (state.currentPage === 'mealsReport') {
+                module.renderMealsReportPage?.(htmlContent);
+            }
+        })
+        .catch((error) => {
+            console.error('[meal] render report failed:', error);
+            showToast('Не удалось открыть отчёт.');
+        });
+}
 import { attachMonthCarouselSwipe } from './calendar-month-carousel.js';
 import {
     initBottomNav,
     syncBottomNavAfterRender,
+    syncBottomNavSyncDiagnostics,
     syncBottomNavTrialCountdown,
     setBottomNavLayoutFromAppVisibility,
     syncSupplementsBottomNavBadge,
@@ -81,6 +305,7 @@ import {
     where,
     runTransaction,
     serverTimestamp,
+    waitForPendingWrites,
     writeBatch,
     arrayUnion
 } from "./offline/firestore-ops.js";
@@ -94,7 +319,7 @@ import {
     deleteObject
 } from "firebase/storage";
 import { initNetworkMonitoring, getNetworkStatusSnapshot, subscribeNetworkStatus, isNetworkOffline } from './offline/network-status.js';
-import { describeSyncStatus, getSyncStatusSnapshot, subscribeSyncStatus } from './offline/sync-status.js';
+import { getSyncStatusSnapshot, subscribeSyncStatus } from './offline/sync-status.js';
 import {
     cacheMediaBlobForUrl,
     cacheRemoteMediaUrl,
@@ -107,12 +332,15 @@ import {
 import {
     attachPendingMediaTarget,
     deletePendingMediaUpload,
+    getPendingMediaRecord,
     getPendingMediaObjectUrl,
     getPendingMediaObjectUrlSync,
     isPendingMediaUrl as isPendingMediaUrlFromQueue,
     listPendingMediaUploads,
     queuePendingMediaFile,
+    recoverInterruptedPendingMediaUploads,
     releasePendingMediaObjectUrls,
+    subscribePendingMediaQueue,
     updatePendingMediaState
 } from './offline/pending-media-queue.js';
 import {
@@ -124,8 +352,26 @@ import {
 import { createClient, deleteClient, updateClient } from './offline/repositories/clients-repository.js';
 import { createCycle, deleteCycle, updateCycle } from './offline/repositories/cycles-repository.js';
 import { createSupportTicket } from './offline/repositories/support-repository.js';
+import {
+    clearDurableMutationQueueSession,
+    flushDurableFirestoreMutations,
+    listPendingDurableFirestoreMutations,
+    replayDurableFirestoreMutations,
+    retryDurableFirestoreMutation,
+    subscribeDurableMutationQueue
+} from './offline/durable-mutation-queue.js';
+import { buildSyncDiagnosticsSnapshot } from './offline/sync-diagnostics.js';
+import {
+    createSyncJournalId,
+    getMediaSyncTitle,
+    upsertSyncJournalEntry
+} from './offline/sync-journal.js';
 import { openImageMediaPicker } from './media-picker.js';
-import { applySupplementIntakeOverlay } from './offline/repositories/supplements-repository.js';
+import {
+    applySupplementDoseEditsOverlay,
+    applySupplementIntakeOverlay,
+    resolveLatestSupplementStructurePlan
+} from './offline/repositories/supplements-repository.js';
 import {
     createJournalRecord,
     deleteJournalRecord,
@@ -446,9 +692,13 @@ let codeLookupTimestamps = [];
 // 🔥 ДОБАВЛЕНО: Слушатели для БАДОВ и ОТЧЕТОВ
 let supplementsUnsubscribe = () => {};
 let reportsUnsubscribe = () => {};
+let supplementListenerGeneration = 0;
 let networkMonitoringCleanup = () => {};
 let syncStatusUnsubscribe = () => {};
 let networkStatusUnsubscribe = () => {};
+let durableMutationQueueUnsubscribe = () => {};
+let pendingMediaQueueUnsubscribe = () => {};
+let syncDiagnosticsRefreshTimer = 0;
 let authSessionUnsubscribe = () => {};
 let exclusiveSessionMeta = null;
 let exclusiveSessionClaimPromise = null;
@@ -461,6 +711,7 @@ let exclusiveSessionWriteLockState = null;
 let exclusiveSessionReadOnlyOverlay = null;
 let pendingExclusiveSessionLoginAttempt = null;
 let pendingMediaUploadFlushPromise = null;
+let activeDirectMediaUploads = 0;
 let pendingStorageDeleteFlushPromise = null;
 const cyclePreloadInFlight = new Map();
 const cyclePreloadCompletedAt = new Map();
@@ -507,7 +758,11 @@ let state = {
 
     // БАДы (План приема)
     supplementPlan: null, // Будет содержать текущий план для selectedCycleId
+    supplementPlanBase: null,
+    supplementDoseEdits: {},
     supplementIntake: {},
+    isSupplementPlanLoading: false,
+    supplementPlanLoadError: '',
 
     // Отчеты
     reports: [],
@@ -562,6 +817,7 @@ let state = {
     accountSecurityOriginPage: null,
     networkStatus: getNetworkStatusSnapshot(),
     syncStatus: getSyncStatusSnapshot(),
+    syncDiagnostics: buildSyncDiagnosticsSnapshot(),
     appleHealthSyncReturn: initialAppleHealthSyncReturn,
     appleHealthSyncToastShown: false,
 
@@ -618,74 +874,50 @@ function getOfflineMediaQueuedMessage() {
     return 'Фото сохранено на устройстве и будет загружено, когда появится интернет.';
 }
 
-function shouldShowSyncStatusPill(snapshot = getAppSyncStatus()) {
-    return snapshot.status !== 'synced';
-}
-
-function getSyncStatusPillLabel(snapshot = getAppSyncStatus()) {
-    switch (snapshot.status) {
-        case 'offline-pending':
-            return 'Ждёт сети';
-        case 'offline':
-            return 'Офлайн';
-        case 'syncing':
-            return 'Сохраняю…';
-        case 'error':
-        case 'offline-error':
-            return 'Не сохранено';
-        default:
-            return 'Сохранено';
-    }
-}
-
-function getSyncStatusPillTitle(snapshot = getAppSyncStatus()) {
-    const base = describeSyncStatus(snapshot);
-    if (snapshot.pendingWrites > 0) {
-        const count = snapshot.pendingWrites;
-        const noun = pluralizeRussianUnit(count, 'изменение', 'изменения', 'изменений');
-        return `${base}. В очереди ${count} ${noun}.`;
-    }
-    return base;
-}
-
 function syncTopBarSyncStatusIndicator() {
-    const host = document.body;
-    if (!host) return;
+    document.querySelector('.top-bar-sync-status')?.remove();
+}
 
-    let pill = host.querySelector('.top-bar-sync-status');
-    const snapshot = getAppSyncStatus();
-    const shouldShow = shouldShowSyncStatusPill(snapshot)
-        && Boolean(userId)
-        && state.currentMode !== null
-        && state.currentPage !== 'auth'
-        && state.currentPage !== 'modeSelect';
+async function refreshAppSyncDiagnostics() {
+    const ownerUid = String(getCurrentAuthUid() || '').trim();
+    const [dataRecords, mediaRecords] = ownerUid
+        ? await Promise.all([
+            listPendingDurableFirestoreMutations({ ownerUid }),
+            listPendingMediaUploads({ ownerUid })
+        ])
+        : [[], []];
 
-    if (!shouldShow) {
-        pill?.remove();
-        return;
+    state.syncDiagnostics = buildSyncDiagnosticsSnapshot({
+        online: getAppNetworkStatus().online !== false,
+        firestore: getAppSyncStatus(),
+        directMediaUploadCount: activeDirectMediaUploads,
+        dataRecords,
+        mediaRecords
+    });
+    syncBottomNavSyncDiagnostics(state.syncDiagnostics);
+    window.dispatchEvent(new CustomEvent('training-diary:sync-diagnostics', {
+        detail: state.syncDiagnostics
+    }));
+    return state.syncDiagnostics;
+}
+
+function scheduleAppSyncDiagnosticsRefresh(delayMs = 20) {
+    if (syncDiagnosticsRefreshTimer) {
+        window.clearTimeout(syncDiagnosticsRefreshTimer);
     }
-
-    if (!pill) {
-        pill = document.createElement('button');
-        pill.type = 'button';
-        pill.className = 'top-bar-sync-status';
-        pill.addEventListener('click', () => {
-            const current = getAppSyncStatus();
-            showToast(getSyncStatusPillTitle(current));
+    syncDiagnosticsRefreshTimer = window.setTimeout(() => {
+        syncDiagnosticsRefreshTimer = 0;
+        void refreshAppSyncDiagnostics().catch((error) => {
+            console.warn('[sync-diagnostics] refresh failed:', error);
         });
-        host.appendChild(pill);
-    }
-
-    pill.className = `top-bar-sync-status top-bar-sync-status--${snapshot.status}`;
-    pill.textContent = getSyncStatusPillLabel(snapshot);
-    pill.title = getSyncStatusPillTitle(snapshot);
-    pill.setAttribute('aria-label', pill.title);
+    }, Math.max(0, Number(delayMs) || 0));
 }
 
 function applyAppConnectivityState({ rerender = false } = {}) {
     state.networkStatus = getNetworkStatusSnapshot();
     state.syncStatus = getSyncStatusSnapshot();
     syncTopBarSyncStatusIndicator();
+    scheduleAppSyncDiagnosticsRefresh();
     if (rerender) render();
 }
 
@@ -847,7 +1079,6 @@ function isCycleContextReady() {
 }
 
 function resetCycleScopedState() {
-    resetSupplementsListener();
     resetMealsState();
     destroyMealShellState();
 
@@ -862,7 +1093,11 @@ function resetCycleScopedState() {
     state.openSide = null;
 
     state.supplementPlan = null;
+    state.supplementPlanBase = null;
+    state.supplementDoseEdits = {};
     state.supplementIntake = {};
+    state.isSupplementPlanLoading = false;
+    state.supplementPlanLoadError = '';
     state._supplementSubscribed = false;
     syncSupplementsBottomNavBadge(null);
 
@@ -1334,17 +1569,23 @@ function getClientsCollection() {
 
 // 🔥 ДОБАВЛЕНО: Коллекция для планов БАДов
 export function getCycleDocRef() {
-    if (!state.selectedCycleId) return null;
+    return getCycleDocRefForCycleId(state.selectedCycleId);
+}
+
+export function getCycleDocRefForCycleId(cycleId) {
+    const normalizedCycleId = String(cycleId || '').trim();
+    if (!normalizedCycleId) return null;
 
     if (state.currentMode === 'own') {
-        return doc(db, `artifacts/${appId}/users/${userId}/cycles/${state.selectedCycleId}`);
+        return doc(db, `artifacts/${appId}/users/${userId}/cycles/${normalizedCycleId}`);
     }
     if (state.currentMode === 'personal' && state.selectedClientId) {
         const linked = getActiveLinkedClientUid();
-        if (linked && selectedCycleUsesClientCanonical()) {
-            return doc(db, `artifacts/${appId}/users/${linked}/cycles/${state.selectedCycleId}`);
+        const cycle = state.cycles?.find((item) => item.id === normalizedCycleId);
+        if (linked && cycle?._firesAtClient) {
+            return doc(db, `artifacts/${appId}/users/${linked}/cycles/${normalizedCycleId}`);
         }
-        return doc(db, `artifacts/${appId}/users/${userId}/clients/${state.selectedClientId}/cycles/${state.selectedCycleId}`);
+        return doc(db, `artifacts/${appId}/users/${userId}/clients/${state.selectedClientId}/cycles/${normalizedCycleId}`);
     }
 
     return null;
@@ -1519,6 +1760,15 @@ export function resolveServerApiUrl(path = '') {
     }
 
     return new URL(normalizedPath, hostingOrigin).toString();
+}
+
+export async function getAuthenticatedApiHeaders(extraHeaders = {}) {
+    const token = await auth.currentUser?.getIdToken();
+    if (!token) throw new Error('authenticated_api_user_required');
+    return {
+        ...extraHeaders,
+        authorization: `Bearer ${token}`
+    };
 }
 
 export function isStandalonePwaDisplayMode() {
@@ -2082,6 +2332,7 @@ function completeExclusiveSessionForcedSignOutUi(message) {
     clearExclusiveSessionReadOnly();
 
     userId = null;
+    clearDurableMutationQueueSession();
     pendingExclusiveSessionLoginAttempt = null;
     state.currentMode = null;
     state.selectedClientId = null;
@@ -2103,7 +2354,39 @@ function completeExclusiveSessionForcedSignOutUi(message) {
     }
 }
 
+async function waitForPendingFirestoreWritesWithTimeout(timeoutMs = 1800) {
+    await flushDurableFirestoreMutations({
+        firestore: db,
+        ownerUid: getCurrentAuthUid(),
+        timeoutMs: Math.min(700, Math.max(250, Number(timeoutMs) || 1800))
+    }).catch((error) => {
+        console.warn('[durable-mutations] pre-sign-out flush failed:', error);
+    });
+
+    if (getAppNetworkStatus().online === false || !getAppSyncStatus().hasPendingWrites) {
+        return true;
+    }
+
+    let timedOut = false;
+    const timeout = new Promise((resolve) => {
+        window.setTimeout(() => {
+            timedOut = true;
+            resolve(null);
+        }, Math.max(250, Number(timeoutMs) || 1800));
+    });
+    const pendingWritesTask = waitForPendingWrites(db).catch((error) => {
+        console.warn('[session] pending writes flush before signOut failed:', error);
+        return null;
+    });
+    await Promise.race([pendingWritesTask, timeout]);
+    if (timedOut) {
+        console.warn('[session] pending writes flush timed out before signOut');
+    }
+    return !timedOut;
+}
+
 async function signOutForExclusiveSessionWithTimeout(timeoutMs = 1600) {
+    await waitForPendingFirestoreWritesWithTimeout();
     let timedOut = false;
     const timeout = new Promise((resolve) => {
         window.setTimeout(() => {
@@ -2276,6 +2559,7 @@ async function releaseExclusiveSessionClaim(user = auth.currentUser) {
 }
 
 async function performExplicitSignOut(successMessage = 'Вы вышли из системы.') {
+    await waitForPendingFirestoreWritesWithTimeout();
     try {
         await releaseExclusiveSessionClaim(auth.currentUser);
     } catch (error) {
@@ -2821,7 +3105,6 @@ function syncSelectedCycleAfterVisibilityChange() {
 }
 
 function resetCycleDerivedStateForSwitch() {
-    resetSupplementsListener();
     resetMealsState();
     destroyMealShellState();
 
@@ -2834,7 +3117,11 @@ function resetCycleDerivedStateForSwitch() {
     state.openSide = null;
 
     state.supplementPlan = null;
+    state.supplementPlanBase = null;
+    state.supplementDoseEdits = {};
     state.supplementIntake = {};
+    state.isSupplementPlanLoading = true;
+    state.supplementPlanLoadError = '';
     state._supplementSubscribed = false;
     syncSupplementsBottomNavBadge(null);
 
@@ -3855,11 +4142,18 @@ export async function saveCabinetUserProfile(fields) {
         };
 
         try {
-            void updateDoc(profileRef, {
-                ...normalizedFields,
-                updatedAt: serverTimestamp()
-            }).catch((error) => {
-                console.error('[profile-save] background update failed:', error);
+            await scheduleDurableFirestoreMutation({
+                key: `firestore:${profileRef.path}`,
+                firestore: db,
+                operation: 'update',
+                path: profileRef.path,
+                data: {
+                    ...normalizedFields,
+                    updatedAt: serverTimestamp()
+                },
+                onError: (error) => {
+                    console.error('[profile-save] background update failed:', error);
+                }
             });
         } catch (error) {
             state.userProfile = previousProfile;
@@ -3882,11 +4176,18 @@ export async function saveCabinetUserProfile(fields) {
             ...normalizedFields
         };
 
-        void updateDoc(profileRef, {
-            ...normalizedFields,
-            updatedAt: serverTimestamp()
-        }).catch((error) => {
-            console.error('[profile-save] background update failed:', error);
+        await scheduleDurableFirestoreMutation({
+            key: `firestore:${profileRef.path}`,
+            firestore: db,
+            operation: 'update',
+            path: profileRef.path,
+            data: {
+                ...normalizedFields,
+                updatedAt: serverTimestamp()
+            },
+            onError: (error) => {
+                console.error('[profile-save] background update failed:', error);
+            }
         });
 
         return { publicCode: existing.publicCode, wasNewCode: false };
@@ -4509,6 +4810,7 @@ function openCycleMenuModal(cycle) {
             });
             state.cycles = (Array.isArray(state.cycles) ? state.cycles : [])
                 .filter((item) => item.id !== cycle.id);
+            void clearMealCycleIndexedCache(cycle.id);
 
             if (state.selectedCycleId === cycle.id) {
                 persistLastSelectedCycleId('');
@@ -5848,6 +6150,11 @@ export function applyOfflineMediaSource(element, url, type = 'photo') {
     if (!normalized) return;
     element.dataset.offlineMediaUrl = normalized;
     element.dataset.offlineMediaType = type || 'photo';
+    if (isPendingMediaUrl(normalized)) {
+        window.setTimeout(() => {
+            void syncPendingMediaRetryUiForElement(element, normalized);
+        }, 0);
+    }
 
     const token = {};
     offlineMediaSourceBindings.set(element, token);
@@ -5901,6 +6208,118 @@ export function applyOfflineMediaSource(element, url, type = 'photo') {
     }
 
     void resolveOfflineMediaDisplayUrl(normalized).then(assignSource).catch(() => {});
+}
+
+const pendingMediaRetryUiTimers = new Map();
+
+function removePendingMediaRetryUi(host, pendingUrl = '') {
+    if (!(host instanceof HTMLElement)) return;
+    const currentUrl = String(host.dataset.pendingMediaRetryUrl || '').trim();
+    if (pendingUrl && currentUrl && currentUrl !== pendingUrl) return;
+    host.querySelector(':scope > .pending-media-retry-btn')?.remove();
+    host.classList.remove('pending-media-retry-host');
+    delete host.dataset.pendingMediaRetryUrl;
+}
+
+function ensurePendingMediaRetryButton(host, pendingUrl) {
+    if (!(host instanceof HTMLElement)) return null;
+    host.classList.add('pending-media-retry-host');
+    host.dataset.pendingMediaRetryUrl = pendingUrl;
+
+    let button = host.querySelector(':scope > .pending-media-retry-btn');
+    if (!button) {
+        button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'pending-media-retry-btn';
+        button.setAttribute('aria-label', 'Повторить загрузку фото');
+        button.innerHTML = `
+            <svg class="pending-media-retry-btn__icon" xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="currentColor" d="M12 4a8 8 0 0 1 7.45 5.08l-1.86.74A6 6 0 0 0 6.3 8H9v2H3V4h2v2.35A7.96 7.96 0 0 1 12 4m9 10v6h-2v-2.35A7.96 7.96 0 0 1 12 20a8 8 0 0 1-7.45-5.08l1.86-.74A6 6 0 0 0 17.7 16H15v-2z"/>
+            </svg>
+            <span class="media-upload-loader pending-media-retry-btn__loader" aria-hidden="true"></span>
+        `;
+        button.addEventListener('click', async (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            const url = String(host.dataset.pendingMediaRetryUrl || '').trim();
+            if (!url || button.classList.contains('is-uploading')) return;
+            button.classList.add('is-uploading');
+            try {
+                await retryPendingMediaUploadByUrl(url);
+            } finally {
+                schedulePendingMediaRetryUiRefresh(url);
+            }
+        });
+        host.appendChild(button);
+    }
+    return button;
+}
+
+function getPendingMediaRetryHost(element) {
+    const parent = element?.parentElement;
+    if (!(parent instanceof HTMLElement)) return null;
+    if (
+        parent.classList.contains('pending-media-retry-element-host')
+        || parent.matches('button, .media-item, .photo-preview-item, .exercise-title-photo')
+    ) {
+        return parent;
+    }
+
+    const wrapper = document.createElement('span');
+    wrapper.className = 'pending-media-retry-element-host';
+    parent.insertBefore(wrapper, element);
+    wrapper.appendChild(element);
+    return wrapper;
+}
+
+async function syncPendingMediaRetryUiForElement(element, pendingUrl) {
+    if (!(element instanceof HTMLElement) || !element.isConnected) return;
+    const host = getPendingMediaRetryHost(element);
+    if (!(host instanceof HTMLElement)) return;
+
+    const record = await getPendingMediaRecord(pendingUrl).catch(() => null);
+    if (!record) {
+        removePendingMediaRetryUi(host, pendingUrl);
+        return;
+    }
+
+    const isUploading = record.status === 'uploading';
+    const hasError = Boolean(String(record.lastError || '').trim());
+    if (!isUploading && !hasError) {
+        removePendingMediaRetryUi(host, pendingUrl);
+        return;
+    }
+
+    const button = ensurePendingMediaRetryButton(host, pendingUrl);
+    button?.classList.toggle('is-uploading', isUploading);
+    if (button) {
+        button.disabled = isUploading;
+        button.setAttribute(
+            'aria-label',
+            isUploading ? 'Фото загружается' : 'Повторить загрузку фото'
+        );
+    }
+}
+
+function refreshPendingMediaRetryUi(pendingUrl) {
+    const normalized = String(pendingUrl || '').trim();
+    if (!normalized) return;
+    document.querySelectorAll('[data-offline-media-url]').forEach((element) => {
+        if (String(element.dataset.offlineMediaUrl || '').trim() !== normalized) return;
+        void syncPendingMediaRetryUiForElement(element, normalized);
+    });
+}
+
+function schedulePendingMediaRetryUiRefresh(pendingUrl, delayMs = 20) {
+    const normalized = String(pendingUrl || '').trim();
+    if (!normalized) return;
+    const currentTimer = pendingMediaRetryUiTimers.get(normalized);
+    if (currentTimer) window.clearTimeout(currentTimer);
+    const timer = window.setTimeout(() => {
+        pendingMediaRetryUiTimers.delete(normalized);
+        refreshPendingMediaRetryUi(normalized);
+    }, Math.max(0, Number(delayMs) || 0));
+    pendingMediaRetryUiTimers.set(normalized, timer);
 }
 
 export function applyOfflineMediaBackground(element, url) {
@@ -6181,8 +6600,14 @@ export async function uploadUserMediaFileWithProgress(file, folder = 'uploads', 
     const safeName = rawName.replace(/[^\w.\-+()]/g, '_').slice(0, 180);
     const fullPath = `users/${uid}/${safeFolder}/${Date.now()}_${safeName}`;
     const storageRef = ref(storage, fullPath);
+    const cycleId = folder === 'support' ? '' : String(state.selectedCycleId || '').trim();
     const task = uploadBytesResumable(storageRef, preparedFile, {
-        contentType: preparedFile.type || file.type || 'application/octet-stream'
+        contentType: preparedFile.type || file.type || 'application/octet-stream',
+        customMetadata: {
+            uploaderUid: uid,
+            ownerUid: uid,
+            ...(cycleId ? { cycleId } : {})
+        }
     });
 
     return new Promise((resolve, reject) => {
@@ -6217,17 +6642,37 @@ export async function uploadUserMediaFileWithProgress(file, folder = 'uploads', 
 }
 
 /** Удаление файла из Firebase Storage по HTTPS download URL (наш bucket). Облако Cloudinary / чужие URL пропускаются. */
-async function uploadPreparedUserMediaFileToStorage(preparedFile, originalFile, folder = 'uploads', onProgress) {
+async function uploadPreparedUserMediaFileToStorage(preparedFile, originalFile, folder = 'uploads', onProgress, options = {}) {
     const uid = getCurrentAuthUid();
     if (!uid) throw new Error('media_upload_auth_required');
+    const linkedClientUid = folder !== 'support'
+        && state.currentMode === 'personal'
+        && selectedCycleUsesClientCanonical()
+        ? getActiveLinkedClientUid()
+        : '';
+    const storageOwnerUid = String(options.storageOwnerUid || linkedClientUid || uid).trim();
+    const storageCycleId = folder === 'support'
+        ? ''
+        : String(options.storageCycleId || state.selectedCycleId || '').trim();
 
     const safeFolder = String(folder || 'uploads').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'uploads';
     const rawName = preparedFile.name || originalFile?.name || 'file';
     const safeName = rawName.replace(/[^\w.\-+()]/g, '_').slice(0, 180);
-    const fullPath = `users/${uid}/${safeFolder}/${Date.now()}_${safeName}`;
+    const stableObjectId = String(options.objectId || '')
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+        .slice(0, 96);
+    const fullPath = stableObjectId
+        ? `users/${storageOwnerUid}/${safeFolder}/pending_${stableObjectId}_${safeName}`
+        : `users/${storageOwnerUid}/${safeFolder}/${Date.now()}_${safeName}`;
     const storageRef = ref(storage, fullPath);
     const task = uploadBytesResumable(storageRef, preparedFile, {
-        contentType: preparedFile.type || originalFile?.type || 'application/octet-stream'
+        contentType: preparedFile.type || originalFile?.type || 'application/octet-stream',
+        customMetadata: {
+            uploaderUid: uid,
+            ownerUid: storageOwnerUid,
+            ...(storageCycleId ? { cycleId: storageCycleId } : {})
+        }
     });
 
     return new Promise((resolve, reject) => {
@@ -6264,9 +6709,16 @@ async function uploadPreparedUserMediaFileToStorage(preparedFile, originalFile, 
 async function queueOfflineUserMediaFile(file, preparedFile, folder = 'uploads', onProgress) {
     const uid = getCurrentAuthUid();
     if (!uid) throw new Error('media_upload_auth_required');
+    const linkedClientUid = folder !== 'support'
+        && state.currentMode === 'personal'
+        && selectedCycleUsesClientCanonical()
+        ? getActiveLinkedClientUid()
+        : '';
 
     const queued = await queuePendingMediaFile(preparedFile, {
         ownerUid: uid,
+        storageOwnerUid: linkedClientUid || uid,
+        storageCycleId: folder === 'support' ? '' : String(state.selectedCycleId || '').trim(),
         folder
     });
 
@@ -6284,13 +6736,57 @@ export async function uploadUserMediaFileOrQueueWithProgress(file, folder = 'upl
         return queueOfflineUserMediaFile(file, preparedFile, folder, onProgress);
     }
 
+    const journalId = createSyncJournalId('media', folder);
+    const journalBase = {
+        id: journalId,
+        ownerUid: uid,
+        queueKey: '',
+        kind: 'media',
+        title: getMediaSyncTitle(null, folder),
+        detail: String(preparedFile.name || file?.name || '').trim()
+    };
+    void upsertSyncJournalEntry({
+        ...journalBase,
+        status: 'syncing',
+        attempts: 1
+    });
+    activeDirectMediaUploads += 1;
+    scheduleAppSyncDiagnosticsRefresh(0);
+
     try {
-        return await uploadPreparedUserMediaFileToStorage(preparedFile, file, folder, onProgress);
+        const remoteUrl = await uploadPreparedUserMediaFileToStorage(
+            preparedFile,
+            file,
+            folder,
+            onProgress
+        );
+        void upsertSyncJournalEntry({
+            ...journalBase,
+            status: 'success',
+            attempts: 1,
+            error: ''
+        });
+        return remoteUrl;
     } catch (error) {
         if (isRecoverableOfflineUploadError(error)) {
+            void upsertSyncJournalEntry({
+                ...journalBase,
+                status: 'queued',
+                attempts: 1,
+                error: ''
+            });
             return queueOfflineUserMediaFile(file, preparedFile, folder, onProgress);
         }
+        void upsertSyncJournalEntry({
+            ...journalBase,
+            status: 'error',
+            attempts: 1,
+            error: String(error?.message || error || 'media_upload_failed').trim()
+        });
         throw error;
+    } finally {
+        activeDirectMediaUploads = Math.max(0, activeDirectMediaUploads - 1);
+        scheduleAppSyncDiagnosticsRefresh(0);
     }
 }
 
@@ -6518,11 +7014,15 @@ async function processPendingMediaUploadQueue(options = {}) {
     const uid = getCurrentAuthUid();
     if (!uid) return { ok: false, skipped: 'missing-user' };
 
-    const pendingItems = await listPendingMediaUploads({
+    await recoverInterruptedPendingMediaUploads({ ownerUid: uid });
+
+    const requestedPendingUrl = String(options.pendingUrl || '').trim();
+    const pendingItems = (await listPendingMediaUploads({
         ownerUid: uid,
-        status: 'pending',
         requireTarget: true
-    });
+    }))
+        .filter((record) => record.status === 'pending' || record.status === 'uploaded')
+        .filter((record) => !requestedPendingUrl || record.pendingUrl === requestedPendingUrl);
     if (!pendingItems.length) {
         return { ok: true, processed: 0, uploaded: 0, skipped: 0, failed: 0 };
     }
@@ -6546,8 +7046,10 @@ async function processPendingMediaUploadQueue(options = {}) {
             continue;
         }
 
+        const nextAttempt = Math.max(0, Number(record.attempts) || 0) + 1;
         await updatePendingMediaState(pendingUrl, {
             status: 'uploading',
+            attempts: nextAttempt,
             lastAttemptAt: Date.now(),
             lastError: ''
         });
@@ -6561,7 +7063,26 @@ async function processPendingMediaUploadQueue(options = {}) {
                     lastModified: Number(record.lastModified || Date.now()) || Date.now()
                 }
             );
-            const remoteUrl = await uploadPreparedUserMediaFileToStorage(uploadFile, uploadFile, record.folder || 'uploads');
+            let remoteUrl = String(record.remoteUrl || '').trim();
+            if (!remoteUrl) {
+                remoteUrl = await uploadPreparedUserMediaFileToStorage(
+                    uploadFile,
+                    uploadFile,
+                    record.folder || 'uploads',
+                    null,
+                    {
+                        objectId: record.id,
+                        storageOwnerUid: record.storageOwnerUid || record.ownerUid,
+                        storageCycleId: record.storageCycleId
+                    }
+                );
+                await updatePendingMediaState(pendingUrl, {
+                    status: 'uploaded',
+                    remoteUrl,
+                    lastAttemptAt: Date.now(),
+                    lastError: ''
+                });
+            }
             const cacheResult = await cacheMediaBlobForUrl(remoteUrl, record.fileBlob, {
                 contentType: record.mimeType || record.fileBlob.type || uploadFile.type || 'application/octet-stream',
                 warmObjectUrl: true
@@ -6574,6 +7095,7 @@ async function processPendingMediaUploadQueue(options = {}) {
                 await deleteUserFirebaseStorageFileByDownloadUrl(remoteUrl, { queueOnFailure: false });
                 await updatePendingMediaState(pendingUrl, {
                     status: 'pending',
+                    remoteUrl: '',
                     lastError: 'remote_media_cache_failed',
                     lastAttemptAt: Date.now()
                 });
@@ -6591,7 +7113,7 @@ async function processPendingMediaUploadQueue(options = {}) {
                 continue;
             }
 
-            await deletePendingMediaUpload(pendingUrl);
+            await deletePendingMediaUpload(pendingUrl, { journalStatus: 'success' });
             uploaded += 1;
         } catch (error) {
             console.error('[pending-media-queue] upload failed:', error);
@@ -6621,6 +7143,11 @@ async function processPendingMediaUploadQueue(options = {}) {
 
 function schedulePendingMediaUploadFlush(options = {}) {
     if (pendingMediaUploadFlushPromise) {
+        if (options.force === true && String(options.pendingUrl || '').trim()) {
+            return pendingMediaUploadFlushPromise.then(() => (
+                schedulePendingMediaUploadFlush(options)
+            ));
+        }
         return pendingMediaUploadFlushPromise;
     }
 
@@ -6631,11 +7158,12 @@ function schedulePendingMediaUploadFlush(options = {}) {
             return { ok: false, skipped: 'error', error };
         });
 
-    pendingMediaUploadFlushPromise = run.finally(() => {
-        if (pendingMediaUploadFlushPromise === run) {
+    const trackedRun = run.finally(() => {
+        if (pendingMediaUploadFlushPromise === trackedRun) {
             pendingMediaUploadFlushPromise = null;
         }
     });
+    pendingMediaUploadFlushPromise = trackedRun;
 
     return pendingMediaUploadFlushPromise;
 }
@@ -6643,6 +7171,64 @@ function schedulePendingMediaUploadFlush(options = {}) {
 export function flushPendingMediaUploadQueue(options = {}) {
     return schedulePendingMediaUploadFlush(options);
 }
+
+export async function retryPendingMediaUploadByUrl(pendingUrl) {
+    const normalized = String(pendingUrl || '').trim();
+    if (!isPendingMediaUrl(normalized)) {
+        return { ok: false, skipped: 'invalid-pending-url' };
+    }
+    const record = await getPendingMediaRecord(normalized);
+    if (!record) {
+        return { ok: false, skipped: 'missing-record' };
+    }
+    if (getAppNetworkStatus().online === false) {
+        showToast('Нет сети. Фото останется в очереди.');
+        return { ok: false, skipped: 'offline' };
+    }
+
+    await updatePendingMediaState(normalized, {
+        status: record.remoteUrl ? 'uploaded' : 'pending',
+        lastError: ''
+    });
+    schedulePendingMediaRetryUiRefresh(normalized);
+    const result = await schedulePendingMediaUploadFlush({
+        force: true,
+        pendingUrl: normalized
+    });
+    schedulePendingMediaRetryUiRefresh(normalized);
+    return result;
+}
+
+export async function retryAppSynchronization(queueKey = '') {
+    const normalizedKey = String(queueKey || '').trim();
+    if (getAppNetworkStatus().online === false) {
+        showToast('Нет сети. Изменения останутся в очереди.');
+        return { ok: false, skipped: 'offline' };
+    }
+
+    const isMediaRetry = normalizedKey.startsWith('local-media://');
+    const dataResult = isMediaRetry
+        ? null
+        : normalizedKey
+            ? await retryDurableFirestoreMutation(normalizedKey)
+            : await flushDurableFirestoreMutations({
+            firestore: db,
+            ownerUid: getCurrentAuthUid()
+        });
+    const mediaResult = isMediaRetry
+        ? await retryPendingMediaUploadByUrl(normalizedKey)
+        : normalizedKey
+            ? null
+            : await schedulePendingMediaUploadFlush({ force: true });
+    await refreshAppSyncDiagnostics();
+    const dataOk = dataResult?.ok !== false
+        && dataResult?.timedOut !== true
+        && Number(dataResult?.failed || 0) === 0;
+    const mediaOk = mediaResult?.ok !== false;
+    return { ok: dataOk && mediaOk, dataResult, mediaResult };
+}
+
+export { refreshAppSyncDiagnostics };
 
 function normalizePendingStorageDeleteUrl(url) {
     return typeof url === 'string' ? url.trim() : '';
@@ -6652,25 +7238,49 @@ function readPendingStorageDeleteQueue() {
     try {
         const parsed = JSON.parse(localStorage.getItem(PENDING_STORAGE_DELETE_QUEUE_KEY) || '[]');
         if (!Array.isArray(parsed)) return [];
-        return Array.from(new Set(parsed.map(normalizePendingStorageDeleteUrl).filter(Boolean)));
+        const uniqueEntries = new Map();
+        parsed
+            .map(normalizePendingStorageDeleteEntry)
+            .filter(Boolean)
+            .forEach((entry) => {
+                uniqueEntries.set(`${entry.url}\n${entry.guardDocPath || ''}`, entry);
+            });
+        return Array.from(uniqueEntries.values());
     } catch (error) {
         console.warn('[pending-storage-delete] read failed:', error);
         return [];
     }
 }
 
-function writePendingStorageDeleteQueue(urls) {
-    const nextUrls = Array.from(new Set((urls || []).map(normalizePendingStorageDeleteUrl).filter(Boolean)));
+function normalizePendingStorageDeleteEntry(entry) {
+    const rawUrl = typeof entry === 'string' ? entry : entry?.url;
+    const url = normalizePendingStorageDeleteUrl(rawUrl);
+    if (!url) return null;
+    return {
+        url,
+        guardDocPath: String(typeof entry === 'object' ? entry?.guardDocPath || '' : '').trim()
+    };
+}
+
+function writePendingStorageDeleteQueue(entries) {
+    const uniqueEntries = new Map();
+    (entries || [])
+        .map(normalizePendingStorageDeleteEntry)
+        .filter(Boolean)
+        .forEach((entry) => {
+            uniqueEntries.set(`${entry.url}\n${entry.guardDocPath || ''}`, entry);
+        });
+    const nextEntries = Array.from(uniqueEntries.values());
     try {
-        if (nextUrls.length > 0) {
-            localStorage.setItem(PENDING_STORAGE_DELETE_QUEUE_KEY, JSON.stringify(nextUrls));
+        if (nextEntries.length > 0) {
+            localStorage.setItem(PENDING_STORAGE_DELETE_QUEUE_KEY, JSON.stringify(nextEntries));
         } else {
             localStorage.removeItem(PENDING_STORAGE_DELETE_QUEUE_KEY);
         }
     } catch (error) {
         console.warn('[pending-storage-delete] write failed:', error);
     }
-    return nextUrls;
+    return nextEntries;
 }
 
 function isFirebaseStorageDownloadUrl(downloadUrl) {
@@ -6683,14 +7293,41 @@ function isFirebaseStorageDownloadUrl(downloadUrl) {
     );
 }
 
-function queuePendingStorageDeleteUrl(downloadUrl) {
+function queuePendingStorageDeleteUrl(downloadUrl, options = {}) {
     const u = normalizePendingStorageDeleteUrl(downloadUrl);
     if (!isFirebaseStorageDownloadUrl(u)) return false;
     const currentQueue = readPendingStorageDeleteQueue();
-    if (!currentQueue.includes(u)) {
-        writePendingStorageDeleteQueue([...currentQueue, u]);
-    }
+    writePendingStorageDeleteQueue([
+        ...currentQueue,
+        {
+            url: u,
+            guardDocPath: String(options.guardDocPath || '').trim()
+        }
+    ]);
     return true;
+}
+
+function documentValueContainsUrl(value, targetUrl, seen = new Set()) {
+    if (value === targetUrl) return true;
+    if (!value || typeof value !== 'object') return false;
+    if (seen.has(value)) return false;
+    seen.add(value);
+    if (Array.isArray(value)) {
+        return value.some((item) => documentValueContainsUrl(item, targetUrl, seen));
+    }
+    return Object.values(value).some((item) => documentValueContainsUrl(item, targetUrl, seen));
+}
+
+async function canDeleteGuardedStorageEntry(entry) {
+    if (!entry?.guardDocPath) return true;
+    try {
+        const snapshot = await getDoc(doc(db, entry.guardDocPath));
+        if (!snapshot.exists()) return true;
+        return !documentValueContainsUrl(snapshot.data(), entry.url);
+    } catch (error) {
+        console.warn('[pending-storage-delete] guard read failed:', entry.guardDocPath, error);
+        return false;
+    }
 }
 
 async function deleteUserFirebaseStorageFileNow(downloadUrl, options = {}) {
@@ -6725,18 +7362,26 @@ async function processPendingStorageDeleteQueue(options = {}) {
         return { ok: false, skipped: 'read-only-session' };
     }
 
-    const queuedUrls = readPendingStorageDeleteQueue();
-    if (!queuedUrls.length) {
+    const queuedEntries = readPendingStorageDeleteQueue();
+    if (!queuedEntries.length) {
         return { ok: true, processed: 0, deleted: 0, failed: 0 };
     }
 
-    const remainingUrls = [];
+    const remainingEntries = [];
     let deleted = 0;
     let failed = 0;
 
-    for (const url of queuedUrls) {
+    for (const entry of queuedEntries) {
+        const url = entry.url;
         if (isOfflineModeActive()) {
-            remainingUrls.push(url);
+            remainingEntries.push(entry);
+            failed += 1;
+            continue;
+        }
+
+        const guardAllowsDelete = await canDeleteGuardedStorageEntry(entry);
+        if (!guardAllowsDelete) {
+            remainingEntries.push(entry);
             failed += 1;
             continue;
         }
@@ -6748,16 +7393,16 @@ async function processPendingStorageDeleteQueue(options = {}) {
             });
             deleted += 1;
         } else {
-            remainingUrls.push(url);
+            remainingEntries.push(entry);
             failed += 1;
         }
     }
 
-    writePendingStorageDeleteQueue(remainingUrls);
+    writePendingStorageDeleteQueue(remainingEntries);
 
     return {
         ok: failed === 0,
-        processed: queuedUrls.length,
+        processed: queuedEntries.length,
         deleted,
         failed
     };
@@ -6775,11 +7420,12 @@ function schedulePendingStorageDeleteFlush(options = {}) {
             return { ok: false, skipped: 'error', error };
         });
 
-    pendingStorageDeleteFlushPromise = run.finally(() => {
-        if (pendingStorageDeleteFlushPromise === run) {
+    const trackedRun = run.finally(() => {
+        if (pendingStorageDeleteFlushPromise === trackedRun) {
             pendingStorageDeleteFlushPromise = null;
         }
     });
+    pendingStorageDeleteFlushPromise = trackedRun;
 
     return pendingStorageDeleteFlushPromise;
 }
@@ -6798,10 +7444,21 @@ export async function deleteUserFirebaseStorageFileByDownloadUrl(downloadUrl, op
     if (!isFirebaseStorageDownloadUrl(u)) return true;
 
     if (isOfflineModeActive()) {
-        queuePendingStorageDeleteUrl(u);
+        queuePendingStorageDeleteUrl(u, options);
         void deleteCachedMediaUrl(u).catch((error) => {
             console.warn('[media-cache] queued delete cache cleanup failed:', error);
         });
+        return false;
+    }
+
+    const entry = normalizePendingStorageDeleteEntry({
+        url: u,
+        guardDocPath: options.guardDocPath
+    });
+    const guardAllowsDelete = await canDeleteGuardedStorageEntry(entry);
+    if (!guardAllowsDelete) {
+        queuePendingStorageDeleteUrl(u, options);
+        void schedulePendingStorageDeleteFlush();
         return false;
     }
 
@@ -6812,7 +7469,7 @@ export async function deleteUserFirebaseStorageFileByDownloadUrl(downloadUrl, op
         });
     }
     if (!deleted && options.queueOnFailure !== false) {
-        queuePendingStorageDeleteUrl(u);
+        queuePendingStorageDeleteUrl(u, options);
         void schedulePendingStorageDeleteFlush();
     }
     return deleted;
@@ -6889,7 +7546,19 @@ async function deleteTrainingMediaStorageIfUnusedByJournal(downloadUrl, options 
         return false;
     }
 
-    return deleteUserFirebaseStorageFileByDownloadUrl(u, options);
+    const programsCollection = getUserProgramsCollection();
+    const activeProgramId = String(state.selectedProgramIdForDetails || '').trim();
+    const guardDocPath = String(options.guardDocPath || '').trim()
+        || (
+            programsCollection?.path && activeProgramId
+                ? `${programsCollection.path}/${activeProgramId}`
+                : ''
+        );
+
+    return deleteUserFirebaseStorageFileByDownloadUrl(u, {
+        ...options,
+        guardDocPath
+    });
 }
 
 // -----------------------------------------------------------
@@ -7138,7 +7807,7 @@ function renderMediaPreview(container, media, options = {}) {
 
         delBtn.addEventListener('click', async () => {
             const urlToDrop = getTrainingMediaItemUrl(file);
-            if (urlToDrop) await deleteUserFirebaseStorageFileByDownloadUrl(urlToDrop);
+            if (urlToDrop) await deleteTrainingMediaStorageIfUnusedByJournal(urlToDrop);
             media.splice(index, 1);      // Удаляем из массива
             renderMediaPreview(container, media); // Перерисовываем
         });
@@ -10284,49 +10953,101 @@ contentContainer.append(commentWrapper);
       const trainingRecord = {
         date: new Date().toLocaleDateString('ru-RU'),
         time: new Date().toLocaleTimeString('ru-RU'),
+        programId: selectedProgram.id,
         programName: selectedProgram.name,
+        cycleId: currentCycle?.id || state.selectedCycleId || '',
         category: currentCycle ? currentCycle.name : selectedProgram.name,
         cycleName: currentCycle ? currentCycle.name : 'Без цикла',
         comment: selectedProgram.trainingNote || '',
         trainingMedia: Array.isArray(selectedProgram.trainingMedia) ? selectedProgram.trainingMedia.map((item) => ({ ...item })) : [],
         exercises: exercisesToSave
       };
+      if (state.currentMode === 'personal' && state.selectedClientId) {
+        trainingRecord.clientId = state.selectedClientId;
+      }
 
       try {
         const journalCollection = getUserJournalCollection();
         const todayStr = new Date().toLocaleDateString('ru-RU');
-        const plannedRecordIds = (state.journal || [])
-            .filter((record) => {
-                if (!record?.isPlanned || record.date !== todayStr) return false;
-                if (!currentCycle) return true;
-                return record.cycleId === currentCycle.id || record.cycleName === currentCycle.name;
-            })
-            .map((record) => record.id)
-            .filter(Boolean);
-        const completedRecordRef = replacePlannedTrainingWithCompleted(db, journalCollection, todayStr, trainingRecord, {
-            plannedRecordIds
+        if (!journalCollection) throw new Error('journal_collection_missing');
+
+        const saveCompletedRecord = async (recordsToReplace = []) => {
+          const replaceRecordIds = recordsToReplace.map((record) => record?.id).filter(Boolean);
+          const completedRecordRef = await replacePlannedTrainingWithCompleted(db, journalCollection, todayStr, trainingRecord, {
+              replaceRecordIds
+          });
+          const completedStateRecord = {
+              id: completedRecordRef.id,
+              ...trainingRecord,
+              isPlanned: false
+          };
+          state.journal = [
+              ...(state.journal || []).filter((record) => !replaceRecordIds.includes(record.id) && record.id !== completedRecordRef.id),
+              completedStateRecord
+          ];
+
+          void attachPendingMediaTargetsByUrls(collectJournalRecordPendingMediaUrls(trainingRecord), {
+              type: 'journal-record-media',
+              docPath: completedRecordRef.path
+          }).then(() => {
+              void schedulePendingMediaUploadFlush();
+          }).catch((error) => {
+              console.warn('[journal-complete-training] pending media target bind failed:', error);
+          });
+          if (clearSetDoneFlagsFromExercises(selectedProgram.exercises)) {
+              queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, {
+                  delayMs: 0,
+                  errorMessage: 'Не удалось сбросить отметки подходов'
+              });
+          }
+          showToast('Тренировка сохранена в дневнике!');
+          const legacyOrigin = state.programDetailsOrigin;
+          state.programDetailsOrigin = null;
+          state.currentPage = legacyOrigin === 'journal' ? 'journal' : 'programsInCycle';
+          state.selectedProgramIdForDetails = null;
+          state.expandedExerciseId = null;
+          render();
+        };
+
+        const todayRecords = getJournalDayRecords(todayStr, currentCycle);
+        const matchingPlannedRecord = todayRecords.find((record) => {
+          if (!record?.isPlanned) return false;
+          if (record.programId && selectedProgram.id) return record.programId === selectedProgram.id;
+          return record.programName === selectedProgram.name;
         });
-        void attachPendingMediaTargetsByUrls(collectJournalRecordPendingMediaUrls(trainingRecord), {
-            type: 'journal-record-media',
-            docPath: completedRecordRef.path
-        }).then(() => {
-            void schedulePendingMediaUploadFlush();
-        }).catch((error) => {
-            console.warn('[journal-complete-training] pending media target bind failed:', error);
-        });
-        if (clearSetDoneFlagsFromExercises(selectedProgram.exercises)) {
-            queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, {
-                delayMs: 0,
-                errorMessage: 'Не удалось сбросить отметки подходов'
-            });
+
+        if (matchingPlannedRecord) {
+          await saveCompletedRecord([matchingPlannedRecord]);
+          return;
         }
-        showToast('Тренировка сохранена в дневнике!');
-        const legacyOrigin = state.programDetailsOrigin;
-        state.programDetailsOrigin = null;
-        state.currentPage = legacyOrigin === 'journal' ? 'journal' : 'programsInCycle';
-        state.selectedProgramIdForDetails = null;
-        state.expandedExerciseId = null;
-        render();
+
+        if (todayRecords.length === 0) {
+          await saveCompletedRecord();
+          return;
+        }
+
+        window.setTimeout(() => {
+          openJournalCompletionConflictModal({
+            existingRecords: todayRecords,
+            programName: selectedProgram.name,
+            onAdd: async () => {
+              const latestRecords = getJournalDayRecords(todayStr, currentCycle);
+              if (latestRecords.length >= JOURNAL_MAX_TRAININGS_PER_DAY) {
+                showToast(`На один день можно добавить не более ${JOURNAL_MAX_TRAININGS_PER_DAY} тренировок`);
+                return;
+              }
+              await saveCompletedRecord();
+            },
+            onReplace: async (record) => {
+              const latestRecord = (state.journal || []).find((item) => item.id === record?.id);
+              if (!latestRecord) {
+                showToast('Выбранная тренировка уже была удалена');
+                return;
+              }
+              await saveCompletedRecord([latestRecord]);
+            }
+          });
+        }, 320);
         return;
 
       } catch (error) {
@@ -11786,6 +12507,8 @@ root.append(contentContainer);
 let journalCalendarSuppressTapUntil = 0;
 let detachTrainingDropdownOutsideClose = null;
 let activeTrainingDropdownCell = null;
+const JOURNAL_MAX_TRAININGS_PER_DAY = 4;
+const JOURNAL_LONG_PRESS_DELAY_MS = 650;
 
 function clearJournalCalendarCellPressState(cell) {
     if (!cell) return;
@@ -11820,6 +12543,353 @@ function clearActiveTrainingDropdownCell() {
     if (!activeTrainingDropdownCell) return;
     clearJournalCalendarCellPressState(activeTrainingDropdownCell);
     activeTrainingDropdownCell = null;
+}
+
+function journalRecordMatchesCycle(record, cycle) {
+    if (!record || !cycle) return false;
+    return record.cycleId === cycle.id || record.cycleName === cycle.name;
+}
+
+function getJournalDayRecords(dateStr, cycle = null) {
+    return (state.journal || []).filter((record) => {
+        if (record?.date !== dateStr) return false;
+        return cycle ? journalRecordMatchesCycle(record, cycle) : true;
+    });
+}
+
+function removeJournalRecordOptimistically(record, message = 'Тренировка удалена') {
+    if (!record?.id) return;
+    deleteJournalRecord(getUserJournalCollection(), record.id);
+    state.journal = (state.journal || []).filter((item) => item.id !== record.id);
+    showToast(message);
+    render();
+}
+
+function attachJournalLongPress(target, onLongPress, options = {}) {
+    if (!(target instanceof HTMLElement) || typeof onLongPress !== 'function') return;
+
+    const delayMs = Math.max(350, Number(options.delayMs) || JOURNAL_LONG_PRESS_DELAY_MS);
+    const moveCancelPx = Math.max(6, Number(options.moveCancelPx) || 10);
+    let timer = 0;
+    let startX = 0;
+    let startY = 0;
+    let activePointerId = null;
+    let suppressClickUntil = 0;
+
+    const clearTimer = () => {
+        if (!timer) return;
+        window.clearTimeout(timer);
+        timer = 0;
+    };
+
+    const finish = () => {
+        clearTimer();
+        activePointerId = null;
+        options.onPressEnd?.();
+    };
+
+    target.addEventListener('pointerdown', (event) => {
+        if (event.button != null && event.button !== 0) return;
+        startX = event.clientX;
+        startY = event.clientY;
+        activePointerId = event.pointerId;
+        clearTimer();
+        timer = window.setTimeout(() => {
+            timer = 0;
+            suppressClickUntil = Date.now() + 700;
+            suppressJournalCalendarCellTap();
+            navigator.vibrate?.(12);
+            options.onActivate?.();
+            onLongPress();
+        }, delayMs);
+    }, { passive: true });
+
+    target.addEventListener('pointermove', (event) => {
+        if (activePointerId !== event.pointerId) return;
+        if (
+            Math.abs(event.clientX - startX) > moveCancelPx ||
+            Math.abs(event.clientY - startY) > moveCancelPx
+        ) {
+            finish();
+        }
+    }, { passive: true });
+
+    target.addEventListener('pointerup', finish, { passive: true });
+    target.addEventListener('pointercancel', finish, { passive: true });
+    target.addEventListener('pointerleave', finish, { passive: true });
+    target.addEventListener('contextmenu', (event) => event.preventDefault());
+    target.addEventListener('click', (event) => {
+        if (Date.now() >= suppressClickUntil) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    }, true);
+}
+
+function createJournalTrainingModal(titleText, extraClass = '') {
+    const overlay = createElement('div', `modal-overlay journal-training-modal-overlay ${extraClass}`.trim());
+    const modal = createElement('div', 'modal-content journal-training-modal');
+    const body = createElement('div', 'journal-training-modal__body');
+    if (titleText) {
+        modal.append(createElement('h3', 'journal-training-modal__title', titleText));
+    }
+    modal.append(body);
+    overlay.append(modal);
+    document.body.append(overlay);
+
+    let closed = false;
+    const close = (options = {}) => {
+        if (closed) return;
+        closed = true;
+        overlay.classList.remove('active');
+        clearActiveTrainingDropdownCell();
+        if (options?.immediate === true) {
+            overlay.remove();
+            return;
+        }
+        window.setTimeout(() => overlay.remove(), 220);
+    };
+
+    overlay.addEventListener('click', (event) => {
+        if (event.target === overlay) close();
+    });
+    requestAnimationFrame(() => overlay.classList.add('active'));
+
+    return { overlay, modal, body, close };
+}
+
+async function openJournalCalendarRecord(record) {
+    if (!record) return;
+
+    if (!record.isPlanned) {
+        state.selectedJournalRecord = record.id;
+        state.currentPage = 'journal';
+        render();
+        return;
+    }
+
+    await openPlannedTraining(record);
+}
+
+function showJournalRecordDeleteConfirmation(record, parentModal) {
+    const body = parentModal?.body;
+    const close = parentModal?.close;
+    if (!(body instanceof HTMLElement) || typeof close !== 'function') return false;
+
+    const parentTitle = body.parentElement?.querySelector('.journal-training-modal__title');
+    parentTitle?.remove();
+
+    const message = createElement('p', 'journal-record-delete-confirm__message');
+    message.append(
+        createElement('span', 'journal-record-delete-confirm__prompt', 'Удалить тренировку?'),
+        createElement(
+            'span',
+            'journal-record-delete-confirm__name',
+            `«${record?.programName || 'Без названия'}»`
+        )
+    );
+    const controls = createElement('div', 'modal-controls journal-record-delete-confirm__controls');
+    const cancelButton = createElement('button', 'btn btn-secondary cancel-btn', 'Нет');
+    const confirmButton = createElement('button', 'btn btn-danger confirm-btn', 'Да');
+    cancelButton.type = 'button';
+    confirmButton.type = 'button';
+
+    attachModalButtonPressEffects({
+        neutral: cancelButton,
+        danger: confirmButton
+    });
+    cancelButton.addEventListener('click', close);
+    confirmButton.addEventListener('click', () => {
+        close();
+        removeJournalRecordOptimistically(record);
+    });
+
+    controls.append(cancelButton, confirmButton);
+    body.replaceChildren(message, controls);
+    return true;
+}
+
+function requestJournalRecordDelete(record, parentModal = null) {
+    if (showJournalRecordDeleteConfirmation(record, parentModal)) return;
+
+    const closeParent = typeof parentModal === 'function' ? parentModal : null;
+    closeParent?.();
+    window.setTimeout(() => {
+        openConfirmModal(`Удалить тренировку «${record?.programName || 'Без названия'}»?`, () => {
+            removeJournalRecordOptimistically(record);
+        });
+    }, closeParent ? 230 : 0);
+}
+
+function openJournalDayRecordsModal(dayRecords, dateStr) {
+    const records = (dayRecords || []).filter(Boolean);
+    if (!records.length) return;
+
+    const { modal, body, close } = createJournalTrainingModal('Тренировки', 'journal-day-records-overlay');
+    const title = modal.querySelector('.journal-training-modal__title');
+    title?.append(' ', createElement('span', null, dateStr));
+    const list = createElement('div', 'journal-day-records-list');
+
+    records.forEach((record) => {
+        const button = createElement(
+            'button',
+            `journal-day-record-item journal-day-record-item--${record.isPlanned ? 'planned' : 'completed'}`
+        );
+        button.type = 'button';
+        const name = createElement(
+            'span',
+            'journal-day-record-item__name',
+            record.programName || 'Без названия'
+        );
+        const status = createElement(
+            'span',
+            'journal-day-record-item__status',
+            record.isPlanned ? 'Запланирована' : 'Завершена'
+        );
+        button.append(name, status);
+        attachModalButtonPressEffects({ neutral: button });
+        attachJournalLongPress(button, () => requestJournalRecordDelete(record, { body, close }), {
+            onActivate: () => button.classList.add('journal-day-record-item--longpress'),
+            onPressEnd: () => button.classList.remove('journal-day-record-item--longpress')
+        });
+        button.addEventListener('click', () => {
+            void (async () => {
+                try {
+                    await openJournalCalendarRecord(record);
+                } finally {
+                    close({ immediate: true });
+                }
+            })();
+        });
+        list.append(button);
+    });
+
+    const hint = createElement('p', 'journal-day-records-hint', 'Зажмите тренировку, чтобы удалить');
+    body.append(list, hint);
+}
+
+function openJournalCellActionsModal(cell, dateStr, dayRecords) {
+    const records = (dayRecords || []).filter(Boolean);
+    if (!records.length) return;
+
+    if (records.length >= JOURNAL_MAX_TRAININGS_PER_DAY) {
+        clearJournalCalendarCellPressState(cell);
+        showToast(`На один день можно добавить не более ${JOURNAL_MAX_TRAININGS_PER_DAY} тренировок`);
+        return;
+    }
+
+    const { body, close } = createJournalTrainingModal('', 'journal-cell-actions-overlay');
+    const actions = createElement('div', 'journal-training-modal__actions');
+
+    const addButton = createElement(
+        'button',
+        'btn btn-secondary journal-training-modal__action',
+        records.length === 1 ? 'Добавить тренировку' : 'Добавить ещё тренировку'
+    );
+    addButton.type = 'button';
+    attachModalButtonPressEffects({ neutral: addButton });
+    addButton.addEventListener('click', () => {
+        close();
+        window.setTimeout(() => openPlanTrainingDropdown(cell, dateStr), 230);
+    });
+    actions.append(addButton);
+
+    if (records.length === 1) {
+        const deleteButton = createElement('button', 'btn btn-danger journal-training-modal__action', 'Удалить тренировку');
+        deleteButton.type = 'button';
+        attachModalButtonPressEffects({ danger: deleteButton });
+        deleteButton.addEventListener('click', () => requestJournalRecordDelete(records[0], { body, close }));
+        actions.append(deleteButton);
+    }
+
+    body.append(actions);
+}
+
+function openJournalCompletionConflictModal({ existingRecords, programName, onAdd, onReplace }) {
+    const records = (existingRecords || []).filter((record) => record?.id);
+    if (!records.length) {
+        void onAdd?.();
+        return;
+    }
+
+    const { body, close } = createJournalTrainingModal('Тренировки на сегодня', 'journal-completion-conflict-overlay');
+    const description = createElement('p', 'journal-completion-conflict__text');
+    description.textContent = records.length === 1
+        ? `Уже записана тренировка «${records[0].programName || 'Без названия'}». Заменить её на «${programName}» или добавить ещё одну?`
+        : `На сегодня уже записано тренировок: ${records.length}. Вы можете добавить «${programName}» или выбрать тренировку для замены.`;
+    body.append(description);
+
+    let selectedRecord = records.length === 1 ? records[0] : null;
+    let replacementPickerVisible = records.length === 1;
+    let replacementMenuOpen = false;
+
+    const replacementField = createElement('div', 'journal-replacement-field');
+    const replacementLabel = createElement('div', 'journal-replacement-field__label', 'Выберите тренировку для замены');
+    const replacementTrigger = createElement('button', 'journal-replacement-field__trigger');
+    replacementTrigger.type = 'button';
+    const replacementValue = createElement('span', 'journal-replacement-field__value', 'Выберите тренировку');
+    const replacementArrow = createElement('span', 'journal-replacement-field__arrow');
+    replacementArrow.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m7 10 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    replacementTrigger.append(replacementValue, replacementArrow);
+
+    const replacementOptions = createElement('div', 'journal-replacement-options');
+    records.forEach((record) => {
+        const option = createElement('button', 'journal-replacement-option');
+        option.type = 'button';
+        option.append(
+            createElement('span', null, record.programName || 'Без названия'),
+            createElement('small', null, record.isPlanned ? 'Запланирована' : 'Завершена')
+        );
+        option.addEventListener('click', (event) => {
+            event.stopPropagation();
+            selectedRecord = record;
+            replacementValue.textContent = record.programName || 'Без названия';
+            replacementField.classList.remove('journal-replacement-field--open');
+            replacementMenuOpen = false;
+        });
+        replacementOptions.append(option);
+    });
+
+    replacementTrigger.addEventListener('click', (event) => {
+        event.stopPropagation();
+        replacementMenuOpen = !replacementMenuOpen;
+        replacementField.classList.toggle('journal-replacement-field--open', replacementMenuOpen);
+    });
+    replacementField.append(replacementLabel, replacementTrigger, replacementOptions);
+    replacementField.hidden = true;
+    body.append(replacementField);
+
+    const actions = createElement('div', 'journal-training-modal__actions');
+    const replaceButton = createElement('button', 'btn btn-secondary journal-training-modal__action', 'Заменить тренировку');
+    replaceButton.type = 'button';
+    attachModalButtonPressEffects({ neutral: replaceButton });
+    replaceButton.addEventListener('click', () => {
+        if (!replacementPickerVisible && records.length > 1) {
+            replacementPickerVisible = true;
+            replacementField.hidden = false;
+            replacementTrigger.focus({ preventScroll: true });
+            return;
+        }
+        if (!selectedRecord) {
+            showToast('Выберите тренировку для замены');
+            return;
+        }
+        close();
+        void onReplace?.(selectedRecord);
+    });
+    actions.append(replaceButton);
+
+    if (records.length < JOURNAL_MAX_TRAININGS_PER_DAY) {
+        const addButton = createElement('button', 'btn btn-primary journal-training-modal__action', 'Добавить тренировку');
+        addButton.type = 'button';
+        attachModalButtonPressEffects({ primary: addButton });
+        addButton.addEventListener('click', () => {
+            close();
+            void onAdd?.();
+        });
+        actions.append(addButton);
+    }
+
+    body.append(actions);
 }
 
 function attachJournalCalendarCellPressVisual(cell, { keepActiveForDropdown = false } = {}) {
@@ -12186,35 +13256,40 @@ function renderJournalCalendarMonthPage(page, monthDate, journalRecords) {
         }
 
         if (dayRecords.length > 0) {
-            if (dayRecords.some((record) => record.isPlanned)) cell.classList.add('planned');
-            if (dayRecords.some((record) => !record.isPlanned)) cell.classList.add('has-training');
+            const completedCount = dayRecords.filter((record) => !record.isPlanned).length;
+            const allCompleted = completedCount === dayRecords.length;
+            cell.classList.add(allCompleted ? 'has-training' : 'planned');
 
-            const label = createElement('div', 'training-label', dayRecords.map((record) => record.programName).join(', '));
+            const label = createElement('div', 'training-label');
+            if (dayRecords.length === 1) {
+                label.textContent = dayRecords[0].programName || 'Тренировка';
+            } else if (completedCount > 0) {
+                label.classList.add('training-label--summary');
+                label.innerHTML = `
+                    <span>Завершено</span>
+                    <span>тренировок</span>
+                    <strong>${completedCount}/${dayRecords.length}</strong>
+                `;
+            } else {
+                label.classList.add('training-label--summary');
+                label.innerHTML = `
+                    <span>Запланировано</span>
+                    <span>тренировок</span>
+                    <strong>${dayRecords.length}</strong>
+                `;
+            }
             cell.append(label);
 
             const openJournalDayRecord = async () => {
                 if (shouldSuppressJournalCalendarCellTap()) return;
                 setJournalCalendarCellPressed(cell, true);
 
-                const record = dayRecords[0];
-                if (!record.isPlanned) {
-                    state.selectedJournalRecord = record.id;
-                    state.currentPage = 'journal';
-                    render();
+                if (dayRecords.length === 1) {
+                    await openJournalCalendarRecord(dayRecords[0]);
                     return;
                 }
 
-                const cycle = state.cycles.find((cycleItem) => cycleItem.name === record.cycleName);
-                // Журнал не меняет глобальный цикл. Для открытия запланированной тренировки
-                // требуется, чтобы глобально выбран был нужный цикл (на странице циклов).
-                if (cycle && state.selectedCycleId !== cycle.id) {
-                    showToast('Чтобы открыть запланированную тренировку, выберите нужный цикл на странице «Циклы»');
-                    state.currentPage = 'programs';
-                    render();
-                    return;
-                }
-
-                await openPlannedTraining(record);
+                openJournalDayRecordsModal(dayRecords, dateStr);
             };
 
             cell.addEventListener('click', async (event) => {
@@ -12222,64 +13297,16 @@ function renderJournalCalendarMonthPage(page, monthDate, journalRecords) {
                 await openJournalDayRecord();
             });
 
-            let longPressTimer = null;
-            let isLongPress = false;
-            let touchMoved = false;
-            let touchStartX = 0;
-            let touchStartY = 0;
-
-            cell.addEventListener('touchstart', (event) => {
-                if (shouldSuppressJournalCalendarCellTap()) return;
-                setJournalCalendarCellPressed(cell, true);
-                // Не глушим события: свайп месяца должен работать даже если палец на ячейке с тренировкой.
-
-                const touch = event.touches?.[0];
-                touchStartX = touch?.clientX || 0;
-                touchStartY = touch?.clientY || 0;
-                touchMoved = false;
-                isLongPress = false;
-
-                longPressTimer = setTimeout(() => {
-                    isLongPress = true;
-                    cell.classList.add('journal-cell-pressed', 'journal-cell-longpress');
-                    openConfirmModal(
-                        `Удалить запланированную тренировку "${dayRecords[0].programName}"?`,
-                        () => {
-                            deleteJournalRecord(getUserJournalCollection(), dayRecords[0].id);
-                            state.journal = (state.journal || []).filter((item) => item.id !== dayRecords[0].id);
-                            showToast('Тренировка удалена!');
-                            render();
-                        }
-                    );
-                }, 800);
-            }, { passive: true });
-
-            cell.addEventListener('touchmove', (event) => {
-                const touch = event.touches?.[0];
-                if (!touch) return;
-                if (Math.abs(touch.clientX - touchStartX) > 10 || Math.abs(touch.clientY - touchStartY) > 10) {
-                    touchMoved = true;
-                    clearTimeout(longPressTimer);
-                    longPressTimer = null;
-                    setJournalCalendarCellPressed(cell, false);
+            attachJournalLongPress(cell, () => {
+                cell.classList.add('journal-cell-pressed', 'journal-cell-longpress');
+                openJournalCellActionsModal(cell, dateStr, dayRecords);
+            }, {
+                delayMs: 700,
+                onPressEnd: () => {
+                    if (!document.querySelector('.journal-cell-actions-overlay')) {
+                        clearJournalCalendarCellPressState(cell);
+                    }
                 }
-            }, { passive: true });
-
-            cell.addEventListener('touchend', async (event) => {
-                clearTimeout(longPressTimer);
-                longPressTimer = null;
-                if (touchMoved || isLongPress || shouldSuppressJournalCalendarCellTap()) {
-                    setJournalCalendarCellPressed(cell, false);
-                    return;
-                }
-                await openJournalDayRecord();
-                setJournalCalendarCellPressed(cell, false);
-            });
-
-            cell.addEventListener('touchcancel', () => {
-                clearTimeout(longPressTimer);
-                longPressTimer = null;
-                setJournalCalendarCellPressed(cell, false);
             });
         } else {
             cell.addEventListener('click', () => {
@@ -12319,7 +13346,9 @@ function openPlanTrainingDropdown(cell, dateStr) {
 
     // 1️⃣ Определяем выбранный цикл (по названию из select-display)
     let currentCycleName = state.selectedJournalCategory;
-    let currentCycle = state.cycles.find(c => c.name === currentCycleName);
+    let currentCycle = state.cycles.find(c => c.name === currentCycleName)
+        || state.cycles.find(c => c.id === state.selectedCycleId);
+    if (currentCycle) currentCycleName = currentCycle.name;
 
     // 2️⃣ Если цикл найден — при расхождении id с активным циклом обновляем подписки
     if (currentCycle) {
@@ -12331,6 +13360,12 @@ function openPlanTrainingDropdown(cell, dateStr) {
     // 3️⃣ Если всё ещё нет ID → предупреждаем
     if (!state.selectedCycleId) {
         showToast('Сначала выберите цикл');
+        return;
+    }
+
+    const existingDayRecords = getJournalDayRecords(dateStr, currentCycle);
+    if (existingDayRecords.length >= JOURNAL_MAX_TRAININGS_PER_DAY) {
+        showToast(`На один день можно добавить не более ${JOURNAL_MAX_TRAININGS_PER_DAY} тренировок`);
         return;
     }
 
@@ -12361,17 +13396,31 @@ function openPlanTrainingDropdown(cell, dateStr) {
             const li = document.createElement('li');
             li.className = 'training-dropdown-item';
             li.textContent = program.name;
-            li.addEventListener('click', () => {
-                createJournalRecord(getUserJournalCollection(), {
+            li.addEventListener('click', async () => {
+                const latestDayRecords = getJournalDayRecords(dateStr, currentCycle);
+                if (latestDayRecords.length >= JOURNAL_MAX_TRAININGS_PER_DAY) {
+                    removeTrainingDropdown();
+                    showToast(`На один день можно добавить не более ${JOURNAL_MAX_TRAININGS_PER_DAY} тренировок`);
+                    return;
+                }
+
+                const recordData = {
                     date: dateStr,
                     cycleName: currentCycleName,
+                    cycleId: currentCycle?.id || state.selectedCycleId,
                     programName: program.name,
                     programId: program.id,
                     isPlanned: true,
                     exercises: []
-                });
+                };
+                const recordRef = await createJournalRecord(getUserJournalCollection(), recordData);
+                state.journal = [
+                    ...(state.journal || []).filter((item) => item.id !== recordRef.id),
+                    { id: recordRef.id, ...recordData }
+                ];
                 removeTrainingDropdown();
                 showToast('Тренировка запланирована!');
+                render();
             });
             dropdown.append(li);
         });
@@ -12406,109 +13455,6 @@ function openPlanTrainingDropdown(cell, dateStr) {
 
 
 
-
-// ------------------------------------------------
-// 📌 Меню выбора тренировки в занятой ячейке (запланированные или завершённые)
-// ------------------------------------------------
-
-function openTrainingDropdown(cell, dayRecords) {
-    removeTrainingDropdown();
-
-    const dropdown = document.createElement('ul');
-    dropdown.className = 'training-dropdown';
-
-    dayRecords.forEach(record => {
-        const li = document.createElement('li');
-        li.className = 'training-dropdown-item';
-        li.textContent = record.programName + (record.isPlanned ? ' (заплан.)' : '');
-
-        if (!record.isPlanned) {
-            // ✅ ЗАВЕРШЕННАЯ ТРЕНИРОВКА — ОТКРЫВАЕМ ЖУРНАЛ
-            li.addEventListener('click', () => {
-                state.selectedJournalRecord = record.id;  // это id записи дневника!
-                state.currentPage = 'journal';
-                render();
-            });
-        } else {
-            // ✅ ЗАПЛАНИРОВАННАЯ — ОТКРЫВАЕМ ПРОГРАММУ ИЛИ УДАЛЯЕМ
-            li.addEventListener('click', () => {
-                const cycle = state.cycles.find(c => c.name === record.cycleName);
-                if (!cycle) {
-                    showToast('Цикл не найден, откройте его вручную.');
-                    return;
-                }
-                // Не меняем глобальный цикл из журнала.
-                // Если глобально выбран другой цикл — просим выбрать нужный на странице «Циклы».
-                if (state.selectedCycleId !== cycle.id) {
-                    showToast('Чтобы открыть запланированную тренировку, выберите нужный цикл на странице «Циклы»');
-                    state.currentPage = 'programs';
-                    render();
-                    return;
-                }
-
-                // Глобальный цикл уже выбран верно — просто открываем программы в цикле.
-                state.currentPage = 'programsInCycle';
-                state.lastProgramsPage = 'programsInCycle';
-
-                setTimeout(() => {
-                    const program = state.programs.find(p => p.name === record.programName);
-                    if (program) {
-                        state.selectedProgramIdForDetails = program.id;
-                        state.programDetailsOrigin = 'journal';
-                        state.currentPage = 'programDetails';
-                    }
-                    render();
-                }, 300);
-            });
-        }
-
-        dropdown.append(li);
-    });
-
-    // Кнопка удаления только для запланированных
-    if (dayRecords.some(r => r.isPlanned)) {
-        const deleteLi = document.createElement('li');
-        deleteLi.className = 'training-dropdown-item delete';
-        deleteLi.textContent = '🗑 Удалить план';
-        deleteLi.addEventListener('click', () => {
-            if (confirm('Удалить запланированную тренировку?')) {
-                const plannedIds = dayRecords.filter(r => r.isPlanned).map((rec) => rec.id).filter(Boolean);
-                plannedIds.forEach((recordId) => {
-                    deleteJournalRecord(getUserJournalCollection(), recordId);
-                });
-                state.journal = (state.journal || []).filter((item) => !plannedIds.includes(item.id));
-                showToast('План удалён');
-                removeTrainingDropdown();
-                render(); // Обновляем страницу после удаления
-            }
-        });
-        dropdown.append(deleteLi);
-    }
-
-    // Показываем в DOM
-    document.body.append(dropdown);
-    bindTrainingDropdownOutsideClose(dropdown);
-
-    // Позиция
-    const rect = cell.getBoundingClientRect();
-    dropdown.style.left = rect.left + 'px';
-    dropdown.style.top = rect.bottom + 'px';
-
-    // ✅ После вставки — проверяем границы
-    requestAnimationFrame(() => {
-        const menuRect = dropdown.getBoundingClientRect();
-
-        // 👉 Если вылезает вправо — сдвигаем влево
-        if (menuRect.right > window.innerWidth) {
-            dropdown.style.left = Math.max(5, rect.right - menuRect.width) + 'px';
-        }
-
-        // 👉 Если вылезает вниз — переносим вверх
-        if (menuRect.bottom > window.innerHeight) {
-            dropdown.style.top = Math.max(5, rect.top - menuRect.height) + 'px';
-        }
-    });
-}
 
 // =================================================================
 // 🔥 Универсальная функция позиционирования dropdown
@@ -12555,8 +13501,6 @@ const openPlannedTraining = async (record) => {
         render();
         return;
     }
-
-    await new Promise(r => setTimeout(r, 300));
 
     let program = state.programs.find(p => p.id === record.programId);
 
@@ -13644,6 +14588,7 @@ function setupProfileCabinetTopBarTitleSync() {
     const rootScroll = document.getElementById('root');
     const topBar = document.querySelector('.top-bar.top-bar--profile');
     const barTitle = topBar?.querySelector('.top-bar-profile-title');
+    const historyButton = topBar?.querySelector('.top-profile-sync-history-btn');
     const pageTitle = document.querySelector('.profile-cabinet-page > .profile-cabinet-title');
     if (!rootScroll || !topBar || !barTitle || !pageTitle) return;
 
@@ -13663,6 +14608,10 @@ function setupProfileCabinetTopBarTitleSync() {
         const shouldShowBorder = hiddenPx > EPS;
 
         barTitle.style.opacity = shouldSwapTitles ? '1' : '0';
+        if (historyButton) {
+            historyButton.style.opacity = shouldSwapTitles ? '0' : '1';
+            historyButton.style.pointerEvents = shouldSwapTitles ? 'none' : 'auto';
+        }
         pageTitle.style.opacity = shouldSwapTitles ? '0' : '1';
         topBar.classList.toggle('top-bar-stuck-border', shouldShowBorder);
     };
@@ -13689,6 +14638,10 @@ function setupProfileCabinetTopBarTitleSync() {
         rootScroll.removeEventListener('scroll', requestUpdate);
         window.removeEventListener('resize', requestUpdate);
         barTitle.style.opacity = '0';
+        if (historyButton) {
+            historyButton.style.opacity = '1';
+            historyButton.style.pointerEvents = 'auto';
+        }
         pageTitle.style.opacity = '1';
         topBar.classList.remove('top-bar-stuck-border');
     };
@@ -14118,7 +15071,7 @@ function computeCyclesLinkKey() {
     return `${cx?.linkStatus || 'none'}:${cx?.linkedUserUid || ''}`;
 }
 
-function attachCycleDataListeners() {
+function attachCycleDataListeners(currentSupplementListenerGeneration = supplementListenerGeneration) {
     cyclesUnsubscribeTrainer();
     cyclesUnsubscribeClient();
     linkedTrainerAccessUnsubscribe();
@@ -14270,41 +15223,135 @@ function attachCycleDataListeners() {
     }
 
     if (state.selectedCycleId) {
+        const listenerCycleId = state.selectedCycleId;
         const cycleRef = getCycleDocRef?.();
         if (cycleRef) {
-            supplementsUnsubscribe = onSnapshot(cycleRef, (docSnap) => {
-                const docData = docSnap.exists() ? docSnap.data() : {};
-                const supplementPlan = docData.supplementPlan || {};
-                const supplementIntake = docData.supplementIntake && typeof docData.supplementIntake === 'object'
-                    ? docData.supplementIntake
-                    : {};
-                const rawPlan = {
-                    supplements: Array.isArray(supplementPlan.supplements) ? supplementPlan.supplements : [],
-                    data: Array.isArray(supplementPlan.data) ? supplementPlan.data : [],
-                    doseMerges: Array.isArray(supplementPlan.doseMerges) ? supplementPlan.doseMerges : []
-                };
-                const { plan: sanitizedPlan, changed } = sanitizeSupplementPlan(rawPlan);
-                const nextPlan = applySupplementIntakeOverlay(sanitizedPlan, supplementIntake);
-                state.supplementIntake = supplementIntake;
-                state.supplementPlan = nextPlan;
-                syncSupplementsBottomNavBadge(nextPlan);
-                const canPersistSupplementPlanCleanup =
-                    state.currentMode === 'own'
-                    || (state.currentMode === 'personal' && state.selectedClientId && !getActiveLinkedClientUid());
+            state.isSupplementPlanLoading = true;
+            state.supplementPlanLoadError = '';
+            void loadSupplementPageModule()
+                .then((module) => {
+                    if (
+                        currentSupplementListenerGeneration !== supplementListenerGeneration
+                        || listenerCycleId !== state.selectedCycleId
+                    ) {
+                        return;
+                    }
+                    const {
+                        getSupplementPlanSnapshotSignature,
+                        sanitizeSupplementPlan
+                    } = module;
+                    const isCurrentSupplementListener = () => (
+                        currentSupplementListenerGeneration === supplementListenerGeneration
+                        && listenerCycleId === state.selectedCycleId
+                    );
+                    const handleSupplementSnapshotError = (source, error) => {
+                        console.error(`[supplements] ${source} snapshot failed:`, error);
+                        if (!isCurrentSupplementListener()) return;
+                        state.isSupplementPlanLoading = false;
+                        state.supplementPlanLoadError = String(error?.message || error || source);
+                        if (state.currentPage === 'supplements') render();
+                    };
+                    let cyclePlanSnapshotReady = false;
+                    let doseDaysSnapshotReady = false;
+                    const publishSupplementPlanState = () => {
+                        if (!isCurrentSupplementListener()) return;
+                        if (!cyclePlanSnapshotReady || !doseDaysSnapshotReady) return;
+                        const legacyBasePlan = state.supplementPlanLegacyBase || {
+                            supplements: [],
+                            data: [],
+                            doseMerges: []
+                        };
+                        const resolvedStructurePlan = resolveLatestSupplementStructurePlan(
+                            legacyBasePlan,
+                            state.supplementStructureDocs
+                        );
+                        const { plan: basePlan } = sanitizeSupplementPlan(resolvedStructurePlan);
+                        state.supplementPlanBase = basePlan;
+                        const planWithDoseEdits = applySupplementDoseEditsOverlay(
+                            basePlan,
+                            state.supplementDoseEdits
+                        );
+                        const nextPlan = applySupplementIntakeOverlay(
+                            planWithDoseEdits,
+                            state.supplementIntake
+                        );
+                        const visiblePlan = preservePendingSupplementTableChanges(nextPlan);
+                        state.supplementPlan = visiblePlan;
+                        state.isSupplementPlanLoading = false;
+                        state.supplementPlanLoadError = '';
+                        syncSupplementsBottomNavBadge(visiblePlan);
 
-                if (changed && cycleRef && canPersistSupplementPlanCleanup) {
-                    updateDoc(cycleRef, { supplementPlan: sanitizedPlan }).catch((error) => {
-                        console.error('Supplement plan cleanup failed:', error);
-                    });
-                }
-                const nextSignature = getSupplementPlanSnapshotSignature(nextPlan);
-                if (state._supplementsSkipNextRenderSignature === nextSignature) {
-                    delete state._supplementsSkipNextRenderSignature;
-                    return;
-                }
-                delete state._supplementsSkipNextRenderSignature;
-                if (state.currentPage === 'supplements') render();
-            });
+                        const nextSignature = getSupplementPlanSnapshotSignature(visiblePlan);
+                        if (state._supplementsSkipNextRenderSignature === nextSignature) {
+                            delete state._supplementsSkipNextRenderSignature;
+                            return;
+                        }
+                        delete state._supplementsSkipNextRenderSignature;
+                        if (state.currentPage === 'supplements') render();
+                    };
+
+                    const cyclePlanUnsubscribe = onSnapshot(
+                        cycleRef,
+                        (docSnap) => {
+                            if (!isCurrentSupplementListener()) return;
+                            const docData = docSnap.exists() ? docSnap.data() : {};
+                            const supplementPlan = docData.supplementPlan || {};
+                            const supplementIntake = docData.supplementIntake && typeof docData.supplementIntake === 'object'
+                                ? docData.supplementIntake
+                                : {};
+                            const rawPlan = {
+                                supplements: Array.isArray(supplementPlan.supplements) ? supplementPlan.supplements : [],
+                                data: Array.isArray(supplementPlan.data) ? supplementPlan.data : [],
+                                doseMerges: Array.isArray(supplementPlan.doseMerges) ? supplementPlan.doseMerges : []
+                            };
+                            const { plan: sanitizedPlan } = sanitizeSupplementPlan(rawPlan);
+                            state.supplementPlanLegacyBase = sanitizedPlan;
+                            state.supplementIntake = supplementIntake;
+                            cyclePlanSnapshotReady = true;
+                            publishSupplementPlanState();
+                        },
+                        (error) => handleSupplementSnapshotError('cycle', error)
+                    );
+
+                    const doseDaysRef = collection(cycleRef, 'supplements');
+                    const doseDaysUnsubscribe = onSnapshot(
+                        doseDaysRef,
+                        (snapshot) => {
+                            if (!isCurrentSupplementListener()) return;
+                            const nextDoseEdits = {};
+                            const nextStructureDocs = [];
+                            snapshot.docs.forEach((doseDayDoc) => {
+                                const doseDay = doseDayDoc.data() || {};
+                                if (doseDay.kind === 'dose-day-v2') {
+                                    nextDoseEdits[doseDayDoc.id] = doseDay;
+                                } else if (doseDay.kind === 'structure-v2') {
+                                    nextStructureDocs.push({ id: doseDayDoc.id, ...doseDay });
+                                }
+                            });
+                            state.supplementDoseEdits = nextDoseEdits;
+                            state.supplementStructureDocs = nextStructureDocs;
+                            doseDaysSnapshotReady = true;
+                            publishSupplementPlanState();
+                        },
+                        (error) => handleSupplementSnapshotError('dose-days', error)
+                    );
+
+                    supplementsUnsubscribe = () => {
+                        cyclePlanUnsubscribe();
+                        doseDaysUnsubscribe();
+                    };
+                })
+                .catch((error) => {
+                    console.error('[supplements] listener module failed:', error);
+                    if (
+                        currentSupplementListenerGeneration === supplementListenerGeneration
+                        && listenerCycleId === state.selectedCycleId
+                    ) {
+                        state.isSupplementPlanLoading = false;
+                        state.supplementPlanLoadError = String(error?.message || error || '');
+                        if (state.currentPage === 'supplements') render();
+                    }
+                });
         }
     }
 
@@ -14357,6 +15404,7 @@ function unsubscribeAll() {
 
 function setupDynamicListeners() {
     unsubscribeAll();
+    const currentSupplementListenerGeneration = ++supplementListenerGeneration;
 
     if (!userId) return;
 
@@ -14387,7 +15435,7 @@ function setupDynamicListeners() {
                     supplementsUnsubscribe();
                     reportsUnsubscribe();
                     cyclesUnsubscribe();
-                    attachCycleDataListeners();
+                    attachCycleDataListeners(supplementListenerGeneration);
                     if (['programs', 'programsInCycle', 'programDetails', 'journal', 'meal', 'reports', 'supplements'].includes(state.currentPage)) {
                         render();
                     }
@@ -14398,7 +15446,7 @@ function setupDynamicListeners() {
     }
 
     // 2–6. Циклы, программы, журнал, БАДы, отчёты
-    attachCycleDataListeners();
+    attachCycleDataListeners(currentSupplementListenerGeneration);
 }
 
 
@@ -14477,6 +15525,9 @@ export function renderTopBar() {
     }
     if (state.currentPage === 'profile') {
         topBar.classList.add('top-bar--profile');
+    }
+    if (state.currentPage === 'syncHistory') {
+        topBar.classList.add('top-bar--sync-history');
     }
     if (state.currentPage === 'journal' && state.selectedJournalRecord) {
         topBar.classList.add('top-bar--journal-record-details');
@@ -14641,6 +15692,15 @@ export function renderTopBar() {
         showBack = true;
     }
 
+    if (state.currentPage === 'syncHistory') {
+        backBtn.innerHTML = TOPBAR_BACK_ARROW_MARKUP;
+        backBtn.onclick = () => {
+            state.currentPage = 'profile';
+            render();
+        };
+        showBack = true;
+    }
+
     if (state.currentPage === 'support') {
         backBtn.innerHTML = TOPBAR_BACK_ARROW_MARKUP;
         backBtn.onclick = closeSupportPage;
@@ -14709,6 +15769,16 @@ export function renderTopBar() {
 
     if (showBack) topBar.appendChild(backBtn);
 
+    if (state.currentPage === 'syncHistory') {
+        const barTitle = document.createElement('div');
+        barTitle.className = 'top-bar-sync-history-title';
+        barTitle.textContent = 'Синхронизация';
+        topBar.appendChild(barTitle);
+        root.prepend(topBar);
+        setupFloatingTimer(topBar);
+        return;
+    }
+
     if (state.currentPage === 'reports' && state.reportsView === 'summary') {
         const barTitle = document.createElement('div');
         barTitle.className = 'reports-summary-topbar-title reports-details-topbar-title';
@@ -14761,10 +15831,29 @@ export function renderTopBar() {
     }
 
     if (state.currentPage === 'profile') {
+        const center = document.createElement('div');
+        center.className = 'top-profile-center';
+
+        const historyBtn = document.createElement('button');
+        historyBtn.type = 'button';
+        historyBtn.className = 'top-profile-sync-history-btn';
+        historyBtn.setAttribute('aria-label', 'История синхронизации');
+        historyBtn.innerHTML = `
+            <svg xmlns="http://www.w3.org/2000/svg" width="23" height="23" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="currentColor" d="M12 3a9 9 0 1 1-8.49 6H1l3.25-3.25L7.5 9H5.58A7 7 0 1 0 12 5zm-1 4h2v4.59l3.2 3.2l-1.41 1.42L11 12.41z"/>
+            </svg>
+        `;
+        historyBtn.onclick = () => {
+            state.currentPage = 'syncHistory';
+            render();
+        };
+
         const barTitle = document.createElement('div');
         barTitle.className = 'top-bar-profile-title top-bar-program-title';
         barTitle.textContent = 'Личный кабинет';
-        topBar.appendChild(barTitle);
+        barTitle.style.opacity = '0';
+        center.append(historyBtn, barTitle);
+        topBar.appendChild(center);
 
         const settingsBtn = document.createElement('button');
         settingsBtn.type = 'button';
@@ -15058,75 +16147,27 @@ let rootScrollLockBindingsReady = false;
 let rootScrollLockObserver = null;
 let lastKnownNativeStatusBarHeight = 0;
 let authBootstrapRunId = 0;
-function isMealOverlaySubpageActive() {
-    return state.currentPage === 'meal' && Boolean(state.mealView && state.mealView !== 'main');
-}
-
-const MEAL_VIEWS_WITH_HIDDEN_NATIVE_STATUSBAR = new Set([
-    'search',
-    'quickAdd',
-    'create',
-    'recipe',
-    'editFood',
-    'editRecipe',
-    'foodDetails',
-    'recipeDetails',
-    'recipeFoodSearch',
-    'recipeFoodPreview',
-    'monthSummary',
-    'burnedSummary',
-    'goal'
-]);
-
-function shouldHideNativeStatusBarForMealView() {
-    if (state.currentPage !== 'meal') return false;
-    if (state.mealBarcodeScannerOpen) return true;
-    return MEAL_VIEWS_WITH_HIDDEN_NATIVE_STATUSBAR.has(String(state.mealView || ''));
-}
+let appChromeSyncRevision = 0;
+let uiLayerCoordinatorReady = false;
 
 function isSupplementsDetailSubpageActive() {
     return state.currentPage === 'supplements' && Boolean(state.supplementCalendarDetailDate);
 }
 
-function isJournalRecordDetailsViewActive() {
-    return state.currentPage === 'journal' && Boolean(state.selectedJournalRecord);
-}
-
-function isReportsFormViewActive() {
-    return state.currentPage === 'reports' && state.reportsView === 'form';
-}
-
-function isReportsFullscreenViewActive() {
-    return state.currentPage === 'reports' && ['form', 'details'].includes(String(state.reportsView || 'list'));
+function getCurrentAppViewPolicy() {
+    return deriveAppViewPolicy(state, {
+        authenticated: Boolean(userId),
+        modeSelected: state.currentMode !== null,
+        supplementsTableActive: isSupplementsTableViewActive()
+    });
 }
 
 function shouldShowNativeStatusBarForCurrentView() {
-    if (!userId || state.currentMode === null) return false;
-
-    if (state.currentPage === 'auth' || state.currentPage === 'modeSelect') return false;
-    if (isReportsFullscreenViewActive()) return false;
-    if (state.currentPage === 'profile' || state.currentPage === 'support' || state.currentPage === 'accountSecurity' || state.currentPage === 'journalRecordDetails' || isJournalRecordDetailsViewActive()) return false;
-    if (state.currentPage === 'meal') {
-        if (shouldHideNativeStatusBarForMealView()) return false;
-        return !isMealOverlaySubpageActive();
-    }
-    if (state.currentPage === 'supplements') {
-        if (isSupplementsTableViewActive()) return false;
-        return !isSupplementsDetailSubpageActive();
-    }
-
-    return ['programs', 'programsInCycle', 'programDetails', 'journal', 'reports', 'cycleReport', 'mealsReport'].includes(state.currentPage);
+    return getCurrentAppViewPolicy().nativeStatusBarVisible;
 }
 
 function shouldApplyStandaloneTopGapForCurrentView() {
-    if (state.currentPage === 'auth' || state.currentPage === 'modeSelect') return true;
-    if (state.currentPage === 'support' || state.currentPage === 'accountSecurity' || state.currentPage === 'journalRecordDetails' || isJournalRecordDetailsViewActive()) return true;
-    if (isReportsFullscreenViewActive()) return true;
-    if (shouldHideNativeStatusBarForMealView()) return true;
-    if (isMealOverlaySubpageActive()) return true;
-    if (isSupplementsTableViewActive()) return true;
-    if (isSupplementsDetailSubpageActive()) return true;
-    return false;
+    return getCurrentAppViewPolicy().standaloneTopGap;
 }
 
 function syncAppChromeClasses() {
@@ -15167,6 +16208,7 @@ async function syncNativeStatusBarMetrics(StatusBar) {
 }
 
 async function syncAppChrome() {
+    const syncRevision = ++appChromeSyncRevision;
     syncAppChromeClasses();
 
     if (!isCapacitorNativePlatform()) {
@@ -15185,6 +16227,7 @@ async function syncAppChrome() {
         }
 
         await syncNativeStatusBarMetrics(StatusBar);
+        if (syncRevision !== appChromeSyncRevision) return;
 
         if (shouldShowNativeStatusBarForCurrentView()) {
             if (StatusBar.setStyle) {
@@ -15200,6 +16243,51 @@ async function syncAppChrome() {
         console.error('StatusBar error:', err);
     }
 }
+
+function initUiLayerCoordinator() {
+    if (uiLayerCoordinatorReady || !document.body) return;
+    uiLayerCoordinatorReady = true;
+    let syncFrame = 0;
+
+    const syncModalLayerState = () => {
+        syncFrame = 0;
+        const modalSelectors = [
+            '.modal-overlay',
+            '.modal-overlay-cicle',
+            '.menu-overlay',
+            '.media-fullscreen-overlay',
+            '.app-media-picker-overlay',
+            '.copy-meal-sheet-overlay',
+            '.meal-sort-sheet-overlay',
+            '.meal-calendar-overlay',
+            '.exclusive-session-overlay'
+        ].join(',');
+        const hasVisibleModal = Array.from(document.querySelectorAll(modalSelectors))
+            .some((element) => (
+                element.isConnected
+                && !element.hidden
+                && window.getComputedStyle(element).display !== 'none'
+            ));
+        document.body.classList.toggle('app-modal-layer-open', hasVisibleModal);
+        window.__TD_SET_SCROLL_LOCK__?.('modal', hasVisibleModal);
+    };
+
+    const scheduleSync = () => {
+        if (syncFrame) return;
+        syncFrame = requestAnimationFrame(syncModalLayerState);
+    };
+
+    const observer = new MutationObserver(scheduleSync);
+    observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['class', 'hidden', 'style']
+    });
+    scheduleSync();
+}
+
+initUiLayerCoordinator();
 
 let appChromeSyncQueued = false;
 
@@ -15874,11 +16962,13 @@ function showBootstrapFallbackScreen(user) {
     try {
         if (user) {
             userId = user.uid;
+            void replayDurableFirestoreMutations({ firestore: db, ownerUid: user.uid });
             state.currentMode = null;
             state.currentPage = 'modeSelect';
             toggleAppVisibility(true);
         } else {
             userId = null;
+            clearDurableMutationQueueSession();
             state.currentMode = null;
             state.selectedClientId = null;
             state.currentPage = 'auth';
@@ -15932,6 +17022,16 @@ syncStatusUnsubscribe = subscribeSyncStatus(() => {
         void schedulePendingStorageDeleteFlush();
     }
 });
+durableMutationQueueUnsubscribe = subscribeDurableMutationQueue(() => {
+    scheduleAppSyncDiagnosticsRefresh();
+});
+pendingMediaQueueUnsubscribe = subscribePendingMediaQueue(({ record } = {}) => {
+    scheduleAppSyncDiagnosticsRefresh();
+    const pendingUrl = String(record?.pendingUrl || '').trim();
+    if (pendingUrl) {
+        schedulePendingMediaRetryUiRefresh(pendingUrl);
+    }
+});
 networkStatusUnsubscribe = subscribeNetworkStatus(() => {
     applyAppConnectivityState();
     const snapshot = getAppNetworkStatus();
@@ -15959,6 +17059,22 @@ void Promise.resolve()
 applyAppConnectivityState();
 
 export function render() {
+    if ((state.currentPage === 'meal' || state.currentPage === 'mealsReport') && !mealPageModule) {
+        deferFullRenderUntilPageModuleReady(state.currentPage, loadMealPageModule);
+        return;
+    }
+    if (
+        (state.currentPage === 'supplements' || state.currentPage === 'cycleReport')
+        && !supplementPageModule
+    ) {
+        deferFullRenderUntilPageModuleReady(state.currentPage, loadSupplementPageModule);
+        return;
+    }
+    if (state.currentPage === 'reports' && !reportsPageModule) {
+        deferFullRenderUntilPageModuleReady(state.currentPage, loadReportsPageModule);
+        return;
+    }
+
     if (state.currentPage === 'programDetails' && !isProgramDetailsMediaPreserveRender) {
         renderProgramDetailsPreservingMedia();
         return;
@@ -16041,8 +17157,13 @@ export function render() {
     } else if (state.currentPage === 'meal') {
         renderMealPage();
     } else if (state.currentPage === 'profile') {
-        renderProfilePage();
-        setupProfileCabinetTopBarTitleSync();
+        void renderProfilePage().then(() => {
+            if (state.currentPage === 'profile') {
+                setupProfileCabinetTopBarTitleSync();
+            }
+        });
+    } else if (state.currentPage === 'syncHistory') {
+        void renderSyncHistoryPage();
     } else if (state.currentPage === 'support') {
         renderSupportPage();
     } else if (state.currentPage === 'accountSecurity') {
@@ -16592,6 +17713,7 @@ onAuthStateChanged(auth, async (user) => {
     if (user) {
         clearExclusiveSessionReadOnly();
         userId = user.uid;
+        void replayDurableFirestoreMutations({ firestore: db, ownerUid: user.uid });
         console.log('🔑 Пользователь вошёл:', userId);
 
         setStartupLoadingStatus('Подготавливаем сессию...');
@@ -16642,6 +17764,7 @@ onAuthStateChanged(auth, async (user) => {
         setStartupLoadingStatus('Готовим экран входа...');
         markStartup('auth-no-user', { runId: bootstrapRunId });
         userId = null;
+        clearDurableMutationQueueSession();
         clearExclusiveSessionReadOnly();
         clearExclusiveSessionRuntime();
         state.currentMode = null;

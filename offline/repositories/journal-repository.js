@@ -1,28 +1,37 @@
+import { doc } from '../firestore-ops.js';
 import {
-    deleteDoc,
-    doc,
-    setDoc,
-    updateDoc,
-    writeBatch
-} from '../firestore-ops.js';
+    scheduleDurableFirestoreBatch,
+    scheduleDurableFirestoreMutation
+} from '../durable-mutation-queue.js';
+
+function scheduleJournalMutation(reference, operation, data = null) {
+    return scheduleDurableFirestoreMutation({
+        key: `firestore:${reference.path}`,
+        firestore: reference.firestore,
+        operation,
+        path: reference.path,
+        data,
+        onError: (error) => {
+            console.error(`[journal-${operation}] failed:`, error);
+        }
+    });
+}
 
 export function createJournalRecord(journalCollection, data) {
     if (!journalCollection) return Promise.reject(new Error('journal_collection_missing'));
 
     const recordRef = doc(journalCollection);
-    void setDoc(recordRef, { ...data }).catch((error) => {
-        console.error('[journal-create] failed:', error);
-    });
-    return Promise.resolve(recordRef);
+    return scheduleJournalMutation(recordRef, 'set', { ...data })
+        .then(() => recordRef);
 }
 
 export function deleteJournalRecord(journalCollection, recordId) {
     if (!journalCollection || !recordId) return Promise.reject(new Error('journal_ref_missing'));
 
-    void deleteDoc(doc(journalCollection, recordId)).catch((error) => {
-        console.error('[journal-delete] failed:', error);
-    });
-    return Promise.resolve();
+    return scheduleJournalMutation(
+        doc(journalCollection, recordId),
+        'delete'
+    ).then(() => undefined);
 }
 
 export function deleteJournalRecordsByIds(firestoreDb, journalCollection, recordIds = []) {
@@ -30,11 +39,14 @@ export function deleteJournalRecordsByIds(firestoreDb, journalCollection, record
     const ids = Array.from(new Set((recordIds || []).filter(Boolean)));
     if (!ids.length) return 0;
 
-    const batch = writeBatch(firestoreDb);
-    ids.forEach((recordId) => {
-        batch.delete(doc(journalCollection, recordId));
-    });
-    void batch.commit().catch((error) => {
+    void scheduleDurableFirestoreBatch({
+        key: `journal-delete:${journalCollection.path}:${ids.slice().sort().join(',')}`,
+        firestore: firestoreDb,
+        actions: ids.map((recordId) => ({
+            operation: 'delete',
+            path: doc(journalCollection, recordId).path
+        }))
+    }).catch((error) => {
         console.error('[journal-delete-batch] failed:', error);
     });
     return ids.length;
@@ -43,30 +55,41 @@ export function deleteJournalRecordsByIds(firestoreDb, journalCollection, record
 export function updateJournalRecord(journalCollection, recordId, patch) {
     if (!journalCollection || !recordId) return Promise.reject(new Error('journal_ref_missing'));
 
-    void updateDoc(doc(journalCollection, recordId), { ...patch }).catch((error) => {
-        console.error('[journal-update] failed:', error);
-    });
-    return Promise.resolve();
+    return scheduleJournalMutation(
+        doc(journalCollection, recordId),
+        'update',
+        { ...patch }
+    ).then(() => undefined);
 }
 
-export function replacePlannedTrainingWithCompleted(firestoreDb, journalCollection, dateStr, trainingRecord, options = {}) {
+export async function replacePlannedTrainingWithCompleted(firestoreDb, journalCollection, dateStr, trainingRecord, options = {}) {
     if (!firestoreDb || !journalCollection) throw new Error('journal_batch_missing');
 
-    const batch = writeBatch(firestoreDb);
-    const plannedRecordIds = Array.from(new Set((options.plannedRecordIds || []).filter(Boolean)));
-
-    plannedRecordIds.forEach((recordId) => {
-        batch.delete(doc(journalCollection, recordId));
-    });
+    const recordIdsToReplace = Array.from(new Set((
+        options.replaceRecordIds || options.plannedRecordIds || []
+    ).filter(Boolean)));
 
     const nextRecordRef = doc(journalCollection);
-    batch.set(nextRecordRef, {
-        ...trainingRecord,
-        isPlanned: false
-    });
-
-    void batch.commit().catch((error) => {
-        console.error('[journal-complete-training] failed:', error);
+    await scheduleDurableFirestoreBatch({
+        key: `journal-complete:${nextRecordRef.path}`,
+        firestore: firestoreDb,
+        actions: [
+            ...recordIdsToReplace.map((recordId) => ({
+                operation: 'delete',
+                path: doc(journalCollection, recordId).path
+            })),
+            {
+                operation: 'set',
+                path: nextRecordRef.path,
+                data: {
+                    ...trainingRecord,
+                    isPlanned: false
+                }
+            }
+        ],
+        onError: (error) => {
+            console.error('[journal-complete-training] failed:', error);
+        }
     });
     return nextRecordRef;
 }

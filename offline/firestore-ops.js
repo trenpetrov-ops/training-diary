@@ -20,6 +20,7 @@ import {
     startAfter,
     startAt,
     updateDoc as firebaseUpdateDoc,
+    waitForPendingWrites,
     where,
     addDoc as firebaseAddDoc,
     writeBatch as firebaseWriteBatch
@@ -168,5 +169,6 @@ export {
     serverTimestamp,
     startAfter,
     startAt,
+    waitForPendingWrites,
     where
 };
