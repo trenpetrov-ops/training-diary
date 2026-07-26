@@ -32,9 +32,10 @@ export function queueProgramExercisesSave(programsCollection, programId, exercis
     const onError = typeof options.onError === 'function' ? options.onError : null;
     const errorMessage = options.errorMessage || 'Не удалось сохранить изменения тренировки';
 
-    void scheduleProgramExercisesSave(programsCollection, programId, exercises, options).catch((error) => {
+    return scheduleProgramExercisesSave(programsCollection, programId, exercises, options).catch((error) => {
         console.error('[program-save] failed:', error);
         onError?.(error, errorMessage);
+        return null;
     });
 }
 
@@ -63,7 +64,7 @@ export function updateProgramDocument(programsCollection, programId, patch) {
         path: programRef.path,
         data: { ...patch },
         onError: (error) => console.error('[program-update] failed:', error)
-    }).then(() => undefined);
+    });
 }
 
 export function deleteProgram(programsCollection, programId) {

@@ -1,16 +1,24 @@
 import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
+import { sanitizeMediaUrl } from '../utils/security.js';
 
 const MEDIA_CACHE_DB_NAME = 'training-diary-media-cache-v1';
 const MEDIA_CACHE_STORE_NAME = 'mediaFiles';
+const MEDIA_CACHE_DB_VERSION = 2;
 const MEDIA_CACHE_DIR = 'media-cache';
 const MEDIA_CACHE_FAST_INDEX_KEY = 'trainingDiary:mediaCacheFastIndex:v1';
 const MEDIA_CACHE_FAST_INDEX_LIMIT = 1500;
+export const MEDIA_CACHE_MAX_BYTES = 600 * 1024 * 1024;
+export const MEDIA_CACHE_TRIM_TO_BYTES = 450 * 1024 * 1024;
+const MEDIA_CACHE_ACCESS_TOUCH_INTERVAL_MS = 60 * 60_000;
 
 const mediaObjectUrlCache = new Map();
+const mediaAccessTouchAt = new Map();
 let mediaCacheDbPromise = null;
 let filesystemCacheAvailablePromise = null;
 let mediaFastIndexMemory = null;
+let mediaCacheMaintenancePromise = null;
+let pendingMediaCacheMaintenanceOptions = null;
 
 function canUseIndexDb() {
     return typeof indexedDB !== 'undefined';
@@ -21,11 +29,18 @@ function canFetchMedia() {
 }
 
 function normalizeCacheUrl(url) {
-    const normalized = String(url || '').trim();
+    const normalized = sanitizeMediaUrl(url, { allowPending: false });
     if (!normalized) return '';
     if (/^(blob:|data:)/i.test(normalized)) return normalized;
     if (!/^https?:\/\//i.test(normalized)) return '';
     return normalized;
+}
+
+function isSafeMediaContentType(value) {
+    const contentType = String(value || '').split(';', 1)[0].trim().toLowerCase();
+    if (!contentType || contentType === 'application/octet-stream') return true;
+    if (contentType === 'image/svg+xml' || contentType === 'text/html') return false;
+    return contentType.startsWith('image/') || contentType.startsWith('video/');
 }
 
 function readMediaFastIndex() {
@@ -52,7 +67,10 @@ function writeMediaFastIndex(index) {
     const source = index && typeof index === 'object' && !Array.isArray(index) ? index : {};
     const entries = Object.entries(source)
         .filter(([url, entry]) => normalizeCacheUrl(url) && entry && typeof entry === 'object')
-        .sort((a, b) => Number(b[1]?.updatedAt || 0) - Number(a[1]?.updatedAt || 0))
+        .sort((a, b) => (
+            Number(b[1]?.lastAccessedAt || b[1]?.updatedAt || 0)
+            - Number(a[1]?.lastAccessedAt || a[1]?.updatedAt || 0)
+        ))
         .slice(0, MEDIA_CACHE_FAST_INDEX_LIMIT);
 
     mediaFastIndexMemory = Object.fromEntries(entries);
@@ -80,6 +98,9 @@ function setMediaFastIndexEntry(url, entry = {}) {
         webPath,
         size: Number(entry.size || 0),
         contentType: String(entry.contentType || ''),
+        ownerUid: String(entry.ownerUid || ''),
+        cycleId: String(entry.cycleId || ''),
+        lastAccessedAt: Number(entry.lastAccessedAt || entry.updatedAt || Date.now()),
         updatedAt: Number(entry.updatedAt || Date.now())
     };
     writeMediaFastIndex(index);
@@ -118,12 +139,21 @@ function openMediaCacheDb() {
 
     if (!mediaCacheDbPromise) {
         mediaCacheDbPromise = new Promise((resolve, reject) => {
-            const request = indexedDB.open(MEDIA_CACHE_DB_NAME, 1);
+            const request = indexedDB.open(MEDIA_CACHE_DB_NAME, MEDIA_CACHE_DB_VERSION);
 
             request.onupgradeneeded = () => {
                 const db = request.result;
-                if (!db.objectStoreNames.contains(MEDIA_CACHE_STORE_NAME)) {
-                    db.createObjectStore(MEDIA_CACHE_STORE_NAME, { keyPath: 'url' });
+                const store = db.objectStoreNames.contains(MEDIA_CACHE_STORE_NAME)
+                    ? request.transaction.objectStore(MEDIA_CACHE_STORE_NAME)
+                    : db.createObjectStore(MEDIA_CACHE_STORE_NAME, { keyPath: 'url' });
+                if (!store.indexNames.contains('byLastAccessedAt')) {
+                    store.createIndex('byLastAccessedAt', 'lastAccessedAt', { unique: false });
+                }
+                if (!store.indexNames.contains('byOwnerUid')) {
+                    store.createIndex('byOwnerUid', 'ownerUid', { unique: false });
+                }
+                if (!store.indexNames.contains('byCycleId')) {
+                    store.createIndex('byCycleId', 'cycleId', { unique: false });
                 }
             };
 
@@ -169,6 +199,67 @@ async function deleteCachedMediaRecord(url) {
     const tx = db.transaction(MEDIA_CACHE_STORE_NAME, 'readwrite');
     await wrapRequest(tx.objectStore(MEDIA_CACHE_STORE_NAME).delete(normalized));
     return true;
+}
+
+async function listCachedMediaRecords() {
+    const db = await openMediaCacheDb();
+    if (!db) return [];
+    const tx = db.transaction(MEDIA_CACHE_STORE_NAME, 'readonly');
+    const records = await wrapRequest(
+        tx.objectStore(MEDIA_CACHE_STORE_NAME).getAll()
+    ).catch(() => []);
+    return Array.isArray(records) ? records : [];
+}
+
+function getMediaCacheRecordActivityAt(record = {}) {
+    return Math.max(
+        Number(record.lastAccessedAt || 0),
+        Number(record.updatedAt || 0),
+        Number(record.createdAt || 0)
+    );
+}
+
+function getMediaCacheContext(options = {}, previous = null) {
+    return {
+        ownerUid: String(options.ownerUid || previous?.ownerUid || '').trim(),
+        cycleId: String(options.cycleId || previous?.cycleId || '').trim()
+    };
+}
+
+async function touchCachedMediaRecord(record, options = {}) {
+    if (!record?.url) return record || null;
+    const now = Date.now();
+    const context = getMediaCacheContext(options, record);
+    const previousAccessAt = getMediaCacheRecordActivityAt(record);
+    const contextChanged = context.ownerUid !== String(record.ownerUid || '')
+        || context.cycleId !== String(record.cycleId || '');
+    if (!contextChanged && now - previousAccessAt < MEDIA_CACHE_ACCESS_TOUCH_INTERVAL_MS) {
+        return record;
+    }
+
+    const updated = {
+        ...record,
+        ...context,
+        createdAt: Number(record.createdAt || record.updatedAt || now),
+        lastAccessedAt: now
+    };
+    await writeCachedMediaRecord(updated).catch(() => false);
+    if (updated.webPath || updated.filePath) {
+        setMediaFastIndexEntry(updated.url, updated);
+    }
+    return updated;
+}
+
+function scheduleCachedMediaTouch(url, options = {}) {
+    const normalized = normalizeCacheUrl(url);
+    if (!normalized || /^(blob:|data:)/i.test(normalized)) return;
+    const now = Date.now();
+    const lastTouchAt = Number(mediaAccessTouchAt.get(normalized) || 0);
+    if (now - lastTouchAt < MEDIA_CACHE_ACCESS_TOUCH_INTERVAL_MS) return;
+    mediaAccessTouchAt.set(normalized, now);
+    void readCachedMediaRecord(normalized)
+        .then((record) => touchCachedMediaRecord(record, options))
+        .catch(() => {});
 }
 
 function revokeCachedObjectUrl(url) {
@@ -345,6 +436,37 @@ async function writeFilesystemMediaBlob(url, blob, contentType = '') {
     };
 }
 
+function isMediaStorageCapacityError(error) {
+    const code = String(error?.code || '').toLowerCase();
+    const message = String(error?.message || error || '').toLowerCase();
+    return code.includes('quota')
+        || code.includes('no_space')
+        || message.includes('quota')
+        || message.includes('not enough space')
+        || message.includes('no space left')
+        || message.includes('disk full');
+}
+
+async function writeFilesystemMediaBlobWithRecovery(url, blob, contentType, options = {}) {
+    try {
+        return await writeFilesystemMediaBlob(url, blob, contentType);
+    } catch (error) {
+        if (!isMediaStorageCapacityError(error)) throw error;
+        const stats = await getMediaCacheStats();
+        const emergencyFreeBytes = Math.max(
+            50 * 1024 * 1024,
+            Number(blob?.size || 0) * 2
+        );
+        await pruneMediaCache({
+            ownerUid: options.ownerUid,
+            activeCycleId: options.cycleId,
+            force: true,
+            trimToBytes: Math.max(0, stats.totalBytes - emergencyFreeBytes)
+        });
+        return writeFilesystemMediaBlob(url, blob, contentType);
+    }
+}
+
 async function getFilesystemMediaWebPath(filePath) {
     if (!filePath || !(await isFilesystemCacheAvailable())) {
         return '';
@@ -420,6 +542,55 @@ async function deleteFilesystemMediaBlob(filePath) {
     }
 }
 
+export async function reconcileMediaCacheStorage(options = {}) {
+    if (
+        !(await isFilesystemCacheAvailable())
+        || typeof Filesystem?.readdir !== 'function'
+    ) {
+        return { ok: true, skipped: 'filesystem-unavailable', removedRecords: 0, removedFiles: 0 };
+    }
+
+    const records = await listCachedMediaRecords();
+    let removedRecords = 0;
+    for (const record of records) {
+        if (!record?.filePath) continue;
+        if (await filesystemMediaExists(record.filePath)) continue;
+        revokeCachedObjectUrl(record.url);
+        deleteMediaFastIndexEntry(record.url);
+        if (await deleteCachedMediaRecord(record.url).catch(() => false)) {
+            removedRecords += 1;
+        }
+    }
+
+    const currentRecords = removedRecords > 0 ? await listCachedMediaRecords() : records;
+    const indexedPaths = new Set(
+        currentRecords.map((record) => String(record?.filePath || '').trim()).filter(Boolean)
+    );
+    const minOrphanAgeMs = Math.max(
+        60 * 60_000,
+        Number(options.minOrphanAgeMs || 24 * 60 * 60_000)
+    );
+    const staleBefore = Date.now() - minOrphanAgeMs;
+    const directory = await Filesystem.readdir({
+        path: MEDIA_CACHE_DIR,
+        directory: Directory.Data
+    }).catch(() => ({ files: [] }));
+    let removedFiles = 0;
+    for (const entry of Array.isArray(directory?.files) ? directory.files : []) {
+        const name = String(entry?.name || '').trim();
+        if (!name) continue;
+        const filePath = `${MEDIA_CACHE_DIR}/${name}`;
+        if (indexedPaths.has(filePath)) continue;
+        const modifiedAt = Math.max(0, Number(entry?.mtime || entry?.ctime || 0) || 0);
+        if (!modifiedAt || modifiedAt > staleBefore) continue;
+        if (await deleteFilesystemMediaBlob(filePath)) {
+            removedFiles += 1;
+        }
+    }
+
+    return { ok: true, removedRecords, removedFiles };
+}
+
 async function readCachedMediaBlob(record) {
     if (!record) return null;
 
@@ -469,6 +640,9 @@ async function prepareFilesystemMediaRecord(record) {
             webPath,
             size: prepared.size,
             contentType: prepared.contentType,
+            ownerUid: prepared.ownerUid,
+            cycleId: prepared.cycleId,
+            lastAccessedAt: prepared.lastAccessedAt,
             updatedAt: prepared.updatedAt || Date.now()
         });
         rememberCachedDisplayUrl(normalized, webPath, { replace: true });
@@ -485,16 +659,31 @@ async function writeMediaBlobToCache(url, blob, options = {}) {
     if (!(blob instanceof Blob) || blob.size <= 0) {
         return { ok: false, skipped: 'empty-blob' };
     }
+    if (blob.size > MEDIA_CACHE_MAX_BYTES) {
+        return { ok: false, skipped: 'item-too-large' };
+    }
 
     const contentType = String(options.contentType || blob.type || '').trim();
     const now = Date.now();
+    const previous = await readCachedMediaRecord(normalized);
+    const context = getMediaCacheContext(options, previous);
+    const recordMetadata = {
+        ...context,
+        createdAt: Number(previous?.createdAt || previous?.updatedAt || now),
+        lastAccessedAt: now,
+        updatedAt: now
+    };
 
     try {
-        const filesystemEntry = await writeFilesystemMediaBlob(normalized, blob, contentType);
+        const filesystemEntry = await writeFilesystemMediaBlobWithRecovery(
+            normalized,
+            blob,
+            contentType,
+            context
+        );
         const filePath = String(filesystemEntry?.path || '').trim();
         const webPath = String(filesystemEntry?.webPath || '').trim();
         if (filePath) {
-            const previous = await readCachedMediaRecord(normalized);
             if (previous?.filePath && previous.filePath !== filePath) {
                 void deleteFilesystemMediaBlob(previous.filePath);
             }
@@ -506,7 +695,7 @@ async function writeMediaBlobToCache(url, blob, options = {}) {
                 webPath,
                 size: Number(blob.size || 0),
                 contentType,
-                updatedAt: now
+                ...recordMetadata
             });
             if (!indexed) {
                 await deleteFilesystemMediaBlob(filePath);
@@ -519,7 +708,7 @@ async function writeMediaBlobToCache(url, blob, options = {}) {
                     webPath,
                     size: Number(blob.size || 0),
                     contentType,
-                    updatedAt: now
+                    ...recordMetadata
                 });
                 rememberCachedDisplayUrl(normalized, webPath, { replace: true });
             } else if (options.warmObjectUrl === true) {
@@ -527,6 +716,10 @@ async function writeMediaBlobToCache(url, blob, options = {}) {
             } else {
                 revokeCachedObjectUrl(normalized);
             }
+            void scheduleMediaCacheMaintenance({
+                ownerUid: context.ownerUid,
+                activeCycleId: context.cycleId
+            });
             return {
                 ok: true,
                 cached: true,
@@ -546,7 +739,7 @@ async function writeMediaBlobToCache(url, blob, options = {}) {
         blob,
         size: Number(blob.size || 0),
         contentType,
-        updatedAt: now
+        ...recordMetadata
     });
     if (!indexed) {
         return { ok: false, skipped: 'index-unavailable' };
@@ -557,6 +750,10 @@ async function writeMediaBlobToCache(url, blob, options = {}) {
     } else {
         revokeCachedObjectUrl(normalized);
     }
+    void scheduleMediaCacheMaintenance({
+        ownerUid: context.ownerUid,
+        activeCycleId: context.cycleId
+    });
 
     return {
         ok: true,
@@ -567,16 +764,20 @@ async function writeMediaBlobToCache(url, blob, options = {}) {
     };
 }
 
-export async function getCachedMediaObjectUrl(url) {
+export async function getCachedMediaObjectUrl(url, options = {}) {
     const normalized = normalizeCacheUrl(url);
     if (!normalized) return null;
     if (/^(blob:|data:)/i.test(normalized)) return normalized;
 
     if (mediaObjectUrlCache.has(normalized)) {
+        scheduleCachedMediaTouch(normalized, options);
         return mediaObjectUrlCache.get(normalized);
     }
 
-    const record = await prepareFilesystemMediaRecord(await readCachedMediaRecord(normalized));
+    const record = await touchCachedMediaRecord(
+        await prepareFilesystemMediaRecord(await readCachedMediaRecord(normalized)),
+        options
+    );
     if (record?.webPath) return record.webPath;
 
     const blob = await readCachedMediaBlob(record);
@@ -598,6 +799,7 @@ export async function cacheRemoteMediaUrl(url, options = {}) {
     if (options.force !== true) {
         const existing = await prepareFilesystemMediaRecord(await readCachedMediaRecord(normalized));
         if (existing?.webPath) {
+            await touchCachedMediaRecord(existing, options);
             return {
                 ok: true,
                 cached: true,
@@ -609,6 +811,7 @@ export async function cacheRemoteMediaUrl(url, options = {}) {
         }
         const cachedBlob = await readCachedMediaBlob(existing);
         if (cachedBlob) {
+            await touchCachedMediaRecord(existing, options);
             if (options.warmObjectUrl === true && !mediaObjectUrlCache.has(normalized)) {
                 rememberCachedObjectUrl(normalized, cachedBlob);
             }
@@ -636,14 +839,24 @@ export async function cacheRemoteMediaUrl(url, options = {}) {
         throw new Error(`media_fetch_failed_${response.status}`);
     }
 
+    const responseContentType = String(response.headers.get('content-type') || '').trim();
+    if (!isSafeMediaContentType(responseContentType)) {
+        throw new Error('media_content_type_not_allowed');
+    }
+
     const blob = await response.blob();
     if (!blob || blob.size <= 0) {
         throw new Error('media_blob_empty');
     }
+    if (!isSafeMediaContentType(blob.type || responseContentType)) {
+        throw new Error('media_blob_type_not_allowed');
+    }
 
     return writeMediaBlobToCache(normalized, blob, {
-        contentType: String(blob.type || response.headers.get('content-type') || '').trim(),
-        warmObjectUrl: options.warmObjectUrl === true
+        contentType: String(blob.type || responseContentType).trim(),
+        warmObjectUrl: options.warmObjectUrl === true,
+        ownerUid: options.ownerUid,
+        cycleId: options.cycleId
     });
 }
 
@@ -658,7 +871,139 @@ export async function deleteCachedMediaUrl(url) {
     if (record?.filePath) {
         await deleteFilesystemMediaBlob(record.filePath);
     }
+    mediaAccessTouchAt.delete(normalized);
     return true;
+}
+
+export async function getMediaCacheStats() {
+    const records = await listCachedMediaRecords();
+    const totalBytes = records.reduce(
+        (sum, record) => sum + Math.max(0, Number(record?.size || 0) || 0),
+        0
+    );
+    return {
+        entries: records.length,
+        totalBytes,
+        records
+    };
+}
+
+export async function pruneMediaCache(options = {}) {
+    const maxBytes = Math.max(1, Number(options.maxBytes || MEDIA_CACHE_MAX_BYTES));
+    const trimToBytes = Math.max(
+        0,
+        Math.min(maxBytes, Number(options.trimToBytes ?? MEDIA_CACHE_TRIM_TO_BYTES))
+    );
+    const requiredBytes = Math.max(0, Number(options.requiredBytes || 0));
+    const activeOwnerUid = String(options.ownerUid || '').trim();
+    const activeCycleId = String(options.activeCycleId || options.cycleId || '').trim();
+    const validCycleIds = new Set(
+        (Array.isArray(options.validCycleIds) ? options.validCycleIds : [])
+            .map((value) => String(value || '').trim())
+            .filter(Boolean)
+    );
+    const protectedUrls = new Set(
+        (Array.isArray(options.protectedUrls) ? options.protectedUrls : [])
+            .map((value) => normalizeCacheUrl(value))
+            .filter(Boolean)
+    );
+    const { records, totalBytes } = await getMediaCacheStats();
+    if (options.force !== true && totalBytes + requiredBytes <= maxBytes) {
+        return {
+            ok: true,
+            checked: records.length,
+            deleted: 0,
+            freedBytes: 0,
+            totalBytes
+        };
+    }
+
+    const targetBytes = Math.max(0, Math.min(trimToBytes, maxBytes - requiredBytes));
+    const candidates = records
+        .filter((record) => normalizeCacheUrl(record?.url) && !protectedUrls.has(record.url))
+        .sort((left, right) => {
+            const priority = (record) => {
+                const ownerUid = String(record?.ownerUid || '').trim();
+                const cycleId = String(record?.cycleId || '').trim();
+                if (activeOwnerUid && ownerUid && ownerUid !== activeOwnerUid) return 0;
+                if (validCycleIds.size > 0 && cycleId && !validCycleIds.has(cycleId)) return 0;
+                if (activeCycleId && cycleId && cycleId !== activeCycleId) return 1;
+                if (!cycleId) return 2;
+                if (cycleId === activeCycleId) return 3;
+                return 2;
+            };
+            return priority(left) - priority(right)
+                || getMediaCacheRecordActivityAt(left) - getMediaCacheRecordActivityAt(right)
+                || String(left?.url || '').localeCompare(String(right?.url || ''));
+        });
+
+    let remainingBytes = totalBytes;
+    let freedBytes = 0;
+    let deleted = 0;
+    for (const record of candidates) {
+        if (remainingBytes <= targetBytes) break;
+        const size = Math.max(0, Number(record?.size || 0) || 0);
+        const removed = await deleteCachedMediaUrl(record.url).catch(() => false);
+        if (!removed) continue;
+        remainingBytes = Math.max(0, remainingBytes - size);
+        freedBytes += size;
+        deleted += 1;
+    }
+
+    return {
+        ok: remainingBytes + requiredBytes <= maxBytes,
+        checked: records.length,
+        deleted,
+        freedBytes,
+        totalBytes: remainingBytes
+    };
+}
+
+function mergeMediaCacheMaintenanceOptions(previous = {}, next = {}) {
+    const previousCycles = Array.isArray(previous.validCycleIds) ? previous.validCycleIds : [];
+    const nextCycles = Array.isArray(next.validCycleIds) ? next.validCycleIds : [];
+    return {
+        ...previous,
+        ...next,
+        validCycleIds: nextCycles.length > 0 ? nextCycles : previousCycles,
+        force: previous.force === true || next.force === true,
+        reconcile: previous.reconcile === true || next.reconcile === true
+    };
+}
+
+export function scheduleMediaCacheMaintenance(options = {}) {
+    if (mediaCacheMaintenancePromise) {
+        pendingMediaCacheMaintenanceOptions = mergeMediaCacheMaintenanceOptions(
+            pendingMediaCacheMaintenanceOptions || {},
+            options
+        );
+        return mediaCacheMaintenancePromise;
+    }
+
+    const runOptions = { ...options };
+    const run = Promise.resolve()
+        .then(async () => {
+            if (runOptions.reconcile === true) {
+                await reconcileMediaCacheStorage(runOptions);
+            }
+            return pruneMediaCache(runOptions);
+        })
+        .catch((error) => {
+            console.warn('[media-cache] maintenance failed:', error);
+            return { ok: false, error };
+        });
+    const trackedRun = run.finally(() => {
+        if (mediaCacheMaintenancePromise === trackedRun) {
+            mediaCacheMaintenancePromise = null;
+        }
+        const pendingOptions = pendingMediaCacheMaintenanceOptions;
+        pendingMediaCacheMaintenanceOptions = null;
+        if (pendingOptions) {
+            void scheduleMediaCacheMaintenance(pendingOptions);
+        }
+    });
+    mediaCacheMaintenancePromise = trackedRun;
+    return trackedRun;
 }
 
 export async function warmCachedMediaUrls(urls = [], options = {}) {
@@ -681,7 +1026,10 @@ export async function warmCachedMediaUrls(urls = [], options = {}) {
         while (cursor < normalizedUrls.length) {
             const currentIndex = cursor;
             cursor += 1;
-            const cachedUrl = await getCachedMediaObjectUrl(normalizedUrls[currentIndex]).catch(() => null);
+            const cachedUrl = await getCachedMediaObjectUrl(
+                normalizedUrls[currentIndex],
+                options
+            ).catch(() => null);
             if (cachedUrl) {
                 warmed += 1;
             } else {

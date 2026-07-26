@@ -3,7 +3,8 @@
     "rules": "storage.rules"
   },
   "firestore": {
-    "rules": "firestore.rules"
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
   },
   "functions": {
     "source": "functions"
@@ -32,6 +33,14 @@
       {
         "source": "/api/session/claim",
         "function": "claimExclusiveSession"
+      },
+      {
+        "source": "/api/session/validate",
+        "function": "validateExclusiveSession"
+      },
+      {
+        "source": "/api/session/release",
+        "function": "releaseExclusiveSession"
       },
       {
         "source": "**",

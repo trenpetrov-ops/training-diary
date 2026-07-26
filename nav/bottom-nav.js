@@ -12,6 +12,11 @@ import {
 } from '../ui/supplement-page-bridge.js';
 import { deriveAppViewPolicy } from '../ui/app-view-policy.js';
 import { buildBottomSyncMessages } from '../offline/sync-diagnostics.js';
+import {
+    refreshBottomNavVisibility,
+    setBottomNavBlocker,
+    setBottomNavPolicyVisible
+} from './bottom-nav-visibility-controller.js';
 
 let bottomNavStylesInjected = false;
 let lottieModulePromise = null;
@@ -142,9 +147,6 @@ export function syncBottomNavSyncDiagnostics(snapshot = null) {
 let mealSearchNavOnBack = null;
 let mealSearchNavOnAction = null;
 let mealSearchNavOnSecondaryAction = null;
-let mealBottomNavSuppressCommitTimer = 0;
-const MEAL_BOTTOM_NAV_SUPPRESS_FADE_MS = 90;
-
 function getMealOverlayNavElements() {
     ensureNavigationMealSearchStructure();
 
@@ -161,43 +163,8 @@ function getMealOverlayNavElements() {
 }
 
 export function setMealBottomNavSuppressed(hidden) {
-    const { nav } = getMealOverlayNavElements();
-    const fon = document.querySelector('.navigation-fon');
-    const shouldHide = Boolean(hidden);
-
-    if (shouldHide) {
-        const alreadyHidden = nav?.classList.contains('navigation--suppressed')
-            || nav?.classList.contains('navigation--suppressed-fade-only');
-
-        if (!alreadyHidden) {
-            nav?.classList.remove('navigation--suppressed-enter');
-            fon?.classList.remove('navigation-fon--suppressed-enter');
-            nav?.classList.add('navigation--suppressed-fade-only');
-            fon?.classList.add('navigation-fon--suppressed-fade-only');
-
-            mealBottomNavSuppressCommitTimer = window.setTimeout(() => {
-                nav?.classList.add('navigation--suppressed-enter');
-                fon?.classList.add('navigation-fon--suppressed-enter');
-                nav?.classList.add('navigation--suppressed');
-                fon?.classList.add('navigation-fon--suppressed');
-                nav?.classList.remove('navigation--suppressed-fade-only');
-                fon?.classList.remove('navigation-fon--suppressed-fade-only');
-                mealBottomNavSuppressCommitTimer = 0;
-            }, MEAL_BOTTOM_NAV_SUPPRESS_FADE_MS);
-        }
-
-        return;
-    }
-
-    if (mealBottomNavSuppressCommitTimer) {
-        clearTimeout(mealBottomNavSuppressCommitTimer);
-        mealBottomNavSuppressCommitTimer = 0;
-    }
-
-    nav?.classList.remove('navigation--suppressed-fade-only', 'navigation--suppressed-enter');
-    fon?.classList.remove('navigation-fon--suppressed-fade-only', 'navigation-fon--suppressed-enter');
-    nav?.classList.remove('navigation--suppressed');
-    fon?.classList.remove('navigation-fon--suppressed');
+    getMealOverlayNavElements();
+    setBottomNavBlocker('meal-overlay', Boolean(hidden), { animate: true });
 }
 
 function setMealBottomNavOverlayVisibility(visible) {
@@ -559,11 +526,8 @@ export function syncSupplementsBottomNavBadge(planData = st()?.supplementPlan) {
 }
 
 export function setBottomNavLayoutFromAppVisibility(isAuthenticated, modeSelected) {
-    const nav = document.querySelector('.navigation');
-    const fon = document.querySelector('.navigation-fon');
     const show = !!(isAuthenticated && modeSelected);
-    if (nav) nav.style.display = show ? 'flex' : 'none';
-    if (fon) fon.style.display = show ? '' : 'none';
+    setBottomNavPolicyVisible(show);
     syncBottomNavTrialCountdown(window.state?.localBuildTrial?.navText || '');
 }
 
@@ -587,14 +551,12 @@ export function syncBottomNavAfterRender(currentPage) {
     const hideNav = !viewPolicy.bottomNavVisible;
 
     if (hideNav) {
-        navEl.style.display = 'none';
-        if (navFon) navFon.style.display = 'none';
+        setBottomNavPolicyVisible(false);
         syncBottomNavTrialCountdown(window.state?.localBuildTrial?.navText || '');
         return;
     }
 
-    navEl.style.display = 'flex';
-    if (navFon) navFon.style.display = '';
+    setBottomNavPolicyVisible(true);
 
     // A normal page must never inherit the temporary hidden state of a subpage.
     setMealBottomNavSuppressed(false);
@@ -606,6 +568,7 @@ export function syncBottomNavAfterRender(currentPage) {
     }
 
     navEl.classList.toggle('navigation--cycle-gate-locked', isBottomNavLocked());
+    refreshBottomNavVisibility();
 
     document.querySelectorAll('.nav-btn').forEach((btn) => btn.classList.remove('active'));
 

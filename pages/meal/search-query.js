@@ -1,3 +1,5 @@
+export const MEAL_SEARCH_INDEX_VERSION = 1;
+
 export function normalizeMealSearchText(value) {
     return String(value || '').toLowerCase().replace(/ё/g, 'е').trim();
 }

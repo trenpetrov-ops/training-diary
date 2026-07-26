@@ -13,16 +13,32 @@ export function buildSyncDiagnosticsSnapshot(options = {}) {
     const mediaRecords = Array.isArray(options.mediaRecords) ? options.mediaRecords : [];
     const online = options.online !== false;
 
-    const queuedDataErrorCount = dataRecords.filter((record) => String(record?.lastError || '').trim()).length;
-    const mediaUploadingCount = mediaRecords.filter((record) => record?.status === 'uploading').length;
+    const quarantinedDataCount = dataRecords.filter((record) => record?.status === 'quarantined').length;
+    const quarantinedMediaCount = mediaRecords.filter((record) => record?.status === 'quarantined').length;
+    const activeDataRecords = dataRecords.filter((record) => record?.status !== 'quarantined');
+    const activeMediaRecords = mediaRecords.filter((record) => record?.status !== 'quarantined');
+    const dataRetryCount = activeDataRecords.filter((record) => (
+        record?.retryable === true
+        && Number(record?.nextRetryAt || 0) > 0
+        && String(record?.lastError || '').trim()
+    )).length;
+    const queuedDataErrorCount = activeDataRecords.filter((record) => (
+        record?.retryable !== true
+        && String(record?.lastError || '').trim()
+    )).length;
+    const mediaUploadingCount = activeMediaRecords.filter((record) => record?.status === 'uploading').length;
     const directMediaUploadCount = Math.max(0, Number(options.directMediaUploadCount) || 0);
-    const mediaErrorCount = mediaRecords.filter((record) => String(record?.lastError || '').trim()).length;
+    const mediaErrorCount = activeMediaRecords.filter((record) => String(record?.lastError || '').trim()).length;
     const directWriteCount = Math.max(0, Number(firestore.pendingWrites) || 0);
-    const dataPendingCount = dataRecords.length + directWriteCount;
+    const dataPendingCount = activeDataRecords.length + directWriteCount;
     const dataErrorCount = queuedDataErrorCount + (firestore.lastError ? 1 : 0);
-    const mediaPendingCount = mediaRecords.length;
-    const lastError = mediaRecords.find((record) => String(record?.lastError || '').trim())?.lastError
-        || dataRecords.find((record) => String(record?.lastError || '').trim())?.lastError
+    const mediaPendingCount = activeMediaRecords.length;
+    const quarantinedCount = quarantinedDataCount + quarantinedMediaCount;
+    const lastError = activeMediaRecords.find((record) => String(record?.lastError || '').trim())?.lastError
+        || activeDataRecords.find((record) => (
+            record?.retryable !== true && String(record?.lastError || '').trim()
+        ))?.lastError
+        || activeDataRecords.find((record) => String(record?.lastError || '').trim())?.lastError
         || firestore.lastError?.message
         || '';
 
@@ -31,9 +47,13 @@ export function buildSyncDiagnosticsSnapshot(options = {}) {
         directWriteCount,
         dataPendingCount,
         dataErrorCount,
+        dataRetryCount,
         mediaPendingCount,
         mediaUploadingCount: mediaUploadingCount + directMediaUploadCount,
         mediaErrorCount,
+        quarantinedDataCount,
+        quarantinedMediaCount,
+        quarantinedCount,
         lastError: String(lastError || '').trim(),
         hasPending: dataPendingCount + mediaPendingCount > 0,
         hasError: dataErrorCount + mediaErrorCount > 0
@@ -48,6 +68,7 @@ export function buildBottomSyncMessages(snapshot = {}, trialText = '') {
         snapshot.online !== false
         && (Number(snapshot.directWriteCount) > 0 || Number(snapshot.dataPendingCount) > 0)
         && Number(snapshot.dataErrorCount) === 0
+        && Number(snapshot.dataRetryCount) === 0
     ) {
         transient.push('Сохраняем изменения…');
     }
@@ -68,12 +89,19 @@ export function buildBottomSyncMessages(snapshot = {}, trialText = '') {
         const count = Number(snapshot.mediaPendingCount);
         messages.push(`В очереди ${count} ${pluralize(count, 'фото', 'фото', 'фото')}`);
     }
+    if (Number(snapshot.dataRetryCount) > 0) {
+        messages.push(`Повторим автоматически: ${Number(snapshot.dataRetryCount)}`);
+    }
     if (Number(snapshot.mediaErrorCount) > 0) {
         messages.push(snapshot.mediaErrorCount === 1
             ? 'Не удалось загрузить фото'
             : `Не загружено фото: ${snapshot.mediaErrorCount}`);
     } else if (Number(snapshot.dataErrorCount) > 0 || snapshot.hasError) {
         messages.push('Ошибка сохранения изменений');
+    }
+
+    if (Number(snapshot.quarantinedCount) > 0) {
+        messages.push(`Локально сохранено: ${Number(snapshot.quarantinedCount)}`);
     }
 
     const normalizedTrial = String(trialText || '').trim();

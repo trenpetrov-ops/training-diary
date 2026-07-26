@@ -1,8 +1,24 @@
 const admin = require('firebase-admin');
 const { onRequest } = require('firebase-functions/v2/https');
 const { onDocumentDeleted, onDocumentWritten } = require('firebase-functions/v2/firestore');
+const { onSchedule } = require('firebase-functions/v2/scheduler');
+const { onObjectDeleted, onObjectFinalized } = require('firebase-functions/v2/storage');
 const { defineSecret } = require('firebase-functions/params');
 const crypto = require('crypto');
+const {
+  collectStorageAssets,
+  mediaAssetId,
+  mediaAssetRetentionDecision,
+  normalizeStoragePath,
+  storageOwnerUid
+} = require('./media-assets');
+const {
+  selectSupplementStructureCheckpoint
+} = require('./supplement-structure');
+const {
+  MEAL_SEARCH_INDEX_VERSION,
+  buildGlobalFoodSearchIndexPatch
+} = require('./meal-search-index');
 
 // Local dev: load functions/.env if present
 try {
@@ -23,6 +39,20 @@ const FATSECRET_CONSUMER_SECRET = defineSecret('FATSECRET_CONSUMER_SECRET');
 
 const FATSECRET_ENDPOINT = 'https://platform.fatsecret.com/rest/server.api';
 const APP_ARTIFACT_ID = admin.app().options.projectId || process.env.GCLOUD_PROJECT || 'training-diary-51f0f';
+const MEDIA_STORAGE_BUCKET = process.env.MEDIA_STORAGE_BUCKET
+  || admin.app().options.storageBucket
+  || 'training-diary-51f0f.firebasestorage.app';
+const MEDIA_ASSET_COLLECTION = 'mediaAssets';
+const MEDIA_ORPHAN_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
+const MEDIA_REFERENCE_PATH_LIMIT = 250;
+const MEDIA_SCAN_CONCURRENCY = 10;
+const MEDIA_CONTAINER_COLLECTIONS = new Set(['clients', 'cycles']);
+const SUPPLEMENT_STRUCTURE_COMPACTION_THRESHOLD = 80;
+const SUPPLEMENT_STRUCTURE_COMPACTION_BATCH_SIZE = 120;
+const SUPPLEMENT_STRUCTURE_CHECKPOINT_LIMIT = 25;
+const GLOBAL_FOOD_SEARCH_MIGRATION_ID = `globalFoodSearchTokensV${MEAL_SEARCH_INDEX_VERSION}`;
+const GLOBAL_FOOD_SEARCH_BATCH_SIZE = 400;
+const GLOBAL_FOOD_SEARCH_MAX_PAGES_PER_RUN = 20;
 
 const DAILY_LIMIT = 5000;
 const PER_USER_DAILY_LIMIT = 250;
@@ -270,6 +300,29 @@ function getUserAuthSessionRef(uid) {
   return admin
     .firestore()
     .doc(`artifacts/${APP_ARTIFACT_ID}/users/${uid}/private/authSession`);
+}
+
+function hashSessionDeviceId(deviceId) {
+  const normalized = normalizeSessionString(deviceId, 160);
+  return normalized
+    ? crypto.createHash('sha256').update(normalized, 'utf8').digest('hex')
+    : '';
+}
+
+function readSessionTokenVersion(decoded) {
+  const value = Number(decoded?.tdSessionVersion || 0);
+  return Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+
+function readSessionTokenDeviceHash(decoded) {
+  return normalizeSessionString(decoded?.tdSessionDeviceHash, 80);
+}
+
+async function createExclusiveSessionCustomToken(uid, version, deviceHash) {
+  return admin.auth().createCustomToken(uid, {
+    tdSessionVersion: version,
+    tdSessionDeviceHash: deviceHash
+  });
 }
 
 function isIsoDayString(value) {
@@ -534,6 +587,8 @@ exports.claimExclusiveSession = onRequest(
       const platform = normalizeSessionString(req.body?.platform, 80);
       const deviceLabel = normalizeSessionString(req.body?.deviceLabel, 120);
       const previewOnly = req.body?.previewOnly === true;
+      const takeoverConfirmed = req.body?.takeoverConfirmed === true;
+      const deviceHash = hashSessionDeviceId(deviceId);
 
       if (!uid || !Number.isFinite(authTime) || authTime <= 0) {
         return jsonResponse(res, 401, { ok: false, error: 'invalid_token' });
@@ -548,12 +603,15 @@ exports.claimExclusiveSession = onRequest(
         const current = snap.exists ? (snap.data() || {}) : {};
         const currentMinAuthTime = Number(current.minAuthTime || 0);
         const currentDeviceId = normalizeSessionString(current.activeDeviceId, 160);
+        const currentDeviceHash = normalizeSessionString(current.activeDeviceHash, 80)
+          || hashSessionDeviceId(currentDeviceId);
 
         if (currentMinAuthTime > authTime) {
           return {
             ok: false,
             error: 'stale_session',
             activeDeviceId: currentDeviceId || null,
+            activeDeviceHash: currentDeviceHash || null,
             activeDeviceLabel: normalizeSessionString(current.deviceLabel, 120) || null,
             minAuthTime: currentMinAuthTime || 0
           };
@@ -568,22 +626,42 @@ exports.claimExclusiveSession = onRequest(
             previewOnly: true,
             wouldTakeOver,
             activeDeviceId: currentDeviceId || null,
+            activeDeviceHash: currentDeviceHash || null,
             activeDeviceLabel: currentDeviceLabel || null,
             minAuthTime: currentMinAuthTime || 0,
             version: Number(current.version || 0) || 0
           };
         }
 
-        const version = (Number(current.version || 0) || 0) + 1;
+        if (wouldTakeOver && !takeoverConfirmed) {
+          return {
+            ok: false,
+            error: 'takeover_confirmation_required',
+            activeDeviceId: currentDeviceId || null,
+            activeDeviceLabel: currentDeviceLabel || null,
+            minAuthTime: currentMinAuthTime || 0
+          };
+        }
+
+        const sameDevice = Boolean(currentDeviceId && currentDeviceId === deviceId);
+        const currentVersion = Math.max(0, Number(current.version || 0) || 0);
+        const version = sameDevice && currentVersion > 0
+          ? currentVersion
+          : Math.max(1, currentVersion + 1);
         const tookOver = wouldTakeOver;
         const payload = {
           activeDeviceId: deviceId,
-          minAuthTime: authTime,
+          activeDeviceHash: deviceHash,
+          minAuthTime: sameDevice
+            ? Math.max(currentMinAuthTime, authTime)
+            : authTime,
           version,
           lastSeenAt: admin.firestore.FieldValue.serverTimestamp(),
-          claimedAt: admin.firestore.FieldValue.serverTimestamp(),
           updatedAt: admin.firestore.FieldValue.serverTimestamp()
         };
+        if (!sameDevice) {
+          payload.claimedAt = admin.firestore.FieldValue.serverTimestamp();
+        }
 
         if (!snap.exists) {
           payload.createdAt = admin.firestore.FieldValue.serverTimestamp();
@@ -602,8 +680,13 @@ exports.claimExclusiveSession = onRequest(
           deviceId,
           authTime,
           version,
+          deviceHash,
           tookOver,
-          previousDeviceId: tookOver ? currentDeviceId : null
+          previousDeviceId: tookOver ? currentDeviceId : null,
+          requiresSessionToken: (
+            readSessionTokenVersion(decoded) !== version
+            || readSessionTokenDeviceHash(decoded) !== deviceHash
+          )
         };
       });
 
@@ -611,7 +694,14 @@ exports.claimExclusiveSession = onRequest(
         return jsonResponse(res, 409, claimResult);
       }
 
-      claimResult.revokedOtherSessions = false;
+      if (claimResult.requiresSessionToken) {
+        claimResult.reauthCustomToken = await createExclusiveSessionCustomToken(
+          uid,
+          claimResult.version,
+          claimResult.deviceHash
+        );
+      }
+      delete claimResult.requiresSessionToken;
 
       return jsonResponse(res, 200, claimResult);
     } catch (error) {
@@ -619,6 +709,151 @@ exports.claimExclusiveSession = onRequest(
         return jsonResponse(res, 401, { ok: false, error: 'invalid_token' });
       }
       console.error('claimExclusiveSession failed', error);
+      return jsonResponse(res, 500, { ok: false, error: 'internal_error' });
+    }
+  }
+);
+
+exports.validateExclusiveSession = onRequest(
+  {
+    region: 'us-central1'
+  },
+  async (req, res) => {
+    if (withCors(req, res)) return;
+    if (req.method !== 'POST') {
+      return jsonResponse(res, 405, { ok: false, error: 'method_not_allowed' });
+    }
+
+    try {
+      const token = readBearerToken(req);
+      if (!token) {
+        return jsonResponse(res, 401, { ok: false, error: 'missing_token' });
+      }
+      const decoded = await admin.auth().verifyIdToken(token);
+      const uid = normalizeSessionString(decoded?.uid, 128);
+      const authTime = Number(decoded?.auth_time || 0);
+      const deviceId = normalizeSessionString(req.body?.deviceId, 160);
+      const deviceHash = hashSessionDeviceId(deviceId);
+      if (!uid || !deviceId || !deviceHash || !Number.isFinite(authTime) || authTime <= 0) {
+        return jsonResponse(res, 401, { ok: false, error: 'invalid_session_identity' });
+      }
+
+      const sessionRef = getUserAuthSessionRef(uid);
+      const snapshot = await sessionRef.get();
+      if (!snapshot.exists) {
+        return jsonResponse(res, 409, { ok: false, error: 'session_unclaimed' });
+      }
+      const session = snapshot.data() || {};
+      const activeDeviceId = normalizeSessionString(session.activeDeviceId, 160);
+      const activeDeviceHash = normalizeSessionString(session.activeDeviceHash, 80)
+        || hashSessionDeviceId(activeDeviceId);
+      const minAuthTime = Number(session.minAuthTime || 0);
+      const version = Math.max(0, Number(session.version || 0) || 0);
+
+      if (
+        !activeDeviceId
+        || activeDeviceId !== deviceId
+        || activeDeviceHash !== deviceHash
+        || minAuthTime > authTime
+      ) {
+        return jsonResponse(res, 409, {
+          ok: false,
+          error: 'stale_session',
+          activeDeviceLabel: normalizeSessionString(session.deviceLabel, 120) || null,
+          minAuthTime,
+          version
+        });
+      }
+      if (!version) {
+        return jsonResponse(res, 409, { ok: false, error: 'session_unversioned' });
+      }
+
+      const tokenVersion = readSessionTokenVersion(decoded);
+      const tokenDeviceHash = readSessionTokenDeviceHash(decoded);
+      const requiresSessionToken = (
+        tokenVersion !== version
+        || tokenDeviceHash !== deviceHash
+      );
+      const payload = {
+        ok: true,
+        deviceId,
+        deviceHash,
+        version,
+        authTime,
+        reauthCustomToken: requiresSessionToken
+          ? await createExclusiveSessionCustomToken(uid, version, deviceHash)
+          : null
+      };
+
+      await sessionRef.set({
+        activeDeviceHash: deviceHash,
+        lastSeenAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      }, { merge: true });
+
+      return jsonResponse(res, 200, payload);
+    } catch (error) {
+      if (String(error?.code || '').startsWith('auth/')) {
+        return jsonResponse(res, 401, { ok: false, error: 'invalid_token' });
+      }
+      console.error('validateExclusiveSession failed', error);
+      return jsonResponse(res, 500, { ok: false, error: 'internal_error' });
+    }
+  }
+);
+
+exports.releaseExclusiveSession = onRequest(
+  {
+    region: 'us-central1'
+  },
+  async (req, res) => {
+    if (withCors(req, res)) return;
+    if (req.method !== 'POST') {
+      return jsonResponse(res, 405, { ok: false, error: 'method_not_allowed' });
+    }
+
+    try {
+      const token = readBearerToken(req);
+      if (!token) {
+        return jsonResponse(res, 401, { ok: false, error: 'missing_token' });
+      }
+      const decoded = await admin.auth().verifyIdToken(token);
+      const uid = normalizeSessionString(decoded?.uid, 128);
+      const deviceId = normalizeSessionString(req.body?.deviceId, 160);
+      const deviceHash = hashSessionDeviceId(deviceId);
+      if (!uid || !deviceId || !deviceHash) {
+        return jsonResponse(res, 400, { ok: false, error: 'invalid_session_identity' });
+      }
+
+      const sessionRef = getUserAuthSessionRef(uid);
+      const result = await admin.firestore().runTransaction(async (tx) => {
+        const snapshot = await tx.get(sessionRef);
+        if (!snapshot.exists) return { ok: true, released: false };
+        const session = snapshot.data() || {};
+        const activeDeviceId = normalizeSessionString(session.activeDeviceId, 160);
+        const activeDeviceHash = normalizeSessionString(session.activeDeviceHash, 80)
+          || hashSessionDeviceId(activeDeviceId);
+        if (activeDeviceId !== deviceId || activeDeviceHash !== deviceHash) {
+          return { ok: true, released: false };
+        }
+
+        tx.set(sessionRef, {
+          activeDeviceId: admin.firestore.FieldValue.delete(),
+          activeDeviceHash: admin.firestore.FieldValue.delete(),
+          deviceLabel: admin.firestore.FieldValue.delete(),
+          platform: admin.firestore.FieldValue.delete(),
+          signedOutAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        }, { merge: true });
+        return { ok: true, released: true };
+      });
+
+      return jsonResponse(res, 200, result);
+    } catch (error) {
+      if (String(error?.code || '').startsWith('auth/')) {
+        return jsonResponse(res, 401, { ok: false, error: 'invalid_token' });
+      }
+      console.error('releaseExclusiveSession failed', error);
       return jsonResponse(res, 500, { ok: false, error: 'internal_error' });
     }
   }
@@ -765,6 +1000,662 @@ exports.fatsecretFoodGet = onRequest(
   }
 );
 
+function globalFoodCatalogRef(appId = APP_ARTIFACT_ID) {
+  return admin.firestore().collection(`artifacts/${appId}/globalFoodCatalog`);
+}
+
+function globalFoodSearchMigrationRef(appId = APP_ARTIFACT_ID) {
+  return admin.firestore().doc(
+    `artifacts/${appId}/systemMigrations/${GLOBAL_FOOD_SEARCH_MIGRATION_ID}`
+  );
+}
+
+async function runGlobalFoodSearchIndexMigration({
+  appId = APP_ARTIFACT_ID,
+  batchSize = GLOBAL_FOOD_SEARCH_BATCH_SIZE,
+  maxPages = GLOBAL_FOOD_SEARCH_MAX_PAGES_PER_RUN
+} = {}) {
+  const db = admin.firestore();
+  const catalog = globalFoodCatalogRef(appId);
+  const migrationRef = globalFoodSearchMigrationRef(appId);
+  const safeBatchSize = Math.max(1, Math.min(Number(batchSize) || 1, 450));
+  const safeMaxPages = Math.max(1, Number(maxPages) || 1);
+  const initialSnapshot = await migrationRef.get();
+  const initialState = initialSnapshot.exists ? initialSnapshot.data() || {} : {};
+
+  if (
+    initialState.status === 'completed'
+    && Number(initialState.searchTokensVersion || 0) === MEAL_SEARCH_INDEX_VERSION
+  ) {
+    return {
+      status: 'completed',
+      scanned: Number(initialState.scanned || 0),
+      updated: Number(initialState.updated || 0),
+      skipped: true
+    };
+  }
+
+  let scanned = Number(initialState.scanned || 0);
+  let updated = Number(initialState.updated || 0);
+  let pagesProcessed = Number(initialState.pagesProcessed || 0);
+  let lastDocumentId = String(initialState.lastDocumentId || '');
+  let hasStartedAt = Boolean(initialState.startedAt);
+
+  try {
+    for (let page = 0; page < safeMaxPages; page += 1) {
+      let pageQuery = catalog
+        .orderBy(admin.firestore.FieldPath.documentId())
+        .limit(safeBatchSize);
+      if (lastDocumentId) {
+        pageQuery = pageQuery.startAfter(lastDocumentId);
+      }
+
+      const pageSnapshot = await pageQuery.get();
+      if (pageSnapshot.empty) {
+        const completedPatch = {
+          migrationId: GLOBAL_FOOD_SEARCH_MIGRATION_ID,
+          searchTokensVersion: MEAL_SEARCH_INDEX_VERSION,
+          status: 'completed',
+          scanned,
+          updated,
+          pagesProcessed,
+          completedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          lastError: admin.firestore.FieldValue.delete()
+        };
+        if (!hasStartedAt) {
+          completedPatch.startedAt = admin.firestore.FieldValue.serverTimestamp();
+        }
+        await migrationRef.set(completedPatch, { merge: true });
+        return { status: 'completed', scanned, updated, skipped: false };
+      }
+
+      const batch = db.batch();
+      let pageUpdated = 0;
+      pageSnapshot.docs.forEach((snapshot) => {
+        const patch = buildGlobalFoodSearchIndexPatch(snapshot.data() || {});
+        if (!Object.keys(patch).length) return;
+        batch.update(snapshot.ref, patch);
+        pageUpdated += 1;
+      });
+
+      const reachedEnd = pageSnapshot.size < safeBatchSize;
+      const nextLastDocumentId = pageSnapshot.docs[pageSnapshot.docs.length - 1].id;
+      const nextScanned = scanned + pageSnapshot.size;
+      const nextUpdated = updated + pageUpdated;
+      const nextPagesProcessed = pagesProcessed + 1;
+
+      const progressPatch = {
+        migrationId: GLOBAL_FOOD_SEARCH_MIGRATION_ID,
+        searchTokensVersion: MEAL_SEARCH_INDEX_VERSION,
+        status: reachedEnd ? 'completed' : 'running',
+        scanned: nextScanned,
+        updated: nextUpdated,
+        pagesProcessed: nextPagesProcessed,
+        lastDocumentId: nextLastDocumentId,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        lastError: admin.firestore.FieldValue.delete()
+      };
+      if (!hasStartedAt) {
+        progressPatch.startedAt = admin.firestore.FieldValue.serverTimestamp();
+      }
+      if (reachedEnd) {
+        progressPatch.completedAt = admin.firestore.FieldValue.serverTimestamp();
+      }
+      batch.set(migrationRef, progressPatch, { merge: true });
+      await batch.commit();
+      lastDocumentId = nextLastDocumentId;
+      scanned = nextScanned;
+      updated = nextUpdated;
+      pagesProcessed = nextPagesProcessed;
+      hasStartedAt = true;
+
+      if (reachedEnd) {
+        return { status: 'completed', scanned, updated, skipped: false };
+      }
+    }
+
+    return {
+      status: 'running',
+      scanned,
+      updated,
+      lastDocumentId,
+      skipped: false
+    };
+  } catch (error) {
+    try {
+      await migrationRef.set({
+        migrationId: GLOBAL_FOOD_SEARCH_MIGRATION_ID,
+        searchTokensVersion: MEAL_SEARCH_INDEX_VERSION,
+        status: 'error',
+        scanned,
+        updated,
+        pagesProcessed,
+        lastDocumentId,
+        lastError: String(error?.message || error || 'unknown_error').slice(0, 500),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      }, { merge: true });
+    } catch (stateError) {
+      console.error('global food search migration state write failed', stateError);
+    }
+    throw error;
+  }
+}
+
+// Keeps products created by older installed builds compatible with the current search schema.
+exports.ensureGlobalFoodSearchIndex = onDocumentWritten(
+  'artifacts/{appId}/globalFoodCatalog/{foodId}',
+  async (event) => {
+    const snapshot = event.data?.after;
+    if (!snapshot?.exists) return;
+    const patch = buildGlobalFoodSearchIndexPatch(snapshot.data() || {});
+    if (!Object.keys(patch).length) return;
+    await snapshot.ref.update(patch);
+  }
+);
+
+// Temporary resumable migration. Remove the schedule after the state document becomes completed.
+exports.migrateGlobalFoodSearchIndex = onSchedule(
+  {
+    schedule: 'every 30 minutes',
+    timeZone: 'UTC',
+    region: 'us-central1',
+    timeoutSeconds: 540,
+    memory: '512MiB',
+    maxInstances: 1,
+    retryCount: 2
+  },
+  async () => {
+    const result = await runGlobalFoodSearchIndexMigration();
+    console.info('global food search index migration', result);
+  }
+);
+
+function mediaAssetRegistry(ownerUid) {
+  return admin.firestore().collection(
+    `artifacts/${APP_ARTIFACT_ID}/users/${ownerUid}/${MEDIA_ASSET_COLLECTION}`
+  );
+}
+
+function timestampMillis(value) {
+  if (value && typeof value.toMillis === 'function') return value.toMillis();
+  const numeric = Number(value || 0);
+  return Number.isFinite(numeric) ? numeric : 0;
+}
+
+function mediaErrorCode(error) {
+  return Number(error?.code || error?.statusCode || 0);
+}
+
+function isStorageNotFound(error) {
+  return mediaErrorCode(error) === 404;
+}
+
+function isStoragePreconditionFailure(error) {
+  return mediaErrorCode(error) === 409 || mediaErrorCode(error) === 412;
+}
+
+function collectSnapshotMediaReferences(snapshot, bucketName, referenceMap) {
+  if (!snapshot?.exists) return;
+  const assets = collectStorageAssets(snapshot.data(), bucketName);
+  assets.forEach((asset) => {
+    const entry = referenceMap.get(asset.assetId) || {
+      asset,
+      referencePaths: new Set()
+    };
+    entry.referencePaths.add(snapshot.ref.path);
+    referenceMap.set(asset.assetId, entry);
+  });
+}
+
+async function collectAllMediaReferences(bucketName) {
+  const usersCollection = admin.firestore().collection(
+    `artifacts/${APP_ARTIFACT_ID}/users`
+  );
+  const userDocuments = await usersCollection.listDocuments();
+  const referenceMap = new Map();
+  const queue = userDocuments.map((ref) => ({
+    ref,
+    snapshot: null,
+    scanChildren: true
+  }));
+  let scannedDocuments = 0;
+
+  while (queue.length) {
+    const chunk = queue.splice(0, MEDIA_SCAN_CONCURRENCY);
+    const scanned = await Promise.all(chunk.map(async ({ ref, snapshot, scanChildren }) => {
+      const documentSnapshot = snapshot || await ref.get();
+      if (!scanChildren) {
+        return { documentSnapshot, childSnapshots: [] };
+      }
+
+      const childCollections = await ref.listCollections();
+      const childSnapshots = await Promise.all(
+        childCollections
+          .filter((collection) => collection.id !== MEDIA_ASSET_COLLECTION)
+          .map(async (collection) => ({
+            collectionId: collection.id,
+            snapshot: await collection.get()
+          }))
+      );
+      return { documentSnapshot, childSnapshots };
+    }));
+
+    scanned.forEach(({ documentSnapshot, childSnapshots }) => {
+      scannedDocuments += documentSnapshot.exists ? 1 : 0;
+      collectSnapshotMediaReferences(documentSnapshot, bucketName, referenceMap);
+      childSnapshots.forEach(({ collectionId, snapshot }) => {
+        snapshot.docs.forEach((documentSnapshot) => {
+          queue.push({
+            ref: documentSnapshot.ref,
+            snapshot: documentSnapshot,
+            scanChildren: MEDIA_CONTAINER_COLLECTIONS.has(collectionId)
+          });
+        });
+      });
+    });
+  }
+
+  return { referenceMap, scannedDocuments };
+}
+
+function storageFileData(file, ownerUid, nowTimestamp) {
+  const storagePath = normalizeStoragePath(file.name);
+  const metadata = file.metadata || {};
+  const pathParts = storagePath.split('/');
+  return {
+    assetId: mediaAssetId(file.bucket.name, storagePath),
+    ownerUid,
+    bucket: file.bucket.name,
+    storagePath,
+    folder: pathParts[2] || '',
+    fileName: pathParts[pathParts.length - 1] || '',
+    contentType: String(metadata.contentType || ''),
+    size: Number(metadata.size || 0) || 0,
+    storageGeneration: String(metadata.generation || ''),
+    uploaderUid: String(metadata.metadata?.uploaderUid || ''),
+    cycleId: String(metadata.metadata?.cycleId || ''),
+    lastScannedAt: nowTimestamp,
+    updatedAt: admin.firestore.FieldValue.serverTimestamp()
+  };
+}
+
+async function deleteOrphanedStorageFile(file) {
+  const generation = String(file.metadata?.generation || '');
+  const options = generation ? { ifGenerationMatch: generation } : undefined;
+  try {
+    await file.delete(options);
+    return { deleted: true, missing: false, replaced: false, error: '' };
+  } catch (error) {
+    if (isStorageNotFound(error)) {
+      return { deleted: true, missing: true, replaced: false, error: '' };
+    }
+    if (isStoragePreconditionFailure(error)) {
+      return { deleted: false, missing: false, replaced: true, error: '' };
+    }
+    return {
+      deleted: false,
+      missing: false,
+      replaced: false,
+      error: String(error?.message || error || 'storage_delete_failed').slice(0, 500)
+    };
+  }
+}
+
+async function reconcileOwnerMediaAssets({
+  ownerUid,
+  files,
+  references,
+  nowMs,
+  confirmReference
+}) {
+  const registry = mediaAssetRegistry(ownerUid);
+  const existingSnapshot = await registry.get();
+  const existingById = new Map(
+    existingSnapshot.docs.map((snapshot) => [snapshot.id, snapshot.data() || {}])
+  );
+  const filesById = new Map();
+  const nowTimestamp = admin.firestore.Timestamp.fromMillis(nowMs);
+  const bulkWriter = admin.firestore().bulkWriter();
+  const stats = {
+    active: 0,
+    orphaned: 0,
+    deleted: 0,
+    missing: 0,
+    deleteErrors: 0
+  };
+
+  files.forEach((file) => {
+    const assetId = mediaAssetId(file.bucket.name, file.name);
+    filesById.set(assetId, file);
+  });
+
+  for (const [assetId, file] of filesById.entries()) {
+    const existing = existingById.get(assetId) || {};
+    const referenceEntry = references.get(assetId);
+    const referencePaths = Array.from(referenceEntry?.referencePaths || []).sort();
+    const referenceCount = referencePaths.length;
+    const ref = registry.doc(assetId);
+    const baseData = storageFileData(file, ownerUid, nowTimestamp);
+    const firstSeenAt = existing.firstSeenAt || nowTimestamp;
+
+    if (referenceCount > 0) {
+      bulkWriter.set(ref, {
+        ...baseData,
+        firstSeenAt,
+        status: 'active',
+        referenceCount,
+        referencePaths: referencePaths.slice(0, MEDIA_REFERENCE_PATH_LIMIT),
+        referencesTruncated: referenceCount > MEDIA_REFERENCE_PATH_LIMIT,
+        lastReferencedAt: nowTimestamp,
+        orphanedAt: null,
+        deleteAfter: null,
+        deletedAt: null,
+        lastError: null
+      }, { merge: true });
+      stats.active += 1;
+      continue;
+    }
+
+    const retention = mediaAssetRetentionDecision({
+      referenceCount,
+      orphanedAtMs: timestampMillis(existing.orphanedAt),
+      nowMs,
+      graceMs: MEDIA_ORPHAN_GRACE_MS
+    });
+    if (retention.action === 'keep') {
+      bulkWriter.set(ref, {
+        ...baseData,
+        firstSeenAt,
+        status: 'orphaned',
+        referenceCount: 0,
+        referencePaths: [],
+        referencesTruncated: false,
+        orphanedAt: admin.firestore.Timestamp.fromMillis(retention.orphanedAtMs),
+        deleteAfter: admin.firestore.Timestamp.fromMillis(retention.deleteAfterMs),
+        deletedAt: null,
+        lastError: null
+      }, { merge: true });
+      stats.orphaned += 1;
+      continue;
+    }
+
+    const confirmedReferenceEntry = typeof confirmReference === 'function'
+      ? await confirmReference(assetId)
+      : null;
+    const confirmedReferencePaths = Array.from(
+      confirmedReferenceEntry?.referencePaths || []
+    ).sort();
+    if (confirmedReferencePaths.length > 0) {
+      bulkWriter.set(ref, {
+        ...baseData,
+        firstSeenAt,
+        status: 'active',
+        referenceCount: confirmedReferencePaths.length,
+        referencePaths: confirmedReferencePaths.slice(0, MEDIA_REFERENCE_PATH_LIMIT),
+        referencesTruncated: confirmedReferencePaths.length > MEDIA_REFERENCE_PATH_LIMIT,
+        lastReferencedAt: nowTimestamp,
+        orphanedAt: null,
+        deleteAfter: null,
+        deletedAt: null,
+        lastError: null
+      }, { merge: true });
+      stats.active += 1;
+      continue;
+    }
+
+    const deletion = await deleteOrphanedStorageFile(file);
+    if (deletion.replaced) {
+      // A newer generation now exists at this path. Its finalize event owns the registry update.
+      stats.orphaned += 1;
+    } else if (deletion.deleted) {
+      bulkWriter.set(ref, {
+        ...baseData,
+        firstSeenAt,
+        status: 'deleted',
+        referenceCount: 0,
+        referencePaths: [],
+        referencesTruncated: false,
+        deletedAt: nowTimestamp,
+        lastError: null
+      }, { merge: true });
+      stats.deleted += 1;
+    } else {
+      bulkWriter.set(ref, {
+        ...baseData,
+        firstSeenAt,
+        status: 'delete_error',
+        referenceCount: 0,
+        referencePaths: [],
+        referencesTruncated: false,
+        orphanedAt: admin.firestore.Timestamp.fromMillis(retention.orphanedAtMs),
+        deleteAfter: admin.firestore.Timestamp.fromMillis(retention.deleteAfterMs),
+        lastError: deletion.error
+      }, { merge: true });
+      stats.deleteErrors += 1;
+    }
+  }
+
+  const missingAssetIds = new Set([
+    ...references.keys(),
+    ...existingById.keys()
+  ]);
+  filesById.forEach((_, assetId) => missingAssetIds.delete(assetId));
+
+  missingAssetIds.forEach((assetId) => {
+    const existing = existingById.get(assetId) || {};
+    const referenceEntry = references.get(assetId);
+    const referencePaths = Array.from(referenceEntry?.referencePaths || []).sort();
+    const referenceCount = referencePaths.length;
+    const asset = referenceEntry?.asset || {};
+    bulkWriter.set(registry.doc(assetId), {
+      assetId,
+      ownerUid,
+      bucket: String(asset.bucket || existing.bucket || ''),
+      storagePath: String(asset.storagePath || existing.storagePath || ''),
+      firstSeenAt: existing.firstSeenAt || nowTimestamp,
+      status: referenceCount > 0 ? 'missing' : 'deleted',
+      referenceCount,
+      referencePaths: referencePaths.slice(0, MEDIA_REFERENCE_PATH_LIMIT),
+      referencesTruncated: referenceCount > MEDIA_REFERENCE_PATH_LIMIT,
+      lastScannedAt: nowTimestamp,
+      deletedAt: existing.deletedAt || nowTimestamp,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    }, { merge: true });
+    if (referenceCount > 0) stats.missing += 1;
+  });
+
+  await bulkWriter.close();
+  return stats;
+}
+
+async function reconcileAllMediaAssets() {
+  const bucket = admin.storage().bucket(MEDIA_STORAGE_BUCKET);
+  const [{ referenceMap, scannedDocuments }, [files]] = await Promise.all([
+    collectAllMediaReferences(bucket.name),
+    bucket.getFiles({ prefix: 'users/' })
+  ]);
+  const filesByOwner = new Map();
+  const referencesByOwner = new Map();
+
+  files.forEach((file) => {
+    if (!file.name || file.name.endsWith('/')) return;
+    const ownerUid = storageOwnerUid(file.name);
+    if (!ownerUid) return;
+    const ownerFiles = filesByOwner.get(ownerUid) || [];
+    ownerFiles.push(file);
+    filesByOwner.set(ownerUid, ownerFiles);
+  });
+
+  referenceMap.forEach((entry, assetId) => {
+    const ownerUid = entry.asset.ownerUid;
+    if (!ownerUid) return;
+    const ownerReferences = referencesByOwner.get(ownerUid) || new Map();
+    ownerReferences.set(assetId, entry);
+    referencesByOwner.set(ownerUid, ownerReferences);
+  });
+
+  const ownerUids = new Set([
+    ...filesByOwner.keys(),
+    ...referencesByOwner.keys()
+  ]);
+  const totals = {
+    owners: ownerUids.size,
+    files: files.length,
+    scannedDocuments,
+    active: 0,
+    orphaned: 0,
+    deleted: 0,
+    missing: 0,
+    deleteErrors: 0
+  };
+  const nowMs = Date.now();
+  let confirmationReferenceMapPromise = null;
+  const confirmReference = async (assetId) => {
+    if (!confirmationReferenceMapPromise) {
+      confirmationReferenceMapPromise = collectAllMediaReferences(bucket.name)
+        .then(({ referenceMap: confirmedReferenceMap }) => confirmedReferenceMap);
+    }
+    const confirmedReferenceMap = await confirmationReferenceMapPromise;
+    return confirmedReferenceMap.get(assetId) || null;
+  };
+
+  for (const ownerUid of ownerUids) {
+    const stats = await reconcileOwnerMediaAssets({
+      ownerUid,
+      files: filesByOwner.get(ownerUid) || [],
+      references: referencesByOwner.get(ownerUid) || new Map(),
+      nowMs,
+      confirmReference
+    });
+    Object.keys(stats).forEach((key) => {
+      totals[key] += stats[key];
+    });
+  }
+
+  console.log('Media asset reconciliation completed', totals);
+  if (totals.deleteErrors > 0) {
+    console.error('Media asset reconciliation has pending delete errors', totals);
+  }
+  return totals;
+}
+
+exports.registerUploadedMediaAsset = onObjectFinalized(
+  {
+    bucket: MEDIA_STORAGE_BUCKET,
+    region: 'us-central1',
+    timeoutSeconds: 60,
+    memory: '256MiB',
+    maxInstances: 10
+  },
+  async (event) => {
+    const object = event.data;
+    const storagePath = normalizeStoragePath(object?.name);
+    const bucketName = String(object?.bucket || '');
+    const ownerUid = storageOwnerUid(storagePath);
+    if (!ownerUid || !bucketName) return;
+
+    const assetId = mediaAssetId(bucketName, storagePath);
+    const ref = mediaAssetRegistry(ownerUid).doc(assetId);
+    const nowTimestamp = admin.firestore.Timestamp.now();
+    await admin.firestore().runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(ref);
+      const existing = snapshot.exists ? snapshot.data() || {} : {};
+      const referenceCount = Number(existing.referenceCount || 0);
+      const orphanedAt = existing.orphanedAt || nowTimestamp;
+      transaction.set(ref, {
+        assetId,
+        ownerUid,
+        bucket: bucketName,
+        storagePath,
+        folder: storagePath.split('/')[2] || '',
+        fileName: storagePath.split('/').pop() || '',
+        contentType: String(object.contentType || ''),
+        size: Number(object.size || 0) || 0,
+        storageGeneration: String(object.generation || ''),
+        uploaderUid: String(object.metadata?.uploaderUid || ''),
+        cycleId: String(object.metadata?.cycleId || ''),
+        firstSeenAt: existing.firstSeenAt || nowTimestamp,
+        status: referenceCount > 0 ? 'active' : 'pending',
+        referenceCount,
+        referencePaths: Array.isArray(existing.referencePaths) ? existing.referencePaths : [],
+        referencesTruncated: existing.referencesTruncated === true,
+        orphanedAt: referenceCount > 0 ? null : orphanedAt,
+        deleteAfter: referenceCount > 0
+          ? null
+          : admin.firestore.Timestamp.fromMillis(
+            timestampMillis(orphanedAt) + MEDIA_ORPHAN_GRACE_MS
+          ),
+        deletedAt: null,
+        lastError: null,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      }, { merge: true });
+    });
+  }
+);
+
+exports.markDeletedMediaAsset = onObjectDeleted(
+  {
+    bucket: MEDIA_STORAGE_BUCKET,
+    region: 'us-central1',
+    timeoutSeconds: 60,
+    memory: '256MiB',
+    maxInstances: 10
+  },
+  async (event) => {
+    const object = event.data;
+    const storagePath = normalizeStoragePath(object?.name);
+    const bucketName = String(object?.bucket || '');
+    const ownerUid = storageOwnerUid(storagePath);
+    if (!ownerUid || !bucketName) return;
+
+    const assetId = mediaAssetId(bucketName, storagePath);
+    const ref = mediaAssetRegistry(ownerUid).doc(assetId);
+    await admin.firestore().runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(ref);
+      const existing = snapshot.exists ? snapshot.data() || {} : {};
+      const registeredGeneration = String(existing.storageGeneration || '');
+      const deletedGeneration = String(object.generation || '');
+      if (
+        registeredGeneration
+        && deletedGeneration
+        && registeredGeneration !== deletedGeneration
+      ) {
+        return;
+      }
+
+      const referenceCount = Number(existing.referenceCount || 0);
+      transaction.set(ref, {
+        assetId,
+        ownerUid,
+        bucket: bucketName,
+        storagePath,
+        status: referenceCount > 0 ? 'missing' : 'deleted',
+        deletedAt: admin.firestore.Timestamp.now(),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      }, { merge: true });
+    });
+  }
+);
+
+exports.reconcileMediaAssetRegistry = onSchedule(
+  {
+    schedule: '17 3 * * *',
+    timeZone: 'UTC',
+    region: 'us-central1',
+    timeoutSeconds: 540,
+    memory: '1GiB',
+    maxInstances: 1,
+    retryCount: 2
+  },
+  async () => {
+    const totals = await reconcileAllMediaAssets();
+    if (totals.deleteErrors > 0) {
+      throw new Error(`media_asset_delete_errors:${totals.deleteErrors}`);
+    }
+  }
+);
+
 async function deleteJournalRecordsForCycle(appId, userId, cycleId) {
   const journal = admin.firestore().collection(
     `artifacts/${appId}/users/${userId}/journal`
@@ -862,6 +1753,143 @@ async function compactSupplementDoseWriters(documentRef) {
   });
 }
 
+async function compactSupplementStructureOperations(documentRef) {
+  if (!documentRef) return;
+  const collectionRef = documentRef.parent;
+  const baseRef = collectionRef.doc('structure_base_v3');
+  const legacySnapshotRef = collectionRef.doc('structure_server_compacted');
+
+  await admin.firestore().runTransaction(async (tx) => {
+    const [baseSnapshot, operationSnapshot, checkpointSnapshot] = await Promise.all([
+      tx.get(baseRef),
+      tx.get(
+        collectionRef
+          .where('kind', '==', 'structure-op-v3')
+          .orderBy('updatedAt', 'asc')
+          .orderBy(admin.firestore.FieldPath.documentId(), 'asc')
+          .limit(SUPPLEMENT_STRUCTURE_COMPACTION_BATCH_SIZE + 1)
+      ),
+      tx.get(
+        collectionRef
+          .where('kind', '==', 'structure-checkpoint-v3')
+          .limit(SUPPLEMENT_STRUCTURE_CHECKPOINT_LIMIT)
+      )
+    ]);
+    const currentBase = baseSnapshot.exists ? baseSnapshot.data() : {};
+    const hasPersistedConflicts = Array.isArray(currentBase?.replayState?.conflicts)
+      && currentBase.replayState.conflicts.length > 0;
+    const hasCheckpointConflicts = checkpointSnapshot.docs.some((item) => (
+      Array.isArray(item.data()?.conflicts)
+      && item.data().conflicts.length > 0
+    ));
+    const minimumOperationCount = hasPersistedConflicts || hasCheckpointConflicts
+      ? 1
+      : SUPPLEMENT_STRUCTURE_COMPACTION_THRESHOLD;
+    if (operationSnapshot.size < minimumOperationCount) {
+      return;
+    }
+
+    const selection = selectSupplementStructureCheckpoint({
+      operations: operationSnapshot.docs.map((item) => ({
+        id: item.id,
+        ...item.data()
+      })),
+      checkpoints: checkpointSnapshot.docs.map((item) => ({
+        id: item.id,
+        ...item.data()
+      })),
+      baseGeneration: Number(currentBase?.generation || 0),
+      minimumOperationCount
+    });
+    if (!selection) return;
+
+    const nextGeneration = Number(currentBase?.generation || 0) + 1;
+    const serverTimestamp = admin.firestore.FieldValue.serverTimestamp();
+    const compactedPlan = selection.checkpoint.plan;
+    tx.set(baseRef, {
+      kind: 'structure-base-v3',
+      schemaVersion: 3,
+      generation: nextGeneration,
+      plan: compactedPlan,
+      replayState: selection.checkpoint.replayState || {},
+      compactedOperationIds: selection.operationIds,
+      updatedAt: serverTimestamp
+    }, { merge: false });
+    // Old installed builds still read structure-v2, so keep one materialized fallback.
+    tx.set(legacySnapshotRef, {
+      kind: 'structure-v2',
+      plan: compactedPlan,
+      clientUpdatedAt: Date.now(),
+      updatedAt: serverTimestamp
+    }, { merge: false });
+    operationSnapshot.docs.forEach((item) => {
+      const operationId = String(item.data()?.operationId || item.id || '').trim();
+      if (selection.operationIdSet.has(operationId)) {
+        tx.delete(item.ref);
+      }
+    });
+    checkpointSnapshot.docs.forEach((item) => {
+      if (Number(item.data()?.baseGeneration || 0) === Number(currentBase?.generation || 0)) {
+        tx.delete(item.ref);
+      }
+    });
+  });
+}
+
+function supplementStructureConflictDocumentId(conflictKey) {
+  return `structure_conflict_${crypto
+    .createHash('sha256')
+    .update(String(conflictKey || ''), 'utf8')
+    .digest('hex')
+    .slice(0, 40)}`;
+}
+
+async function syncSupplementStructureConflictDocuments(baseSnapshot) {
+  if (!baseSnapshot?.exists || baseSnapshot.data()?.kind !== 'structure-base-v3') return;
+  const collectionRef = baseSnapshot.ref.parent;
+  await admin.firestore().runTransaction(async (tx) => {
+    const [currentBaseSnapshot, existingSnapshot] = await Promise.all([
+      tx.get(baseSnapshot.ref),
+      tx.get(collectionRef.where('kind', '==', 'structure-conflict-v3'))
+    ]);
+    if (
+      !currentBaseSnapshot.exists
+      || currentBaseSnapshot.data()?.kind !== 'structure-base-v3'
+    ) {
+      return;
+    }
+
+    const baseData = currentBaseSnapshot.data() || {};
+    const conflicts = Array.isArray(baseData.replayState?.conflicts)
+      ? baseData.replayState.conflicts.filter((conflict) => conflict?.key)
+      : [];
+    const activeDocumentIds = new Set();
+    const serverTimestamp = admin.firestore.FieldValue.serverTimestamp();
+
+    conflicts.forEach((conflict) => {
+      const conflictKey = String(conflict.key || '').trim();
+      if (!conflictKey) return;
+      const documentId = supplementStructureConflictDocumentId(conflictKey);
+      activeDocumentIds.add(documentId);
+      tx.set(collectionRef.doc(documentId), {
+        kind: 'structure-conflict-v3',
+        schemaVersion: 4,
+        status: 'open',
+        conflictKey,
+        conflict,
+        baseGeneration: Math.max(0, Number(baseData.generation || 0)),
+        updatedAt: serverTimestamp
+      }, { merge: false });
+    });
+
+    existingSnapshot.docs.forEach((snapshot) => {
+      if (!activeDocumentIds.has(snapshot.id)) {
+        tx.delete(snapshot.ref);
+      }
+    });
+  });
+}
+
 exports.compactUserSupplementDoseWriters = onDocumentWritten(
   'artifacts/{appId}/users/{userId}/cycles/{cycleId}/supplements/{dayId}',
   async (event) => compactSupplementDoseWriters(event.data?.after?.ref)
@@ -870,5 +1898,33 @@ exports.compactUserSupplementDoseWriters = onDocumentWritten(
 exports.compactManualClientSupplementDoseWriters = onDocumentWritten(
   'artifacts/{appId}/users/{trainerUid}/clients/{clientId}/cycles/{cycleId}/supplements/{dayId}',
   async (event) => compactSupplementDoseWriters(event.data?.after?.ref)
+);
+
+exports.compactUserSupplementStructureOperations = onDocumentWritten(
+  'artifacts/{appId}/users/{userId}/cycles/{cycleId}/supplements/{docId}',
+  async (event) => {
+    const snapshot = event.data?.after;
+    const kind = snapshot?.exists ? snapshot.data()?.kind : '';
+    if (kind === 'structure-base-v3') {
+      await syncSupplementStructureConflictDocuments(snapshot);
+      return;
+    }
+    if (!['structure-op-v3', 'structure-checkpoint-v3'].includes(kind)) return;
+    await compactSupplementStructureOperations(snapshot.ref);
+  }
+);
+
+exports.compactManualClientSupplementStructureOperations = onDocumentWritten(
+  'artifacts/{appId}/users/{trainerUid}/clients/{clientId}/cycles/{cycleId}/supplements/{docId}',
+  async (event) => {
+    const snapshot = event.data?.after;
+    const kind = snapshot?.exists ? snapshot.data()?.kind : '';
+    if (kind === 'structure-base-v3') {
+      await syncSupplementStructureConflictDocuments(snapshot);
+      return;
+    }
+    if (!['structure-op-v3', 'structure-checkpoint-v3'].includes(kind)) return;
+    await compactSupplementStructureOperations(snapshot.ref);
+  }
 );
 

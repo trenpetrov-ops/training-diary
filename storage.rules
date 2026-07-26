@@ -5,6 +5,29 @@ service firebase.storage {
       return request.auth != null && request.auth.uid == userId;
     }
 
+    function hasActiveWriteSession() {
+      return request.auth != null
+        && request.auth.token.tdSessionVersion is int
+        && request.auth.token.tdSessionVersion > 0
+        && request.auth.token.tdSessionDeviceHash is string
+        && request.auth.token.tdSessionDeviceHash.size() > 0
+        && firestore.exists(
+          /databases/(default)/documents/artifacts/training-diary-51f0f/users/$(request.auth.uid)/private/authSession
+        )
+        && firestore.get(
+          /databases/(default)/documents/artifacts/training-diary-51f0f/users/$(request.auth.uid)/private/authSession
+        ).data.activeDeviceId is string
+        && firestore.get(
+          /databases/(default)/documents/artifacts/training-diary-51f0f/users/$(request.auth.uid)/private/authSession
+        ).data.activeDeviceId.size() > 0
+        && firestore.get(
+          /databases/(default)/documents/artifacts/training-diary-51f0f/users/$(request.auth.uid)/private/authSession
+        ).data.version == request.auth.token.tdSessionVersion
+        && firestore.get(
+          /databases/(default)/documents/artifacts/training-diary-51f0f/users/$(request.auth.uid)/private/authSession
+        ).data.activeDeviceHash == request.auth.token.tdSessionDeviceHash;
+    }
+
     function isActiveLinkedTrainer(userId) {
       return request.auth != null
         && firestore.exists(
@@ -57,24 +80,17 @@ service firebase.storage {
     match /users/{userId}/{allPaths=**} {
       allow read: if isOwner(userId) || trainerCanReadStoredMedia(userId);
 
-      allow create: if (isOwner(userId) || trainerCanWriteRequestedMedia(userId))
+      allow create: if hasActiveWriteSession()
+        && (isOwner(userId) || trainerCanWriteRequestedMedia(userId))
         && request.resource.size <= 31457280
         && (
           request.resource.contentType.matches('image/.*')
           || request.resource.contentType.matches('video/.*')
         );
 
-      allow update: if (isOwner(userId) || (
-          trainerCanReadStoredMedia(userId)
-          && trainerCanWriteRequestedMedia(userId)
-        ))
-        && request.resource.size <= 31457280
-        && (
-          request.resource.contentType.matches('image/.*')
-          || request.resource.contentType.matches('video/.*')
-        );
-
-      allow delete: if isOwner(userId) || trainerCanReadStoredMedia(userId);
+      // Media objects are immutable. Clients remove document references only;
+      // the Admin SDK cleanup job is the sole physical delete authority.
+      allow update, delete: if false;
     }
 
     match /{allPaths=**} {

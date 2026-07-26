@@ -18,6 +18,12 @@ import {
     SWIPE_SPRING_EASE,
     SWIPE_SPRING_MS
 } from './swipe-engine.js';
+import {
+    escapeHtml,
+    sanitizeMediaUrl,
+    sanitizeNavigationUrl,
+    toCssUrl
+} from './utils/security.js';
 
 let mealPageModule = null;
 let mealPageModulePromise = null;
@@ -283,10 +289,14 @@ import {
     updatePassword
 } from "firebase/auth";
 import {
+    clearIndexedDbPersistence,
+    disableNetwork,
+    enableNetwork,
     initializeFirestore,
     memoryLocalCache,
     persistentLocalCache,
-    persistentSingleTabManager
+    persistentSingleTabManager,
+    terminate
 } from "firebase/firestore";
 import {
     doc,
@@ -315,8 +325,7 @@ import {
     getStorage,
     ref,
     uploadBytesResumable,
-    getDownloadURL,
-    deleteObject
+    getDownloadURL
 } from "firebase/storage";
 import { initNetworkMonitoring, getNetworkStatusSnapshot, subscribeNetworkStatus, isNetworkOffline } from './offline/network-status.js';
 import { getSyncStatusSnapshot, subscribeSyncStatus } from './offline/sync-status.js';
@@ -327,21 +336,32 @@ import {
     getCachedMediaObjectUrl,
     getCachedMediaObjectUrlSync,
     preloadMediaUrls as preloadOfflineMediaUrls,
+    scheduleMediaCacheMaintenance,
     warmCachedMediaUrls as warmOfflineMediaUrls
 } from './offline/media-cache.js';
 import {
     attachPendingMediaTarget,
+    completePendingMediaUpload,
     deletePendingMediaUpload,
     getPendingMediaRecord,
     getPendingMediaObjectUrl,
     getPendingMediaObjectUrlSync,
+    getPendingMediaResolvedUrlSync,
+    getPendingMediaTargetRetryDelayMs,
     isPendingMediaUrl as isPendingMediaUrlFromQueue,
     listPendingMediaUploads,
+    preparePendingMediaUploadsForVerifiedSession,
+    pruneStalePendingMediaDrafts,
+    quarantinePendingMediaUploads,
     queuePendingMediaFile,
     recoverInterruptedPendingMediaUploads,
     releasePendingMediaObjectUrls,
+    removePendingMediaTarget,
+    removePendingMediaTargetsForDocumentPath,
     subscribePendingMediaQueue,
-    updatePendingMediaState
+    updatePendingMediaCacheState,
+    updatePendingMediaState,
+    updatePendingMediaTargetState
 } from './offline/pending-media-queue.js';
 import {
     createProgram,
@@ -355,11 +375,28 @@ import { createSupportTicket } from './offline/repositories/support-repository.j
 import {
     clearDurableMutationQueueSession,
     flushDurableFirestoreMutations,
+    getDurableMutationDependencyForPath,
+    getDurableMutationDependencyState,
     listPendingDurableFirestoreMutations,
+    quarantineDurableFirestoreMutations,
     replayDurableFirestoreMutations,
     retryDurableFirestoreMutation,
     subscribeDurableMutationQueue
 } from './offline/durable-mutation-queue.js';
+import {
+    beginSessionWriteCheck,
+    clearSessionWriteGate,
+    evaluateSessionBoundRecord,
+    getSessionWriteRecordContext,
+    getSessionWriteGateSnapshot,
+    isLegacySessionClaimPayload,
+    isSessionWriteSyncAllowed,
+    isVerifiedSessionApiPayload,
+    markSessionWriteGateOffline,
+    markSessionWriteGateRevoked,
+    markSessionWriteGateVerified,
+    subscribeSessionWriteGate
+} from './offline/session-write-gate.js';
 import { buildSyncDiagnosticsSnapshot } from './offline/sync-diagnostics.js';
 import {
     createSyncJournalId,
@@ -370,7 +407,9 @@ import { openImageMediaPicker } from './media-picker.js';
 import {
     applySupplementDoseEditsOverlay,
     applySupplementIntakeOverlay,
-    resolveLatestSupplementStructurePlan
+    queueSupplementStructureMigration,
+    queueSupplementStructureCheckpoint,
+    resolveSupplementStructurePlan
 } from './offline/repositories/supplements-repository.js';
 import {
     createJournalRecord,
@@ -576,7 +615,6 @@ const CLOUDINARY_UPLOAD_PRESET = 'training_diary';
 const LAST_SELECTED_CYCLE_STORAGE_PREFIX = 'trainingDiary:lastSelectedCycle:v1';
 const LOCAL_BUILD_TRIAL_STARTED_AT_KEY = 'trainingDiary:localBuildTrialStartedAt:v1';
 const LOCAL_BUILD_TRIAL_BUILD_STAMP_KEY = 'trainingDiary:localBuildTrialBuildStamp:v1';
-const PENDING_STORAGE_DELETE_QUEUE_KEY = 'trainingDiary:pendingStorageDeletes:v1';
 const LOCAL_BUILD_TRIAL_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
 const FIRESTORE_PERSISTENT_CACHE_BYTES = 100 * 1024 * 1024;
 
@@ -655,6 +693,43 @@ const db = (() => {
         });
     }
 })();
+let firestoreNetworkGatePromise = disableNetwork(db).catch((error) => {
+    console.warn('[session] initial Firestore network pause failed:', error);
+});
+let firestoreNetworkEnabledForSession = false;
+
+async function pauseFirestoreNetworkForSessionCheck() {
+    if (!firestoreNetworkEnabledForSession) {
+        await firestoreNetworkGatePromise.catch(() => {});
+        return;
+    }
+    firestoreNetworkEnabledForSession = false;
+    firestoreNetworkGatePromise = disableNetwork(db).catch((error) => {
+        console.warn('[session] Firestore network pause failed:', error);
+    });
+    await firestoreNetworkGatePromise;
+}
+
+async function resumeFirestoreNetworkForVerifiedSession(ownerUid = '') {
+    const uid = String(ownerUid || '').trim();
+    if (!uid || !isSessionWriteSyncAllowed(uid)) {
+        return false;
+    }
+    if (firestoreNetworkEnabledForSession) return true;
+    await firestoreNetworkGatePromise.catch(() => {});
+    if (!isSessionWriteSyncAllowed(uid)) return false;
+
+    firestoreNetworkGatePromise = enableNetwork(db).then(() => {
+        firestoreNetworkEnabledForSession = true;
+    }).catch((error) => {
+        firestoreNetworkEnabledForSession = false;
+        console.warn('[session] Firestore network resume failed:', error);
+        throw error;
+    });
+    await firestoreNetworkGatePromise;
+    return true;
+}
+
 const auth = initializeAuth(app, {
     persistence: [
         indexedDBLocalPersistence,
@@ -698,21 +773,25 @@ let syncStatusUnsubscribe = () => {};
 let networkStatusUnsubscribe = () => {};
 let durableMutationQueueUnsubscribe = () => {};
 let pendingMediaQueueUnsubscribe = () => {};
+let sessionWriteGateUnsubscribe = () => {};
 let syncDiagnosticsRefreshTimer = 0;
 let authSessionUnsubscribe = () => {};
 let exclusiveSessionMeta = null;
 let exclusiveSessionClaimPromise = null;
 let exclusiveSessionClaimFingerprint = '';
 let exclusiveSessionInFlightFingerprint = '';
+let exclusiveSessionValidationPromise = null;
+let exclusiveSessionValidationRetryTimer = 0;
 let exclusiveSessionSignOutPromise = null;
 let exclusiveSessionReauthPromise = null;
 let exclusiveSessionWasOnline = getNetworkStatusSnapshot().online !== false;
 let exclusiveSessionWriteLockState = null;
 let exclusiveSessionReadOnlyOverlay = null;
 let pendingExclusiveSessionLoginAttempt = null;
+let exclusiveSessionTakeoverConfirmedUid = '';
 let pendingMediaUploadFlushPromise = null;
+let pendingMediaRetryWakeTimer = 0;
 let activeDirectMediaUploads = 0;
-let pendingStorageDeleteFlushPromise = null;
 const cyclePreloadInFlight = new Map();
 const cyclePreloadCompletedAt = new Map();
 const localMediaWarmInFlight = new Set();
@@ -760,6 +839,10 @@ let state = {
     supplementPlan: null, // Будет содержать текущий план для selectedCycleId
     supplementPlanBase: null,
     supplementDoseEdits: {},
+    supplementStructureDocs: [],
+    supplementStructureConflicts: [],
+    supplementStructureCheckpointSignature: '',
+    supplementStructureMigrationCycleId: '',
     supplementIntake: {},
     isSupplementPlanLoading: false,
     supplementPlanLoadError: '',
@@ -828,7 +911,7 @@ let state = {
 window.state = state;
 
 function queueProgramExercisesSave(programId, exercises, options = {}) {
-    queueProgramExercisesSaveViaRepository(getUserProgramsCollection(), programId, exercises, {
+    return queueProgramExercisesSaveViaRepository(getUserProgramsCollection(), programId, exercises, {
         ...options,
         onError: (_error, errorMessage) => {
             showToast(errorMessage);
@@ -1095,6 +1178,10 @@ function resetCycleScopedState() {
     state.supplementPlan = null;
     state.supplementPlanBase = null;
     state.supplementDoseEdits = {};
+    state.supplementStructureDocs = [];
+    state.supplementStructureConflicts = [];
+    state.supplementStructureCheckpointSignature = '';
+    state.supplementStructureMigrationCycleId = '';
     state.supplementIntake = {};
     state.isSupplementPlanLoading = false;
     state.supplementPlanLoadError = '';
@@ -1189,7 +1276,7 @@ export function showToast(message) {
 
     const toast = document.createElement('div');
     toast.className = 'toast-message';
-    toast.innerText = message;
+    toast.textContent = message;
     document.body.append(toast);
     activeToastElement = toast;
 
@@ -1762,6 +1849,19 @@ export function resolveServerApiUrl(path = '') {
     return new URL(normalizedPath, hostingOrigin).toString();
 }
 
+async function fetchExclusiveSessionApi(path, options = {}, timeoutMs = 10000) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), Math.max(1000, Number(timeoutMs) || 10000));
+    try {
+        return await fetch(resolveServerApiUrl(path), {
+            ...options,
+            signal: controller.signal
+        });
+    } finally {
+        window.clearTimeout(timer);
+    }
+}
+
 export async function getAuthenticatedApiHeaders(extraHeaders = {}) {
     const token = await auth.currentUser?.getIdToken();
     if (!token) throw new Error('authenticated_api_user_required');
@@ -1842,7 +1942,18 @@ export function launchAppleHealthShortcut(options = {}) {
         return { ok: false, reason: 'unsupported_platform' };
     }
 
-    window.location.href = buildAppleHealthShortcutUrl({ uid, date, target });
+    const shortcutUrl = sanitizeNavigationUrl(
+        buildAppleHealthShortcutUrl({ uid, date, target }),
+        {
+            allowedProtocols: ['shortcuts:'],
+            allowedHosts: ['x-callback-url']
+        }
+    );
+    if (!shortcutUrl) {
+        return { ok: false, reason: 'invalid_shortcut_url' };
+    }
+
+    window.location.href = shortcutUrl;
     return { ok: true };
 }
 
@@ -2035,12 +2146,12 @@ export function closeAccountSecurityPage() {
 
 
 // --- БАЗОВЫЕ ФУНКЦИИ РЕНДЕРИНГА ---
-export function createElement(tag, classes, innerText = '') {
+export function createElement(tag, classes, text = '') {
     const el = document.createElement(tag);
     if (classes) {
         el.className = classes;
     }
-    el.innerText = innerText;
+    el.textContent = text;
     return el;
 }
 window.createElement = createElement;
@@ -2238,10 +2349,18 @@ function showPendingExclusiveSessionNotice() {
 }
 
 function syncExclusiveSessionWriteGuard() {
-    if (exclusiveSessionWriteLockState?.blocked) {
+    const gate = getSessionWriteGateSnapshot();
+    const gateBlocksDirectWrites = !['verified', 'unmanaged'].includes(gate.status);
+    if (exclusiveSessionWriteLockState?.blocked || gateBlocksDirectWrites) {
+        const gateMessage = gate.status === 'revoked'
+            ? EXCLUSIVE_SESSION_READ_ONLY_MESSAGE
+            : gate.status === 'offline-held'
+                ? 'Изменения сохраняются локально. Отправка начнётся после проверки сессии при подключении к интернету.'
+                : 'Проверяем активную сессию. Попробуйте ещё раз через несколько секунд.';
         window.__TRAINING_DIARY_WRITE_GUARD__ = () => ({
             blocked: true,
-            message: exclusiveSessionWriteLockState.message || ''
+            reason: exclusiveSessionWriteLockState?.blocked ? 'revoked' : gate.status,
+            message: exclusiveSessionWriteLockState?.message || gateMessage
         });
         return;
     }
@@ -2333,6 +2452,7 @@ function completeExclusiveSessionForcedSignOutUi(message) {
 
     userId = null;
     clearDurableMutationQueueSession();
+    clearSessionWriteGate({ removeLease: true });
     pendingExclusiveSessionLoginAttempt = null;
     state.currentMode = null;
     state.selectedClientId = null;
@@ -2385,8 +2505,37 @@ async function waitForPendingFirestoreWritesWithTimeout(timeoutMs = 1800) {
     return !timedOut;
 }
 
+async function quarantineExclusiveSessionLocalQueues(ownerUid, reason = 'session-revoked') {
+    const uid = String(ownerUid || '').trim();
+    if (!uid) return;
+    await Promise.all([
+        quarantineDurableFirestoreMutations({
+            ownerUid: uid,
+            reason
+        }),
+        quarantinePendingMediaUploads({
+            ownerUid: uid,
+            reason
+        })
+    ]).catch((error) => {
+        console.warn('[session] local quarantine failed:', error);
+    });
+}
+
 async function signOutForExclusiveSessionWithTimeout(timeoutMs = 1600) {
-    await waitForPendingFirestoreWritesWithTimeout();
+    const ownerUid = getCurrentAuthUid();
+    if (ownerUid) {
+        if (getSessionWriteGateSnapshot().status !== 'revoked') {
+            markSessionWriteGateRevoked({
+                ownerUid,
+                deviceId: getOrCreateExclusiveSessionDeviceId(),
+                reason: 'forced-sign-out'
+            });
+        }
+        syncExclusiveSessionWriteGuard();
+        await quarantineExclusiveSessionLocalQueues(ownerUid);
+    }
+
     let timedOut = false;
     const timeout = new Promise((resolve) => {
         window.setTimeout(() => {
@@ -2403,6 +2552,28 @@ async function signOutForExclusiveSessionWithTimeout(timeoutMs = 1600) {
     await Promise.race([signOutTask, timeout]);
     if (timedOut) {
         console.warn('[session] forced signOut timed out; showing auth screen locally');
+    }
+}
+
+async function clearRevokedSessionFirestorePersistence() {
+    let terminated = false;
+    try {
+        await terminate(db);
+        terminated = true;
+    } catch (error) {
+        console.warn('[session] Firestore terminate before revoked cache reset failed:', error);
+    }
+
+    if (!terminated) {
+        return { cleared: false, reloadRequired: false };
+    }
+
+    try {
+        await clearIndexedDbPersistence(db);
+        return { cleared: true, reloadRequired: true };
+    } catch (error) {
+        console.warn('[session] revoked Firestore persistence reset failed:', error);
+        return { cleared: false, reloadRequired: true };
     }
 }
 
@@ -2505,7 +2676,7 @@ async function previewExclusiveSessionClaim(user) {
         throw new Error('exclusive_session_missing_token');
     }
 
-    const response = await fetch(resolveServerApiUrl('/api/session/claim'), {
+    const response = await fetchExclusiveSessionApi('/api/session/claim', {
         method: 'POST',
         headers: {
             'content-type': 'application/json',
@@ -2537,25 +2708,20 @@ async function previewExclusiveSessionClaim(user) {
 
 async function releaseExclusiveSessionClaim(user = auth.currentUser) {
     if (!user?.uid || getAppNetworkStatus().online === false) return;
-    const sessionRef = getCurrentUserPrivateDocRef(EXCLUSIVE_SESSION_DOC_ID, user.uid);
-    if (!sessionRef) return;
-    const localDeviceId = getOrCreateExclusiveSessionDeviceId();
+    const meta = await readExclusiveSessionTokenMeta(user, { forceRefresh: true });
+    if (!meta?.token || !meta?.deviceId) return;
 
-    await runTransaction(db, async (tx) => {
-        const snap = await tx.get(sessionRef);
-        if (!snap.exists) return;
-        const current = snap.data() || {};
-        const currentDeviceId = String(current.activeDeviceId || '').trim();
-        if (!currentDeviceId || currentDeviceId !== localDeviceId) return;
-
-        tx.set(sessionRef, {
-            activeDeviceId: deleteField(),
-            deviceLabel: deleteField(),
-            platform: deleteField(),
-            signedOutAt: serverTimestamp(),
-            updatedAt: serverTimestamp()
-        }, { merge: true });
+    const response = await fetchExclusiveSessionApi('/api/session/release', {
+        method: 'POST',
+        headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${meta.token}`
+        },
+        body: JSON.stringify({ deviceId: meta.deviceId })
     });
+    if (!response.ok) {
+        throw new Error(`exclusive_session_release_${response.status}`);
+    }
 }
 
 async function performExplicitSignOut(successMessage = 'Вы вышли из системы.') {
@@ -2566,6 +2732,11 @@ async function performExplicitSignOut(successMessage = 'Вы вышли из с�
         console.warn('[session] release on signOut failed:', error);
     }
 
+    await pauseFirestoreNetworkForSessionCheck();
+    clearSessionWriteGate({
+        ownerUid: getCurrentAuthUid(),
+        removeLease: true
+    });
     await signOut(auth);
     showToast(successMessage);
 }
@@ -2576,56 +2747,31 @@ beforeAuthStateChanged(auth, async (user) => {
         return;
     }
 
-    try {
-        const preview = await previewExclusiveSessionClaim(user);
-        if (!preview?.wouldTakeOver) {
-            return;
-        }
-
-        const confirmed = await openExclusiveSessionTakeoverModal(preview.activeDeviceLabel);
-        if (confirmed) {
-            return;
-        }
-
-        clearAuthCredentialInputs();
-        const error = new Error('exclusive_session_takeover_cancelled');
-        error.code = 'exclusive_session_takeover_cancelled';
-        throw error;
-    } finally {
-        pendingExclusiveSessionLoginAttempt = null;
+    const preview = await previewExclusiveSessionClaim(user);
+    if (!preview?.wouldTakeOver) {
+        return;
     }
+
+    const confirmed = await openExclusiveSessionTakeoverModal(preview.activeDeviceLabel);
+    if (confirmed) {
+        exclusiveSessionTakeoverConfirmedUid = user.uid;
+        return;
+    }
+
+    clearAuthCredentialInputs();
+    const error = new Error('exclusive_session_takeover_cancelled');
+    error.code = 'exclusive_session_takeover_cancelled';
+    throw error;
 });
 
-forceSignOutForExclusiveSession = async function (message) {
-    if (exclusiveSessionSignOutPromise) {
-        return exclusiveSessionSignOutPromise;
-    }
-
-    const normalizedMessage = EXCLUSIVE_SESSION_SIGNED_OUT_MESSAGE;
-    persistExclusiveSessionNotice(normalizedMessage);
-
-    exclusiveSessionSignOutPromise = (async () => {
-        teardownExclusiveSessionListener();
-        clearExclusiveSessionRuntime();
-        activateExclusiveSessionReadOnly(normalizedMessage);
-        try {
-            showToast(normalizedMessage);
-        } catch (_) {}
-        await new Promise((resolve) => window.setTimeout(resolve, 900));
-        try {
-            await signOutForExclusiveSessionWithTimeout();
-            completeExclusiveSessionForcedSignOutUi(normalizedMessage);
-        } finally {
-            exclusiveSessionSignOutPromise = null;
-        }
-    })();
-
-    return exclusiveSessionSignOutPromise;
-};
-
 function clearExclusiveSessionRuntime() {
+    if (exclusiveSessionValidationRetryTimer) {
+        window.clearTimeout(exclusiveSessionValidationRetryTimer);
+        exclusiveSessionValidationRetryTimer = 0;
+    }
     exclusiveSessionMeta = null;
     exclusiveSessionClaimPromise = null;
+    exclusiveSessionValidationPromise = null;
     exclusiveSessionClaimFingerprint = '';
     exclusiveSessionInFlightFingerprint = '';
     exclusiveSessionReauthPromise = null;
@@ -2669,7 +2815,10 @@ async function reauthenticateExclusiveSessionWithCustomToken(customToken) {
     }
 
     exclusiveSessionReauthPromise = (async () => {
-        clearExclusiveSessionRuntime();
+        exclusiveSessionMeta = null;
+        exclusiveSessionClaimPromise = null;
+        exclusiveSessionClaimFingerprint = '';
+        exclusiveSessionInFlightFingerprint = '';
         return signInWithCustomToken(auth, normalized);
     })();
 
@@ -2678,6 +2827,319 @@ async function reauthenticateExclusiveSessionWithCustomToken(customToken) {
     } finally {
         if (exclusiveSessionReauthPromise) {
             exclusiveSessionReauthPromise = null;
+        }
+    }
+}
+
+async function finalizeVerifiedExclusiveSession(user, payload = {}) {
+    let activeUser = user;
+    let reauthenticated = false;
+    let legacyBackend = false;
+    const customToken = String(payload?.reauthCustomToken || '').trim();
+    if (customToken) {
+        const credential = await reauthenticateExclusiveSessionWithCustomToken(customToken);
+        activeUser = credential?.user || auth.currentUser || user;
+        reauthenticated = true;
+    }
+
+    if (!activeUser?.uid || auth.currentUser?.uid !== activeUser.uid) {
+        throw new Error('exclusive_session_user_changed');
+    }
+
+    const tokenResult = await activeUser.getIdTokenResult(false);
+    const sessionVersion = Number(
+        payload?.version || tokenResult?.claims?.tdSessionVersion || 0
+    );
+    let deviceHash = String(
+        payload?.deviceHash || tokenResult?.claims?.tdSessionDeviceHash || ''
+    ).trim();
+    const deviceId = getOrCreateExclusiveSessionDeviceId();
+    if (
+        !deviceHash
+        && !customToken
+        && isLegacySessionClaimPayload(payload, deviceId)
+    ) {
+        // During a staged deploy the published claim function can still use the
+        // previous response shape. The server has already claimed this exact
+        // device, so derive the same SHA-256 identity locally until the new
+        // validate function issues a session-bound custom token.
+        deviceHash = await sha256HexBrowser(deviceId);
+        legacyBackend = true;
+    }
+
+    markSessionWriteGateVerified({
+        ownerUid: activeUser.uid,
+        deviceId,
+        deviceHash,
+        sessionVersion
+    });
+    syncExclusiveSessionWriteGuard();
+    const networkReady = await resumeFirestoreNetworkForVerifiedSession(activeUser.uid)
+        .catch((error) => {
+            markSessionWriteGateOffline({
+                ownerUid: activeUser.uid,
+                deviceId
+            });
+            syncExclusiveSessionWriteGuard();
+            console.warn('[session] verified session remains locally held:', error);
+            if (exclusiveSessionValidationRetryTimer) {
+                window.clearTimeout(exclusiveSessionValidationRetryTimer);
+            }
+            exclusiveSessionValidationRetryTimer = window.setTimeout(() => {
+                exclusiveSessionValidationRetryTimer = 0;
+                if (auth.currentUser?.uid !== activeUser.uid) return;
+                void ensureExclusiveSessionValidation(auth.currentUser, {
+                    reason: 'firestore-network-retry',
+                    force: true,
+                    claimIfMissing: true,
+                    adoptLegacy: true
+                }).catch((retryError) => {
+                    console.warn('[session] Firestore network validation retry failed:', retryError);
+                });
+            }, 8000);
+            return false;
+        });
+    attachExclusiveSessionListener(activeUser);
+
+    return {
+        ...payload,
+        deviceId,
+        deviceHash,
+        version: sessionVersion,
+        networkReady,
+        reauthenticated,
+        legacyBackend
+    };
+}
+
+async function releaseVerifiedSessionQueues(user = auth.currentUser, options = {}) {
+    const uid = String(user?.uid || '').trim();
+    if (!uid || auth.currentUser?.uid !== uid || !isSessionWriteSyncAllowed(uid)) {
+        return { ok: false, skipped: 'session-unverified' };
+    }
+
+    const adoptLegacy = options.adoptLegacy === true;
+    await recoverInterruptedPendingMediaUploads({ ownerUid: uid });
+    const staleMediaDrafts = await pruneStalePendingMediaDrafts({ ownerUid: uid });
+    const [durableResult, mediaResult] = await Promise.all([
+        replayDurableFirestoreMutations({
+            firestore: db,
+            ownerUid: uid,
+            adoptLegacy,
+            retryNow: options.retryNow === true
+        }),
+        preparePendingMediaUploadsForVerifiedSession({
+            ownerUid: uid,
+            adoptLegacy
+        })
+    ]);
+
+    void schedulePendingMediaUploadFlush({ force: true });
+    scheduleAppSyncDiagnosticsRefresh();
+    return { ok: true, durableResult, mediaResult, staleMediaDrafts };
+}
+
+async function ensureExclusiveSessionValidation(user = auth.currentUser, options = {}) {
+    if (!user?.uid || exclusiveSessionSignOutPromise) return null;
+
+    const deviceId = getOrCreateExclusiveSessionDeviceId();
+    if (getAppNetworkStatus().online === false) {
+        markSessionWriteGateOffline({ ownerUid: user.uid, deviceId });
+        syncExclusiveSessionWriteGuard();
+        return { ok: false, skipped: 'offline' };
+    }
+    if (
+        !options.force
+        && isSessionWriteSyncAllowed(user.uid)
+        && getSessionWriteGateSnapshot().deviceId === deviceId
+    ) {
+        return { ok: true, cached: true };
+    }
+    if (!options.force && exclusiveSessionValidationPromise) {
+        return exclusiveSessionValidationPromise;
+    }
+
+    const inFlight = (async () => {
+        const meta = await ensureExclusiveSessionMeta(user, {
+            forceRefresh: options.forceTokenRefresh === true
+        });
+        if (!meta?.token) {
+            throw new Error('exclusive_session_missing_token');
+        }
+
+        let response;
+        try {
+            response = await fetchExclusiveSessionApi('/api/session/validate', {
+                method: 'POST',
+                headers: {
+                    'content-type': 'application/json',
+                    authorization: `Bearer ${meta.token}`
+                },
+                body: JSON.stringify({ deviceId: meta.deviceId })
+            });
+        } catch (error) {
+            // Before /api/session/validate is deployed, Firebase Hosting serves
+            // index.html for this route. From localhost that fallback response
+            // is blocked by CORS, so fetch rejects before its content type can
+            // be inspected. The existing /claim endpoint still provides a real
+            // transactional device claim and is safe to use as a deployment
+            // bridge. If it is unreachable too, handle the state as offline.
+            try {
+                console.warn(
+                    '[session] validate request unavailable; trying the verified legacy claim bridge',
+                    error
+                );
+                return await ensureExclusiveSessionClaim(user, {
+                    reason: 'legacy-validation-fetch-fallback',
+                    force: true,
+                    forceTokenRefresh: true,
+                    ignoreOfflineGuard: true,
+                    adoptLegacy: options.adoptLegacy === true
+                });
+            } catch (claimError) {
+                console.warn('[session] legacy claim bridge is unavailable:', claimError);
+            }
+
+            markSessionWriteGateOffline({
+                ownerUid: user.uid,
+                deviceId: meta.deviceId
+            });
+            syncExclusiveSessionWriteGuard();
+            if (exclusiveSessionValidationRetryTimer) {
+                window.clearTimeout(exclusiveSessionValidationRetryTimer);
+            }
+            exclusiveSessionValidationRetryTimer = window.setTimeout(() => {
+                exclusiveSessionValidationRetryTimer = 0;
+                if (auth.currentUser?.uid !== user.uid || getAppNetworkStatus().online === false) return;
+                void ensureExclusiveSessionValidation(auth.currentUser, {
+                    reason: 'validation-retry',
+                    force: true,
+                    claimIfMissing: options.claimIfMissing === true,
+                    adoptLegacy: options.adoptLegacy === true
+                }).catch((retryError) => {
+                    console.warn('[session] delayed validation retry failed:', retryError);
+                });
+            }, 8000);
+            return {
+                ok: false,
+                skipped: 'network-unavailable',
+                error: String(error?.message || error || '').trim()
+            };
+        }
+
+        let payload = null;
+        try {
+            payload = await response.json();
+        } catch (_) {
+            payload = null;
+        }
+
+        const responseContentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
+        const validationEndpointUnavailable = (
+            response.ok
+            && (
+                !responseContentType.includes('application/json')
+                || payload == null
+            )
+        );
+        if (validationEndpointUnavailable) {
+            console.warn(
+                '[session] validate endpoint is not deployed yet; using the verified legacy claim bridge'
+            );
+            return ensureExclusiveSessionClaim(user, {
+                reason: 'legacy-validation-fallback',
+                force: true,
+                forceTokenRefresh: true,
+                ignoreOfflineGuard: true,
+                adoptLegacy: options.adoptLegacy === true
+            });
+        }
+
+        if (
+            response.status === 409
+            && options.claimIfMissing === true
+            && (payload?.error === 'session_unclaimed' || payload?.error === 'session_unversioned')
+        ) {
+            return ensureExclusiveSessionClaim(user, {
+                reason: 'initialize-session',
+                forceTokenRefresh: true,
+                ignoreOfflineGuard: true
+            });
+        }
+
+        if (response.status === 409 && payload?.error === 'stale_session') {
+            markSessionWriteGateRevoked({
+                ownerUid: user.uid,
+                deviceId: meta.deviceId,
+                reason: 'stale-session'
+            });
+            syncExclusiveSessionWriteGuard();
+            await forceSignOutForExclusiveSession(EXCLUSIVE_SESSION_SIGNED_OUT_MESSAGE);
+            return payload;
+        }
+        if (!response.ok) {
+            throw new Error(payload?.error || `exclusive_session_validate_${response.status}`);
+        }
+        if (!isVerifiedSessionApiPayload(payload)) {
+            throw new Error('exclusive_session_invalid_validation_payload');
+        }
+
+        if (exclusiveSessionValidationRetryTimer) {
+            window.clearTimeout(exclusiveSessionValidationRetryTimer);
+            exclusiveSessionValidationRetryTimer = 0;
+        }
+        const verified = await finalizeVerifiedExclusiveSession(user, payload || {});
+        await releaseVerifiedSessionQueues(auth.currentUser || user, {
+            adoptLegacy: options.adoptLegacy === true,
+            retryNow: [
+                'reconnect',
+                'firestore-network-retry',
+                'validation-retry',
+                'validation-error-retry'
+            ].includes(String(options.reason || ''))
+        });
+        return verified;
+    })();
+
+    exclusiveSessionValidationPromise = inFlight;
+    try {
+        return await inFlight;
+    } catch (error) {
+        if (
+            auth.currentUser?.uid === user.uid
+            && getSessionWriteGateSnapshot().status !== 'revoked'
+        ) {
+            markSessionWriteGateOffline({
+                ownerUid: user.uid,
+                deviceId
+            });
+            syncExclusiveSessionWriteGuard();
+            if (exclusiveSessionValidationRetryTimer) {
+                window.clearTimeout(exclusiveSessionValidationRetryTimer);
+            }
+            exclusiveSessionValidationRetryTimer = window.setTimeout(() => {
+                exclusiveSessionValidationRetryTimer = 0;
+                if (auth.currentUser?.uid !== user.uid || getAppNetworkStatus().online === false) return;
+                void ensureExclusiveSessionValidation(auth.currentUser, {
+                    reason: 'validation-error-retry',
+                    force: true,
+                    forceTokenRefresh: true,
+                    claimIfMissing: options.claimIfMissing === true,
+                    adoptLegacy: options.adoptLegacy === true
+                }).catch((retryError) => {
+                    console.warn('[session] validation error retry failed:', retryError);
+                });
+            }, 8000);
+        }
+        console.warn('[session] validation remains locally held:', error);
+        return {
+            ok: false,
+            skipped: 'validation-unavailable',
+            error: String(error?.message || error || '').trim()
+        };
+    } finally {
+        if (exclusiveSessionValidationPromise === inFlight) {
+            exclusiveSessionValidationPromise = null;
         }
     }
 }
@@ -2695,21 +3157,41 @@ async function forceSignOutForExclusiveSession(message) {
         return exclusiveSessionSignOutPromise;
     }
 
+    const ownerUid = getCurrentAuthUid();
     const normalizedMessage = String(message || '').trim()
         || 'Аккаунт открыт на другом телефоне. Это устройство вышло из системы, чтобы не перезаписать данные.';
     persistExclusiveSessionNotice(normalizedMessage);
 
     exclusiveSessionSignOutPromise = (async () => {
+        if (ownerUid && getSessionWriteGateSnapshot().status !== 'revoked') {
+            markSessionWriteGateRevoked({
+                ownerUid,
+                deviceId: getOrCreateExclusiveSessionDeviceId(),
+                reason: 'session-revoked'
+            });
+        }
+        syncExclusiveSessionWriteGuard();
         teardownExclusiveSessionListener();
         clearExclusiveSessionRuntime();
         activateExclusiveSessionReadOnly(normalizedMessage);
+        await pauseFirestoreNetworkForSessionCheck();
+        await quarantineExclusiveSessionLocalQueues(ownerUid);
         try {
             showToast(normalizedMessage);
         } catch (_) {}
         await new Promise((resolve) => window.setTimeout(resolve, 900));
         try {
             await signOutForExclusiveSessionWithTimeout();
+            unsubscribeAll();
+            const resetResult = await clearRevokedSessionFirestorePersistence();
             completeExclusiveSessionForcedSignOutUi(normalizedMessage);
+            if (resetResult.reloadRequired) {
+                window.setTimeout(() => {
+                    try {
+                        window.location.reload();
+                    } catch (_) {}
+                }, 80);
+            }
         } finally {
             exclusiveSessionSignOutPromise = null;
         }
@@ -2740,7 +3222,7 @@ async function ensureExclusiveSessionClaim(user = auth.currentUser, options = {}
 
     exclusiveSessionInFlightFingerprint = fingerprint;
     const inFlight = (async () => {
-        const response = await fetch(resolveServerApiUrl('/api/session/claim'), {
+        const response = await fetchExclusiveSessionApi('/api/session/claim', {
             method: 'POST',
             headers: {
                 'content-type': 'application/json',
@@ -2749,7 +3231,11 @@ async function ensureExclusiveSessionClaim(user = auth.currentUser, options = {}
             body: JSON.stringify({
                 deviceId: meta.deviceId,
                 platform: getExclusiveSessionPlatform(),
-                deviceLabel: getExclusiveSessionDeviceLabel()
+                deviceLabel: getExclusiveSessionDeviceLabel(),
+                takeoverConfirmed: (
+                    options.takeoverConfirmed === true
+                    || exclusiveSessionTakeoverConfirmedUid === meta.uid
+                )
             })
         });
 
@@ -2761,8 +3247,26 @@ async function ensureExclusiveSessionClaim(user = auth.currentUser, options = {}
         }
 
         if (response.status === 409 && payload?.error === 'stale_session') {
+            markSessionWriteGateRevoked({
+                ownerUid: meta.uid,
+                deviceId: meta.deviceId,
+                reason: 'stale-session'
+            });
+            syncExclusiveSessionWriteGuard();
             await forceSignOutForExclusiveSession(
                 'Аккаунт открыт на другом телефоне. Это устройство вышло из системы, чтобы не перезаписать данные.'
+            );
+            return payload;
+        }
+        if (response.status === 409 && payload?.error === 'takeover_confirmation_required') {
+            markSessionWriteGateRevoked({
+                ownerUid: meta.uid,
+                deviceId: meta.deviceId,
+                reason: 'takeover-confirmation-required'
+            });
+            syncExclusiveSessionWriteGuard();
+            await forceSignOutForExclusiveSession(
+                'Аккаунт открыт на другом устройстве. Войдите ещё раз и подтвердите перенос сессии.'
             );
             return payload;
         }
@@ -2771,16 +3275,14 @@ async function ensureExclusiveSessionClaim(user = auth.currentUser, options = {}
             throw new Error(payload?.error || `exclusive_session_claim_${response.status}`);
         }
 
-        if (payload?.reauthCustomToken) {
-            await reauthenticateExclusiveSessionWithCustomToken(payload.reauthCustomToken);
-            return {
-                ...payload,
-                reauthenticated: true
-            };
-        }
-
+        const verified = await finalizeVerifiedExclusiveSession(user, payload || {});
         exclusiveSessionClaimFingerprint = fingerprint;
-        return payload;
+        exclusiveSessionTakeoverConfirmedUid = '';
+        await releaseVerifiedSessionQueues(auth.currentUser || user, {
+            adoptLegacy: options.adoptLegacy === true,
+            retryNow: options.reason === 'reconnect-confirmed-takeover'
+        });
+        return verified;
     })();
 
     exclusiveSessionClaimPromise = inFlight;
@@ -2790,6 +3292,9 @@ async function ensureExclusiveSessionClaim(user = auth.currentUser, options = {}
         if (exclusiveSessionClaimPromise === inFlight) {
             exclusiveSessionClaimPromise = null;
             exclusiveSessionInFlightFingerprint = '';
+        }
+        if (auth.currentUser?.uid !== user.uid) {
+            exclusiveSessionTakeoverConfirmedUid = '';
         }
     }
 }
@@ -2810,8 +3315,12 @@ async function handleExclusiveSessionSnapshot(user, snapshot) {
 
     if (!snapshot.exists()) {
         if (getAppNetworkStatus().online !== false) {
-            void ensureExclusiveSessionClaim(user, { reason: 'missing_snapshot' }).catch((error) => {
-                console.warn('[session] claim after missing snapshot failed:', error);
+            void ensureExclusiveSessionValidation(user, {
+                reason: 'missing-snapshot',
+                claimIfMissing: true,
+                adoptLegacy: true
+            }).catch((error) => {
+                console.warn('[session] validation after missing snapshot failed:', error);
             });
         }
         return;
@@ -2819,6 +3328,12 @@ async function handleExclusiveSessionSnapshot(user, snapshot) {
 
     const data = snapshot.data() || {};
     if (isExclusiveSessionSnapshotStale(data, meta)) {
+        markSessionWriteGateRevoked({
+            ownerUid: user.uid,
+            deviceId: meta.deviceId,
+            reason: 'stale-session-snapshot'
+        });
+        syncExclusiveSessionWriteGuard();
         await forceSignOutForExclusiveSession(
             'Аккаунт открыт на другом телефоне. Это устройство вышло из системы, чтобы не перезаписать данные.'
         );
@@ -2828,8 +3343,12 @@ async function handleExclusiveSessionSnapshot(user, snapshot) {
     const remoteMinAuthTime = Number(data.minAuthTime || 0);
     const remoteDeviceId = String(data.activeDeviceId || '').trim();
     if (getAppNetworkStatus().online !== false && (!remoteDeviceId || remoteMinAuthTime < meta.authTime)) {
-        void ensureExclusiveSessionClaim(user, { reason: 'stale_snapshot' }).catch((error) => {
-            console.warn('[session] claim after stale snapshot failed:', error);
+        void ensureExclusiveSessionValidation(user, {
+            reason: 'stale-snapshot',
+            claimIfMissing: true,
+            adoptLegacy: true
+        }).catch((error) => {
+            console.warn('[session] validation after stale snapshot failed:', error);
         });
     }
 }
@@ -2848,15 +3367,34 @@ function attachExclusiveSessionListener(user = auth.currentUser) {
     });
 }
 
-function maybeClaimExclusiveSessionAfterReconnect() {
+function maybeValidateExclusiveSessionAfterReconnect() {
     if (!auth.currentUser || getAppNetworkStatus().online === false) return;
-    void ensureExclusiveSessionClaim(auth.currentUser, { reason: 'reconnect' }).catch((error) => {
-        console.warn('[session] reconnect claim failed:', error);
+    if (exclusiveSessionTakeoverConfirmedUid === auth.currentUser.uid) {
+        void ensureExclusiveSessionClaim(auth.currentUser, {
+            reason: 'reconnect-confirmed-takeover',
+            force: true,
+            forceTokenRefresh: true,
+            ignoreOfflineGuard: true,
+            takeoverConfirmed: true,
+            adoptLegacy: true
+        }).catch((error) => {
+            console.warn('[session] reconnect takeover claim failed:', error);
+        });
+        return;
+    }
+    void ensureExclusiveSessionValidation(auth.currentUser, {
+        reason: 'reconnect',
+        force: true,
+        claimIfMissing: true,
+        adoptLegacy: true
+    }).catch((error) => {
+        console.warn('[session] reconnect validation failed:', error);
     });
 }
 
 function startBootstrapExclusiveSessionClaimInBackground(user, bootstrapRunId) {
     if (!user?.uid) return;
+    if (pendingExclusiveSessionLoginAttempt) return;
     const uid = user.uid;
 
     markStartup('session-claim-start', {
@@ -2864,7 +3402,11 @@ function startBootstrapExclusiveSessionClaimInBackground(user, bootstrapRunId) {
         background: true
     });
 
-    void ensureExclusiveSessionClaim(user, { reason: 'bootstrap' }).then((sessionClaim) => {
+    void ensureExclusiveSessionValidation(user, {
+        reason: 'bootstrap',
+        claimIfMissing: true,
+        adoptLegacy: true
+    }).then((sessionClaim) => {
         markStartup('session-claim-end', {
             runId: bootstrapRunId,
             background: true,
@@ -3119,6 +3661,10 @@ function resetCycleDerivedStateForSwitch() {
     state.supplementPlan = null;
     state.supplementPlanBase = null;
     state.supplementDoseEdits = {};
+    state.supplementStructureDocs = [];
+    state.supplementStructureConflicts = [];
+    state.supplementStructureCheckpointSignature = '';
+    state.supplementStructureMigrationCycleId = '';
     state.supplementIntake = {};
     state.isSupplementPlanLoading = true;
     state.supplementPlanLoadError = '';
@@ -3201,7 +3747,12 @@ function predecodeOfflineMediaUrl(url) {
     image.onerror = () => {
         offlineMediaDecodeInFlight.delete(normalized);
     };
-    image.src = sourceUrl;
+    const safeSourceUrl = sanitizeMediaUrl(sourceUrl, { allowPending: false });
+    if (!safeSourceUrl) {
+        offlineMediaDecodeInFlight.delete(normalized);
+        return;
+    }
+    image.src = safeSourceUrl;
 
     if (typeof image.decode === 'function') {
         void image.decode()
@@ -3440,7 +3991,12 @@ async function preloadSelectedCycleOfflineBundle(cycle = state.cycles?.find((ite
 
         let mediaPreloadResult = { ok: true, total: 0, cached: 0, failed: 0 };
         if (mediaUrls.length > 0) {
-            mediaPreloadResult = await preloadOfflineMediaUrls(mediaUrls, { concurrency: 3, warmObjectUrl: true });
+            mediaPreloadResult = await preloadOfflineMediaUrls(mediaUrls, {
+                concurrency: 3,
+                warmObjectUrl: true,
+                ownerUid: getCurrentAuthUid(),
+                cycleId: cycle.id
+            });
             predecodeOfflineMediaUrls(mediaUrls);
         }
 
@@ -3471,6 +4027,11 @@ async function preloadSelectedCycleOfflineBundle(cycle = state.cycles?.find((ite
 
 function applyCycleSelection(cycle, options = {}) {
     if (!cycle?.id) return false;
+    void scheduleMediaCacheMaintenance({
+        ownerUid: getCurrentAuthUid(),
+        activeCycleId: cycle.id,
+        validCycleIds: (state.cycles || []).map((item) => item?.id).filter(Boolean)
+    });
 
     const shouldReload = options.reloadData === true || state.selectedCycleId !== cycle.id;
     persistLastSelectedCycleId(cycle.id);
@@ -4392,24 +4953,27 @@ function renderClientsPage() {
             attachPressedClassEffect(clientItem, 'list-card-pressed');
             clientItem.dataset.id = client.id;
 
-            const pendingBadge =
-                client.linkStatus === 'pending'
-                    ? '<span class="muted" style="font-size:12px;margin-left:6px">ожидает ответа</span>'
-                    : '';
-            clientItem.innerHTML = `
-                <div>${client.name}${pendingBadge}</div>
-                <div>
-                    <button class="btn menu-btn">
-                        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
-                            <circle cx="5" cy="12" r="2"/>
-                            <circle cx="12" cy="12" r="2"/>
-                            <circle cx="19" cy="12" r="2"/>
-                        </svg>
-                    </button>
-                </div>`;
+            const nameRow = createElement('div');
+            nameRow.append(document.createTextNode(String(client.name || '')));
+            if (client.linkStatus === 'pending') {
+                const pendingBadge = createElement('span', 'muted', 'ожидает ответа');
+                pendingBadge.style.fontSize = '12px';
+                pendingBadge.style.marginLeft = '6px';
+                nameRow.append(pendingBadge);
+            }
+
+            const actions = createElement('div');
+            const menuBtn = createElement('button', 'btn menu-btn');
+            menuBtn.innerHTML = `
+                <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <circle cx="5" cy="12" r="2"/>
+                    <circle cx="12" cy="12" r="2"/>
+                    <circle cx="19" cy="12" r="2"/>
+                </svg>`;
+            actions.append(menuBtn);
+            clientItem.append(nameRow, actions);
 
             // Кнопка ⋯ (меню)
-            const menuBtn = clientItem.querySelector('.menu-btn');
             menuBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
                 openClientMenuModal(client);
@@ -4673,15 +5237,20 @@ function renderCyclesPage() {
 
             const headerRow = createElement('div', 'cycle-card-header');
             const titleEl = createElement('div', 'cycle-card-title');
-            const accessMark = state.currentMode === 'own' && ownCycleIsSharedWithTrainer(cycle.id)
-                ? `<span class="cycle-card-access-mark" title="Этот цикл доступен тренеру">
-                        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
-                            <path fill="currentColor" d="m10 15.172l-3.95-3.95l-1.414 1.414L10 18L20.364 7.636l-1.414-1.414z"></path>
-                        </svg>
-                   </span>`
-                : '';
+            if (state.currentMode === 'own' && ownCycleIsSharedWithTrainer(cycle.id)) {
+                const accessMark = createElement('span', 'cycle-card-access-mark');
+                accessMark.title = 'Этот цикл доступен тренеру';
+                accessMark.innerHTML = `
+                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+                        <path fill="currentColor" d="m10 15.172l-3.95-3.95l-1.414 1.414L10 18L20.364 7.636l-1.414-1.414z"></path>
+                    </svg>`;
+                titleEl.append(accessMark);
+            }
             const dateStr = cycle.startDateString || '—';
-            titleEl.innerHTML = `${accessMark}<span>${cycle.name}</span> <span><small class="muted">(${dateStr})</small></span>`;
+            const cycleName = createElement('span', null, cycle.name || '');
+            const cycleDate = createElement('span');
+            cycleDate.append(createElement('small', 'muted', `(${dateStr})`));
+            titleEl.append(cycleName, document.createTextNode(' '), cycleDate);
             titleEl.addEventListener('click', (e) => {
                 if (state.selectedCycleId === cycle.id) {
                     e.stopPropagation();
@@ -4814,9 +5383,16 @@ function openCycleMenuModal(cycle) {
     deleteBtn.addEventListener('click', () => {
         document.body.removeChild(modal);
         openConfirmModal("Удалить этот цикл?", () => {
+            const cycleDocPath = getCycleDocRefForCycleId(cycle.id)?.path || '';
             void deleteCycle(getUserCyclesCollection(), cycle.id).catch((error) => {
                 console.error('[cycle-delete] queue failed:', error);
             });
+            if (cycleDocPath) {
+                void removePendingMediaTargetsForDocumentPath(cycleDocPath, {
+                    ownerUid: getCurrentAuthUid(),
+                    prefix: true
+                });
+            }
             state.cycles = (Array.isArray(state.cycles) ? state.cycles : [])
                 .filter((item) => item.id !== cycle.id);
             void clearMealCycleIndexedCache(cycle.id);
@@ -5044,20 +5620,19 @@ function renderProgramsInCyclePage() {
             attachPressedClassEffect(programItem, 'list-card-pressed');
             programItem.dataset.id = program.id;
 
-            programItem.innerHTML = `
-                <div>${program.name}</div>
-                <div>
-                    <button class="btn menu-btn">
-                        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
-                            <circle cx="5" cy="12" r="2"/>
-                            <circle cx="12" cy="12" r="2"/>
-                            <circle cx="19" cy="12" r="2"/>
-                        </svg>
-                    </button>
-                </div>`;
+            const programName = createElement('div', null, program.name || '');
+            const programActions = createElement('div');
+            const menuBtn = createElement('button', 'btn menu-btn');
+            menuBtn.innerHTML = `
+                <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <circle cx="5" cy="12" r="2"/>
+                    <circle cx="12" cy="12" r="2"/>
+                    <circle cx="19" cy="12" r="2"/>
+                </svg>`;
+            programActions.append(menuBtn);
+            programItem.append(programName, programActions);
 
             // Кнопка ⋯ (меню)
-            const menuBtn = programItem.querySelector('.menu-btn');
             menuBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
                 openProgramMenuModal(program);
@@ -5149,7 +5724,14 @@ function openProgramMenuModal(program) {
     deleteBtn.addEventListener('click', () => {
         document.body.removeChild(modal);
         openConfirmModal("Удалить эту программу?", async () => {
-            deleteProgram(getUserProgramsCollection(), program.id);
+            const programsCollection = getUserProgramsCollection();
+            deleteProgram(programsCollection, program.id);
+            if (programsCollection?.path) {
+                void removePendingMediaTargetsForDocumentPath(
+                    `${programsCollection.path}/${program.id}`,
+                    { ownerUid: getCurrentAuthUid() }
+                );
+            }
             state.programs = (state.programs || []).filter((item) => item.id !== program.id);
             if (state.selectedProgramIdForDetails === program.id) {
                 state.selectedProgramIdForDetails = null;
@@ -5531,7 +6113,7 @@ const __DROP_SET_TREE_ROOT_SVG = `<svg xmlns="http://www.w3.org/2000/svg" versio
 </svg>`;
 
 function __formatSetDisplayKgReps(displayWeight, displayReps) {
-    return `${displayWeight} <small>кг</small> <small>x</small> ${displayReps} <small>пов</small>`;
+    return `${escapeHtml(displayWeight)} <small>кг</small> <small>x</small> ${escapeHtml(displayReps)} <small>пов</small>`;
 }
 
 /** Модалки с вводом текста: циклы, программы, упражнения, подход, комментарии. */
@@ -5756,7 +6338,17 @@ function openCommentModal(exerciseId, currentNote, titleText, onSave) {
 
     // Заголовок
     const title = createElement('h3');
-    title.innerHTML = titleText || 'Комментарий';
+    if (titleText && typeof titleText === 'object') {
+        title.append(document.createTextNode(String(titleText.prefix || 'Комментарий')));
+        if (titleText.name) {
+            title.append(
+                document.createTextNode(' '),
+                createElement('span', 'exercise-name-span', `- ${titleText.name}`)
+            );
+        }
+    } else {
+        title.textContent = String(titleText || 'Комментарий');
+    }
 
     // Поле ввода текста
     const textarea = createElement('textarea', 'comment-input');
@@ -5781,6 +6373,22 @@ function openCommentModal(exerciseId, currentNote, titleText, onSave) {
             }
         }
     }
+    const programsCollection = getUserProgramsCollection();
+    const programDocPath = programsCollection?.path && program?.id
+        ? `${programsCollection.path}/${program.id}`
+        : '';
+    const commentMediaTarget = programDocPath
+        ? exerciseId === program.id
+            ? {
+                type: 'program-training-media',
+                docPath: programDocPath
+            }
+            : {
+                type: 'program-exercise-media',
+                docPath: programDocPath,
+                exerciseId
+            }
+        : null;
     const addedCommentPendingUrls = new Set();
     const removedCommentMediaUrls = new Set();
     let commentMediaUploadsInFlight = 0;
@@ -5926,7 +6534,9 @@ saveBtn.addEventListener('click', () => {
         .then(() => Promise.allSettled(
             Array.from(removedCommentMediaUrls)
                 .filter((url) => !media.some((item) => item?.url === url))
-                .map((url) => deleteTrainingMediaStorageIfUnusedByJournal(url))
+                .map((url) => releaseTrainingMediaReference(url, {
+                    target: commentMediaTarget
+                }))
         ))
         .catch((error) => {
             console.warn('[comment-media] cleanup removed media failed:', error);
@@ -6081,7 +6691,7 @@ const JOURNAL_RECORD_DETACHED_MEDIA_LIMIT = 220;
 const journalRecordDetachedMediaNodes = new Map();
 
 function normalizeRemoteMediaCacheUrl(url) {
-    const normalized = String(url || '').trim();
+    const normalized = sanitizeMediaUrl(url, { allowPending: false });
     if (!/^https?:\/\//i.test(normalized)) return '';
     return normalized;
 }
@@ -6092,7 +6702,11 @@ function scheduleRemoteMediaCache(url, reason = 'view') {
     if (offlineMediaCacheInFlight.has(normalized)) return;
 
     offlineMediaCacheInFlight.add(normalized);
-    void cacheRemoteMediaUrl(normalized, { warmObjectUrl: true })
+    void cacheRemoteMediaUrl(normalized, {
+        warmObjectUrl: true,
+        ownerUid: getCurrentAuthUid(),
+        cycleId: state.selectedCycleId
+    })
         .catch((error) => {
             console.warn(`[media-cache] background ${reason} cache failed:`, normalized, error);
         })
@@ -6102,14 +6716,20 @@ function scheduleRemoteMediaCache(url, reason = 'view') {
 }
 
 export async function resolveOfflineMediaDisplayUrl(url) {
-    const normalized = String(url || '').trim();
+    const normalized = sanitizeMediaUrl(url);
     if (!normalized) return '';
     if (/^(blob:|data:)/i.test(normalized)) return normalized;
 
     if (isPendingMediaUrl(normalized)) {
         try {
             const pendingObjectUrl = await getPendingMediaObjectUrl(normalized);
-            return pendingObjectUrl || normalized;
+            if (pendingObjectUrl) return pendingObjectUrl;
+            const resolvedUrl = getPendingMediaResolvedUrlSync(normalized)
+                || String((await getPendingMediaRecord(normalized))?.remoteUrl || '').trim();
+            if (resolvedUrl) {
+                return await getCachedMediaObjectUrl(resolvedUrl) || resolvedUrl;
+            }
+            return normalized;
         } catch (error) {
             console.warn('[pending-media-queue] resolve display url failed:', error);
             return normalized;
@@ -6129,11 +6749,16 @@ export async function resolveOfflineMediaDisplayUrl(url) {
 }
 
 function getSynchronousOfflineMediaDisplayUrl(url) {
-    const normalized = String(url || '').trim();
+    const normalized = sanitizeMediaUrl(url);
     if (!normalized) return '';
     if (/^(blob:|data:)/i.test(normalized)) return normalized;
     if (isPendingMediaUrl(normalized)) {
-        return getPendingMediaObjectUrlSync(normalized) || '';
+        const pendingObjectUrl = getPendingMediaObjectUrlSync(normalized);
+        if (pendingObjectUrl) return pendingObjectUrl;
+        const resolvedUrl = getPendingMediaResolvedUrlSync(normalized);
+        return resolvedUrl
+            ? getCachedMediaObjectUrlSync(resolvedUrl) || resolvedUrl
+            : '';
     }
     const decoded = offlineMediaDecodedImageCache.get(normalizeRemoteMediaCacheUrl(normalized));
     if (decoded?.sourceUrl) return decoded.sourceUrl;
@@ -6155,7 +6780,7 @@ function forgetOfflineMediaDisplayUrl(url, sourceUrl = '') {
 
 export function applyOfflineMediaSource(element, url, type = 'photo') {
     if (!element) return;
-    const normalized = String(url || '').trim();
+    const normalized = sanitizeMediaUrl(url);
     if (!normalized) return;
     element.dataset.offlineMediaUrl = normalized;
     element.dataset.offlineMediaType = type || 'photo';
@@ -6192,9 +6817,10 @@ export function applyOfflineMediaSource(element, url, type = 'photo') {
     };
 
     const assignSource = (sourceUrl) => {
-        if (offlineMediaSourceBindings.get(element) !== token || !sourceUrl) return;
-        offlineMediaDisplayUrlMemoryCache.set(normalized, sourceUrl);
-        if (element.src !== sourceUrl) {
+        const safeSourceUrl = sanitizeMediaUrl(sourceUrl, { allowPending: false });
+        if (offlineMediaSourceBindings.get(element) !== token || !safeSourceUrl) return;
+        offlineMediaDisplayUrlMemoryCache.set(normalized, safeSourceUrl);
+        if (element.src !== safeSourceUrl) {
             if (element instanceof HTMLImageElement) {
                 element.decoding = 'async';
                 element.removeEventListener('load', rememberLoadedImage);
@@ -6202,7 +6828,7 @@ export function applyOfflineMediaSource(element, url, type = 'photo') {
                 element.addEventListener('load', rememberLoadedImage, { once: true });
                 element.addEventListener('error', handleImageError, { once: true });
             }
-            element.src = sourceUrl;
+            element.src = safeSourceUrl;
             if (type === 'video' && typeof element.load === 'function') {
                 element.load();
             }
@@ -6333,16 +6959,18 @@ function schedulePendingMediaRetryUiRefresh(pendingUrl, delayMs = 20) {
 
 export function applyOfflineMediaBackground(element, url) {
     if (!element) return;
-    const normalized = String(url || '').trim();
+    const normalized = sanitizeMediaUrl(url);
     if (!normalized) return;
 
     const token = {};
     offlineMediaSourceBindings.set(element, token);
 
     const assignBackground = (sourceUrl) => {
-        if (offlineMediaSourceBindings.get(element) !== token || !sourceUrl) return;
-        offlineMediaDisplayUrlMemoryCache.set(normalized, sourceUrl);
-        element.style.backgroundImage = `url(${sourceUrl})`;
+        const safeBackground = toCssUrl(sourceUrl);
+        if (offlineMediaSourceBindings.get(element) !== token || !safeBackground) return;
+        const safeSourceUrl = sanitizeMediaUrl(sourceUrl, { allowPending: false });
+        offlineMediaDisplayUrlMemoryCache.set(normalized, safeSourceUrl);
+        element.style.backgroundImage = safeBackground;
     };
 
     const synchronousSource = getSynchronousOfflineMediaDisplayUrl(normalized);
@@ -6572,21 +7200,117 @@ function normalizePendingMediaUrls(urls = []) {
     ));
 }
 
+async function cacheUploadedMediaBestEffort(remoteUrl, blob, options = {}) {
+    const normalizedRemoteUrl = String(remoteUrl || '').trim();
+    const pendingUrl = String(options.pendingUrl || '').trim();
+    if (!normalizedRemoteUrl || !(blob instanceof Blob) || blob.size <= 0) {
+        if (pendingUrl) {
+            await updatePendingMediaCacheState(pendingUrl, {
+                status: 'skipped',
+                error: 'local_cache_source_missing',
+                completedAt: Date.now()
+            });
+        }
+        return { ok: false, skipped: 'local-cache-source-missing' };
+    }
+
+    const attemptAt = Date.now();
+    if (pendingUrl) {
+        await updatePendingMediaCacheState(pendingUrl, {
+            status: 'caching',
+            error: '',
+            attemptAt,
+            completedAt: 0
+        });
+    }
+
+    let result;
+    let cacheError = null;
+    try {
+        result = await cacheMediaBlobForUrl(normalizedRemoteUrl, blob, {
+            contentType: String(options.contentType || blob.type || 'application/octet-stream'),
+            warmObjectUrl: options.warmObjectUrl !== false,
+            ownerUid: options.ownerUid,
+            cycleId: options.cycleId
+        });
+    } catch (error) {
+        cacheError = error;
+        result = { ok: false, error };
+    }
+
+    const ok = result?.ok === true;
+    const errorText = ok
+        ? ''
+        : String(
+            cacheError?.message
+            || result?.error?.message
+            || result?.skipped
+            || 'local_media_cache_failed'
+        ).trim();
+    if (pendingUrl) {
+        await updatePendingMediaCacheState(pendingUrl, {
+            status: ok ? 'cached' : 'failed',
+            error: errorText,
+            attemptAt,
+            completedAt: Date.now()
+        });
+    }
+    if (!ok) {
+        console.warn('[media-cache] cloud media saved without local cache:', cacheError || result);
+    }
+    return { ...result, ok, error: errorText };
+}
+
+function scheduleUploadedMediaCache(remoteUrl, blob, options = {}) {
+    void cacheUploadedMediaBestEffort(remoteUrl, blob, options).catch((error) => {
+        console.warn('[media-cache] best-effort cache task failed:', error);
+    });
+}
+
 async function attachPendingMediaTargetsByUrls(urls = [], target) {
     const pendingUrls = normalizePendingMediaUrls(urls);
     if (!pendingUrls.length || !target) return;
+    let dependency = target.dependency || null;
+    for (const delayMs of [0, 10, 25, 50]) {
+        if (dependency) break;
+        if (delayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+        dependency = await getDurableMutationDependencyForPath(target.docPath, {
+            ownerUid: getCurrentAuthUid()
+        });
+    }
+    const targetWithDependency = {
+        ...target,
+        dependency: dependency || null
+    };
 
     await Promise.allSettled(
-        pendingUrls.map((pendingUrl) => attachPendingMediaTarget(pendingUrl, target))
+        pendingUrls.map((pendingUrl) => attachPendingMediaTarget(pendingUrl, targetWithDependency))
     );
 }
 
-async function purgePendingMediaUrls(urls = []) {
+async function purgePendingMediaUrls(urls = [], options = {}) {
     const pendingUrls = normalizePendingMediaUrls(urls);
     if (!pendingUrls.length) return;
 
     await Promise.allSettled(
-        pendingUrls.map((pendingUrl) => deletePendingMediaUpload(pendingUrl))
+        pendingUrls.map(async (pendingUrl) => {
+            if (options.target) {
+                await removePendingMediaTarget(pendingUrl, options.target);
+            }
+            const record = await getPendingMediaRecord(pendingUrl);
+            if (!record) return;
+            const activeTargets = (Array.isArray(record.targets) ? record.targets : [])
+                .filter((target) => !['applied', 'cancelled'].includes(target.status));
+            if (activeTargets.length === 0) {
+                if (record.remoteUrl) {
+                    await completePendingMediaUpload(pendingUrl);
+                } else {
+                    await deletePendingMediaUpload(pendingUrl);
+                }
+            }
+        })
     );
 }
 
@@ -6594,13 +7318,23 @@ export async function bindPendingMediaUrlsToTarget(urls = [], target) {
     await attachPendingMediaTargetsByUrls(urls, target);
 }
 
-export async function discardPendingMediaDraftUrls(urls = []) {
-    await purgePendingMediaUrls(urls);
+export async function discardPendingMediaDraftUrls(urls = [], options = {}) {
+    await purgePendingMediaUrls(urls, options);
+}
+
+export function discardPendingMediaTargetsForDocument(docPath, options = {}) {
+    return removePendingMediaTargetsForDocumentPath(docPath, {
+        ownerUid: options.ownerUid || getCurrentAuthUid(),
+        prefix: options.prefix === true
+    });
 }
 
 export async function uploadUserMediaFileWithProgress(file, folder = 'uploads', onProgress) {
     const uid = getCurrentAuthUid();
     if (!uid) throw new Error('Нужна авторизация для загрузки файла');
+    if (!isSessionWriteSyncAllowed(uid)) {
+        throw new Error('media_upload_session_unverified');
+    }
 
     if (isOfflineModeActive()) throw new Error('offline_media_upload_not_supported');
     const preparedFile = await prepareUserMediaFileForUpload(file);
@@ -6632,14 +7366,12 @@ export async function uploadUserMediaFileWithProgress(file, folder = 'uploads', 
             async () => {
                 try {
                     const url = await getDownloadURL(task.snapshot.ref);
-                    try {
-                        await cacheMediaBlobForUrl(url, preparedFile, {
-                            contentType: preparedFile.type || file.type || 'application/octet-stream',
-                            warmObjectUrl: true
-                        });
-                    } catch (cacheError) {
-                        console.warn('[media-cache] uploaded media cache failed:', cacheError);
-                    }
+                    scheduleUploadedMediaCache(url, preparedFile, {
+                        contentType: preparedFile.type || file.type || 'application/octet-stream',
+                        warmObjectUrl: true,
+                        ownerUid: uid,
+                        cycleId
+                    });
                     if (typeof onProgress === 'function') onProgress(100);
                     resolve(url);
                 } catch (e) {
@@ -6654,6 +7386,9 @@ export async function uploadUserMediaFileWithProgress(file, folder = 'uploads', 
 async function uploadPreparedUserMediaFileToStorage(preparedFile, originalFile, folder = 'uploads', onProgress, options = {}) {
     const uid = getCurrentAuthUid();
     if (!uid) throw new Error('media_upload_auth_required');
+    if (!isSessionWriteSyncAllowed(uid)) {
+        throw new Error('media_upload_session_unverified');
+    }
     const linkedClientUid = folder !== 'support'
         && state.currentMode === 'personal'
         && selectedCycleUsesClientCanonical()
@@ -6685,6 +7420,20 @@ async function uploadPreparedUserMediaFileToStorage(preparedFile, originalFile, 
     });
 
     return new Promise((resolve, reject) => {
+        const resolveUploadedObject = async (uploadedRef) => {
+            const url = await getDownloadURL(uploadedRef);
+            if (options.cacheLocally !== false) {
+                scheduleUploadedMediaCache(url, preparedFile, {
+                    contentType: preparedFile.type || originalFile?.type || 'application/octet-stream',
+                    warmObjectUrl: true,
+                    ownerUid: storageOwnerUid,
+                    cycleId: storageCycleId
+                });
+            }
+            if (typeof onProgress === 'function') onProgress(100);
+            resolve(url);
+        };
+
         task.on(
             'state_changed',
             (snapshot) => {
@@ -6693,20 +7442,20 @@ async function uploadPreparedUserMediaFileToStorage(preparedFile, originalFile, 
                     onProgress(pct);
                 }
             },
-            (err) => reject(err),
+            async (error) => {
+                if (stableObjectId) {
+                    try {
+                        await resolveUploadedObject(storageRef);
+                        return;
+                    } catch (_) {
+                        // The object was not committed; the durable media queue will retry create.
+                    }
+                }
+                reject(error);
+            },
             async () => {
                 try {
-                    const url = await getDownloadURL(task.snapshot.ref);
-                    try {
-                        await cacheMediaBlobForUrl(url, preparedFile, {
-                            contentType: preparedFile.type || originalFile?.type || 'application/octet-stream',
-                            warmObjectUrl: true
-                        });
-                    } catch (cacheError) {
-                        console.warn('[media-cache] uploaded media cache failed:', cacheError);
-                    }
-                    if (typeof onProgress === 'function') onProgress(100);
-                    resolve(url);
+                    await resolveUploadedObject(task.snapshot.ref);
                 } catch (error) {
                     reject(error);
                 }
@@ -6741,10 +7490,11 @@ export async function uploadUserMediaFileOrQueueWithProgress(file, folder = 'upl
 
     const preparedFile = await prepareUserMediaFileForUpload(file);
 
-    if (isOfflineModeActive()) {
+    if (isOfflineModeActive() || !isSessionWriteSyncAllowed(uid)) {
         return queueOfflineUserMediaFile(file, preparedFile, folder, onProgress);
     }
 
+    const uploadSessionContext = getSessionWriteRecordContext(uid);
     const journalId = createSyncJournalId('media', folder);
     const journalBase = {
         id: journalId,
@@ -6769,6 +7519,33 @@ export async function uploadUserMediaFileOrQueueWithProgress(file, folder = 'upl
             folder,
             onProgress
         );
+        const completionDisposition = evaluateSessionBoundRecord({
+            ownerUid: uid,
+            originDeviceHash: uploadSessionContext.originDeviceHash,
+            sessionVersion: uploadSessionContext.sessionVersion
+        });
+        if (!completionDisposition.allowed) {
+            const pendingUrl = await queueOfflineUserMediaFile(
+                file,
+                preparedFile,
+                folder,
+                onProgress
+            );
+            await updatePendingMediaState(pendingUrl, {
+                status: 'quarantined',
+                remoteUrl,
+                quarantineReason: completionDisposition.reason,
+                quarantinedAt: Date.now()
+            });
+            void upsertSyncJournalEntry({
+                ...journalBase,
+                queueKey: pendingUrl,
+                status: 'quarantined',
+                attempts: 1,
+                error: completionDisposition.reason
+            });
+            return pendingUrl;
+        }
         void upsertSyncJournalEntry({
             ...journalBase,
             status: 'success',
@@ -6777,6 +7554,33 @@ export async function uploadUserMediaFileOrQueueWithProgress(file, folder = 'upl
         });
         return remoteUrl;
     } catch (error) {
+        const failureDisposition = evaluateSessionBoundRecord({
+            ownerUid: uid,
+            originDeviceHash: uploadSessionContext.originDeviceHash,
+            sessionVersion: uploadSessionContext.sessionVersion
+        });
+        if (!failureDisposition.allowed) {
+            const pendingUrl = await queueOfflineUserMediaFile(
+                file,
+                preparedFile,
+                folder,
+                onProgress
+            );
+            await updatePendingMediaState(pendingUrl, {
+                status: 'quarantined',
+                quarantineReason: failureDisposition.reason,
+                quarantinedAt: Date.now(),
+                lastError: String(error?.message || error || '').trim()
+            });
+            void upsertSyncJournalEntry({
+                ...journalBase,
+                queueKey: pendingUrl,
+                status: 'quarantined',
+                attempts: 1,
+                error: failureDisposition.reason
+            });
+            return pendingUrl;
+        }
         if (isRecoverableOfflineUploadError(error)) {
             void upsertSyncJournalEntry({
                 ...journalBase,
@@ -6949,43 +7753,48 @@ async function buildPendingMediaTargetUpdate(target, pendingUrl, remoteUrl) {
     }
 
     const data = snap.data() || {};
+    const missingPlaceholderResult = () => (
+        documentValueContainsUrl(data, remoteUrl)
+            ? { ok: true, alreadyApplied: true }
+            : { ok: false, skipped: 'missing-placeholder' }
+    );
 
     switch (String(target?.type || '').trim()) {
         case 'program-training-media': {
             const { changed, nextItems } = replaceTrainingMediaPendingUrl(data.trainingMedia, pendingUrl, remoteUrl);
-            if (!changed) return { ok: false, skipped: 'missing-placeholder' };
+            if (!changed) return missingPlaceholderResult();
             return { ok: true, ref: refToUpdate, patch: { trainingMedia: nextItems } };
         }
         case 'program-exercise-media': {
             const { changed, nextExercises } = replaceExerciseMediaPendingUrl(data.exercises, target.exerciseId, pendingUrl, remoteUrl);
-            if (!changed) return { ok: false, skipped: 'missing-placeholder' };
+            if (!changed) return missingPlaceholderResult();
             return { ok: true, ref: refToUpdate, patch: { exercises: nextExercises } };
         }
         case 'program-exercise-photo': {
             const { changed, nextExercises } = replaceExercisePhotoPendingUrl(data.exercises, target.exerciseId, pendingUrl, remoteUrl);
-            if (!changed) return { ok: false, skipped: 'missing-placeholder' };
+            if (!changed) return missingPlaceholderResult();
             return { ok: true, ref: refToUpdate, patch: { exercises: nextExercises } };
         }
         case 'meal-photo': {
             const mealId = String(target?.mealId || '').trim();
             if (!mealId) return { ok: false, skipped: 'missing-meal-id' };
             const { changed, nextItems } = replaceMealPhotoPendingUrl(data[mealId], pendingUrl, remoteUrl);
-            if (!changed) return { ok: false, skipped: 'missing-placeholder' };
+            if (!changed) return missingPlaceholderResult();
             return { ok: true, ref: refToUpdate, patch: { [mealId]: nextItems } };
         }
         case 'report-photo': {
             const { changed, nextItems } = replaceReportPhotoPendingUrl(data.photos, pendingUrl, remoteUrl);
-            if (!changed) return { ok: false, skipped: 'missing-placeholder' };
+            if (!changed) return missingPlaceholderResult();
             return { ok: true, ref: refToUpdate, patch: { photos: nextItems } };
         }
         case 'support-ticket-attachment': {
             const { changed, nextItems } = replaceSupportAttachmentPendingUrl(data.attachments, pendingUrl, remoteUrl);
-            if (!changed) return { ok: false, skipped: 'missing-placeholder' };
+            if (!changed) return missingPlaceholderResult();
             return { ok: true, ref: refToUpdate, patch: { attachments: nextItems } };
         }
         case 'journal-record-media': {
             const { changed, patch } = replaceJournalRecordMediaPendingUrl(data, pendingUrl, remoteUrl);
-            if (!changed) return { ok: false, skipped: 'missing-placeholder' };
+            if (!changed) return missingPlaceholderResult();
             return { ok: true, ref: refToUpdate, patch };
         }
         default:
@@ -6993,17 +7802,58 @@ async function buildPendingMediaTargetUpdate(target, pendingUrl, remoteUrl) {
     }
 }
 
-async function applyUploadedPendingMediaToTarget(record, remoteUrl) {
+async function applyUploadedPendingMediaToTarget(record, target, remoteUrl) {
     const pendingUrl = String(record?.pendingUrl || '').trim();
-    if (!pendingUrl || !record?.target) return { ok: false, skipped: 'missing-target' };
+    if (!pendingUrl || !target) return { ok: false, skipped: 'missing-target' };
 
-    const updatePlan = await buildPendingMediaTargetUpdate(record.target, pendingUrl, remoteUrl);
+    const updatePlan = await buildPendingMediaTargetUpdate(target, pendingUrl, remoteUrl);
     if (!updatePlan.ok) {
         return updatePlan;
     }
 
+    if (updatePlan.alreadyApplied) return { ok: true, alreadyApplied: true };
     await updateDoc(updatePlan.ref, updatePlan.patch);
     return { ok: true };
+}
+
+function isPendingMediaTargetTerminal(target = {}) {
+    return ['applied', 'cancelled'].includes(String(target.status || '').trim());
+}
+
+function isPendingMediaTargetDue(target = {}, options = {}) {
+    if (options.force === true) return true;
+    const nextRetryAt = Math.max(0, Number(target.nextRetryAt || 0) || 0);
+    return !nextRetryAt || nextRetryAt <= Date.now();
+}
+
+async function schedulePendingMediaTargetRetry(record, target, reason, options = {}) {
+    const attempts = Math.max(0, Number(target?.attempts || 0) || 0) + 1;
+    const retryable = options.retryable !== false;
+    const nextRetryAt = retryable
+        ? Date.now() + getPendingMediaTargetRetryDelayMs(attempts)
+        : 0;
+    await updatePendingMediaTargetState(record.pendingUrl, target.id, {
+        status: retryable ? 'retry-wait' : 'blocked',
+        attempts,
+        lastAttemptAt: Date.now(),
+        nextRetryAt,
+        lastError: String(reason || 'pending_media_target_failed').trim(),
+        retryable
+    });
+    return { retryable, nextRetryAt };
+}
+
+async function waitForPendingMediaTargetDependency(record, target, dependencyState) {
+    const dependencyRetryAt = Math.max(0, Number(dependencyState?.nextRetryAt || 0) || 0);
+    await updatePendingMediaTargetState(record.pendingUrl, target.id, {
+        dependency: dependencyState?.dependency || target.dependency || null,
+        status: 'waiting-dependency',
+        nextRetryAt: dependencyRetryAt > Date.now()
+            ? dependencyRetryAt
+            : Date.now() + getPendingMediaTargetRetryDelayMs(1),
+        lastError: '',
+        retryable: true
+    });
 }
 
 async function processPendingMediaUploadQueue(options = {}) {
@@ -7015,13 +7865,11 @@ async function processPendingMediaUploadQueue(options = {}) {
         return { ok: false, skipped: 'read-only-session' };
     }
 
-    const syncSnapshot = getAppSyncStatus();
-    if (options.force !== true && syncSnapshot.hasPendingWrites) {
-        return { ok: false, skipped: 'waiting-firestore-sync' };
-    }
-
     const uid = getCurrentAuthUid();
     if (!uid) return { ok: false, skipped: 'missing-user' };
+    if (!isSessionWriteSyncAllowed(uid)) {
+        return { ok: false, skipped: 'session-unverified' };
+    }
 
     await recoverInterruptedPendingMediaUploads({ ownerUid: uid });
 
@@ -7031,6 +7879,11 @@ async function processPendingMediaUploadQueue(options = {}) {
         requireTarget: true
     }))
         .filter((record) => record.status === 'pending' || record.status === 'uploaded')
+        .filter((record) => (
+            options.force === true
+            || !Number(record.nextRetryAt || 0)
+            || Number(record.nextRetryAt || 0) <= Date.now()
+        ))
         .filter((record) => !requestedPendingUrl || record.pendingUrl === requestedPendingUrl);
     if (!pendingItems.length) {
         return { ok: true, processed: 0, uploaded: 0, skipped: 0, failed: 0 };
@@ -7042,38 +7895,50 @@ async function processPendingMediaUploadQueue(options = {}) {
 
     for (const record of pendingItems) {
         const pendingUrl = String(record?.pendingUrl || '').trim();
-        if (!pendingUrl || !record?.fileBlob) {
-            await deletePendingMediaUpload(pendingUrl);
+        const initialDisposition = evaluateSessionBoundRecord(record);
+        if (!initialDisposition.allowed) {
+            await updatePendingMediaState(pendingUrl, {
+                status: initialDisposition.action === 'quarantine' || initialDisposition.action === 'legacy'
+                    ? 'quarantined'
+                    : 'pending',
+                quarantineReason: initialDisposition.reason,
+                quarantinedAt: initialDisposition.action === 'hold' ? 0 : Date.now()
+            });
             skipped += 1;
             continue;
         }
-
-        const existingTarget = await buildPendingMediaTargetUpdate(record.target, pendingUrl, pendingUrl);
-        if (!existingTarget.ok) {
-            await deletePendingMediaUpload(pendingUrl);
-            skipped += 1;
-            continue;
-        }
-
-        const nextAttempt = Math.max(0, Number(record.attempts) || 0) + 1;
-        await updatePendingMediaState(pendingUrl, {
-            status: 'uploading',
-            attempts: nextAttempt,
-            lastAttemptAt: Date.now(),
-            lastError: ''
-        });
-
         try {
-            const uploadFile = new File(
-                [record.fileBlob],
-                record.fileName || 'image.jpg',
-                {
-                    type: record.mimeType || record.fileBlob.type || 'application/octet-stream',
-                    lastModified: Number(record.lastModified || Date.now()) || Date.now()
-                }
-            );
             let remoteUrl = String(record.remoteUrl || '').trim();
             if (!remoteUrl) {
+                if (!pendingUrl || !record?.fileBlob) {
+                    await updatePendingMediaState(pendingUrl, {
+                        status: 'pending',
+                        lastError: 'pending_media_blob_missing',
+                        retryable: false,
+                        nextRetryAt: 0
+                    });
+                    failed += 1;
+                    continue;
+                }
+
+                const nextAttempt = Math.max(0, Number(record.attempts) || 0) + 1;
+                await updatePendingMediaState(pendingUrl, {
+                    status: 'uploading',
+                    attempts: nextAttempt,
+                    lastAttemptAt: Date.now(),
+                    lastError: '',
+                    retryable: true,
+                    nextRetryAt: 0
+                });
+
+                const uploadFile = new File(
+                    [record.fileBlob],
+                    record.fileName || 'image.jpg',
+                    {
+                        type: record.mimeType || record.fileBlob.type || 'application/octet-stream',
+                        lastModified: Number(record.lastModified || Date.now()) || Date.now()
+                    }
+                );
                 remoteUrl = await uploadPreparedUserMediaFileToStorage(
                     uploadFile,
                     uploadFile,
@@ -7082,55 +7947,192 @@ async function processPendingMediaUploadQueue(options = {}) {
                     {
                         objectId: record.id,
                         storageOwnerUid: record.storageOwnerUid || record.ownerUid,
-                        storageCycleId: record.storageCycleId
+                        storageCycleId: record.storageCycleId,
+                        cacheLocally: false
                     }
                 );
                 await updatePendingMediaState(pendingUrl, {
                     status: 'uploaded',
                     remoteUrl,
                     lastAttemptAt: Date.now(),
-                    lastError: ''
+                    lastError: '',
+                    retryable: true,
+                    nextRetryAt: 0
+                });
+                await updatePendingMediaCacheState(pendingUrl, {
+                    status: 'pending',
+                    error: '',
+                    attemptAt: 0,
+                    completedAt: 0
                 });
             }
-            const cacheResult = await cacheMediaBlobForUrl(remoteUrl, record.fileBlob, {
-                contentType: record.mimeType || record.fileBlob.type || uploadFile.type || 'application/octet-stream',
-                warmObjectUrl: true
-            }).catch((cacheError) => {
-                console.warn('[pending-media-queue] remote media cache bind failed:', cacheError);
-                return { ok: false, error: cacheError };
-            });
 
-            if (!cacheResult?.ok) {
-                await deleteUserFirebaseStorageFileByDownloadUrl(remoteUrl, { queueOnFailure: false });
+            if (
+                record.fileBlob
+                && !['cached', 'caching', 'failed'].includes(String(record.cacheStatus || '').trim())
+            ) {
+                scheduleUploadedMediaCache(remoteUrl, record.fileBlob, {
+                    pendingUrl,
+                    contentType: record.mimeType || record.fileBlob.type || 'application/octet-stream',
+                    warmObjectUrl: true,
+                    ownerUid: record.storageOwnerUid || record.ownerUid,
+                    cycleId: record.storageCycleId
+                });
+            }
+
+            const latestBeforeApply = await getPendingMediaRecord(pendingUrl) || record;
+            const commitDisposition = evaluateSessionBoundRecord(latestBeforeApply);
+            if (!commitDisposition.allowed) {
                 await updatePendingMediaState(pendingUrl, {
-                    status: 'pending',
-                    remoteUrl: '',
-                    lastError: 'remote_media_cache_failed',
+                    status: 'quarantined',
+                    remoteUrl,
+                    quarantineReason: commitDisposition.reason,
+                    quarantinedAt: Date.now(),
                     lastAttemptAt: Date.now()
                 });
-                failed += 1;
-                continue;
-            }
-
-            const applyResult = await applyUploadedPendingMediaToTarget(record, remoteUrl);
-
-            if (!applyResult.ok) {
-                await deleteUserFirebaseStorageFileByDownloadUrl(remoteUrl);
-                await deleteCachedMediaUrl(remoteUrl);
-                await deletePendingMediaUpload(pendingUrl);
                 skipped += 1;
                 continue;
             }
 
-            await deletePendingMediaUpload(pendingUrl, { journalStatus: 'success' });
-            uploaded += 1;
+            const targets = Array.isArray(latestBeforeApply.targets)
+                ? latestBeforeApply.targets
+                : [];
+            for (const target of targets) {
+                if (isPendingMediaTargetTerminal(target)) continue;
+                if (!isPendingMediaTargetDue(target, options)) {
+                    skipped += 1;
+                    continue;
+                }
+
+                const dependencyState = await getDurableMutationDependencyState(
+                    target.dependency,
+                    {
+                        path: target.docPath,
+                        ownerUid: latestBeforeApply.ownerUid || uid
+                    }
+                );
+                if (dependencyState.state === 'pending') {
+                    await waitForPendingMediaTargetDependency(
+                        latestBeforeApply,
+                        target,
+                        dependencyState
+                    );
+                    skipped += 1;
+                    continue;
+                }
+                if (dependencyState.state === 'quarantined') {
+                    await updatePendingMediaState(pendingUrl, {
+                        status: 'quarantined',
+                        remoteUrl,
+                        quarantineReason: dependencyState.reason || 'stale-session',
+                        quarantinedAt: Date.now(),
+                        lastError: ''
+                    });
+                    skipped += 1;
+                    break;
+                }
+                if (dependencyState.state === 'blocked') {
+                    await schedulePendingMediaTargetRetry(
+                        latestBeforeApply,
+                        target,
+                        dependencyState.reason || 'firestore_dependency_failed',
+                        { retryable: false }
+                    );
+                    failed += 1;
+                    continue;
+                }
+
+                await updatePendingMediaTargetState(pendingUrl, target.id, {
+                    dependency: dependencyState.dependency || target.dependency || null,
+                    status: 'applying',
+                    lastAttemptAt: Date.now(),
+                    nextRetryAt: 0,
+                    lastError: ''
+                });
+
+                try {
+                    const applyResult = await applyUploadedPendingMediaToTarget(
+                        latestBeforeApply,
+                        target,
+                        remoteUrl
+                    );
+                    if (!applyResult.ok) {
+                        const permanentTargetError = [
+                            'missing-doc-path',
+                            'missing-meal-id',
+                            'missing-target',
+                            'unsupported-target-type'
+                        ].includes(String(applyResult.skipped || ''));
+                        await schedulePendingMediaTargetRetry(
+                            latestBeforeApply,
+                            target,
+                            applyResult.skipped || 'pending_media_target_not_ready',
+                            { retryable: !permanentTargetError }
+                        );
+                        if (permanentTargetError) failed += 1;
+                        else skipped += 1;
+                        continue;
+                    }
+
+                    await updatePendingMediaTargetState(pendingUrl, target.id, {
+                        status: 'applied',
+                        appliedAt: Date.now(),
+                        lastAttemptAt: Date.now(),
+                        nextRetryAt: 0,
+                        lastError: '',
+                        retryable: false
+                    });
+                } catch (targetError) {
+                    const retryable = isRecoverableOfflineUploadError(targetError);
+                    await schedulePendingMediaTargetRetry(
+                        latestBeforeApply,
+                        target,
+                        String(targetError?.message || targetError || 'pending_media_target_failed'),
+                        { retryable }
+                    );
+                    if (retryable) skipped += 1;
+                    else failed += 1;
+                }
+            }
+
+            const latestAfterApply = await getPendingMediaRecord(pendingUrl);
+            if (!latestAfterApply || latestAfterApply.status === 'quarantined') {
+                continue;
+            }
+            const activeTargets = (Array.isArray(latestAfterApply.targets)
+                ? latestAfterApply.targets
+                : []
+            ).filter((target) => !isPendingMediaTargetTerminal(target));
+            if (activeTargets.length === 0) {
+                const completed = await completePendingMediaUpload(pendingUrl);
+                if (completed) uploaded += 1;
+                else skipped += 1;
+            } else {
+                await updatePendingMediaState(pendingUrl, {
+                    status: 'uploaded',
+                    remoteUrl,
+                    lastError: '',
+                    retryable: activeTargets.some((target) => target.retryable !== false)
+                });
+            }
         } catch (error) {
             console.error('[pending-media-queue] upload failed:', error);
             failed += 1;
+            const failureDisposition = evaluateSessionBoundRecord(record);
+            const retryable = failureDisposition.allowed && isRecoverableOfflineUploadError(error);
+            const retryAttempt = Math.max(1, Number(record.attempts || 0));
             await updatePendingMediaState(pendingUrl, {
-                status: 'pending',
+                status: failureDisposition.action === 'quarantine' || failureDisposition.action === 'legacy'
+                    ? 'quarantined'
+                    : 'pending',
+                quarantineReason: failureDisposition.allowed ? '' : failureDisposition.reason,
+                quarantinedAt: failureDisposition.allowed ? 0 : Date.now(),
                 lastError: String(error?.message || error || '').trim(),
-                lastAttemptAt: Date.now()
+                lastAttemptAt: Date.now(),
+                retryable,
+                nextRetryAt: retryable
+                    ? Date.now() + getPendingMediaTargetRetryDelayMs(retryAttempt)
+                    : 0
             });
         }
     }
@@ -7150,9 +8152,34 @@ async function processPendingMediaUploadQueue(options = {}) {
     };
 }
 
+async function armPendingMediaRetryWake() {
+    if (pendingMediaRetryWakeTimer) {
+        clearTimeout(pendingMediaRetryWakeTimer);
+        pendingMediaRetryWakeTimer = 0;
+    }
+    const uid = getCurrentAuthUid();
+    if (!uid || getAppNetworkStatus().online === false || !isSessionWriteSyncAllowed(uid)) return;
+
+    const retryTimes = (await listPendingMediaUploads({ ownerUid: uid }))
+        .flatMap((record) => [
+            Number(record.nextRetryAt || 0),
+            ...(Array.isArray(record.targets)
+                ? record.targets.map((target) => Number(target.nextRetryAt || 0))
+                : [])
+        ])
+        .filter((value) => value > Date.now());
+    if (!retryTimes.length) return;
+
+    const nextRetryAt = Math.min(...retryTimes);
+    pendingMediaRetryWakeTimer = setTimeout(() => {
+        pendingMediaRetryWakeTimer = 0;
+        void schedulePendingMediaUploadFlush();
+    }, Math.max(25, nextRetryAt - Date.now()));
+}
+
 function schedulePendingMediaUploadFlush(options = {}) {
     if (pendingMediaUploadFlushPromise) {
-        if (options.force === true && String(options.pendingUrl || '').trim()) {
+        if (options.force === true) {
             return pendingMediaUploadFlushPromise.then(() => (
                 schedulePendingMediaUploadFlush(options)
             ));
@@ -7171,6 +8198,7 @@ function schedulePendingMediaUploadFlush(options = {}) {
         if (pendingMediaUploadFlushPromise === trackedRun) {
             pendingMediaUploadFlushPromise = null;
         }
+        void armPendingMediaRetryWake();
     });
     pendingMediaUploadFlushPromise = trackedRun;
 
@@ -7190,6 +8218,12 @@ export async function retryPendingMediaUploadByUrl(pendingUrl) {
     if (!record) {
         return { ok: false, skipped: 'missing-record' };
     }
+    if (record.status === 'quarantined') {
+        return { ok: false, skipped: 'quarantined' };
+    }
+    if (!isSessionWriteSyncAllowed(record.ownerUid || getCurrentAuthUid())) {
+        return { ok: false, skipped: 'session-unverified' };
+    }
     if (getAppNetworkStatus().online === false) {
         showToast('Нет сети. Фото останется в очереди.');
         return { ok: false, skipped: 'offline' };
@@ -7197,8 +8231,22 @@ export async function retryPendingMediaUploadByUrl(pendingUrl) {
 
     await updatePendingMediaState(normalized, {
         status: record.remoteUrl ? 'uploaded' : 'pending',
-        lastError: ''
+        lastError: '',
+        retryable: true,
+        nextRetryAt: 0
     });
+    await Promise.allSettled(
+        (Array.isArray(record.targets) ? record.targets : [])
+            .filter((target) => !isPendingMediaTargetTerminal(target))
+            .map((target) => updatePendingMediaTargetState(normalized, target.id, {
+                status: 'pending',
+                attempts: 0,
+                lastAttemptAt: 0,
+                nextRetryAt: 0,
+                lastError: '',
+                retryable: true
+            }))
+    );
     schedulePendingMediaRetryUiRefresh(normalized);
     const result = await schedulePendingMediaUploadFlush({
         force: true,
@@ -7239,249 +8287,16 @@ export async function retryAppSynchronization(queueKey = '') {
 
 export { refreshAppSyncDiagnostics };
 
-function normalizePendingStorageDeleteUrl(url) {
-    return typeof url === 'string' ? url.trim() : '';
-}
-
-function readPendingStorageDeleteQueue() {
-    try {
-        const parsed = JSON.parse(localStorage.getItem(PENDING_STORAGE_DELETE_QUEUE_KEY) || '[]');
-        if (!Array.isArray(parsed)) return [];
-        const uniqueEntries = new Map();
-        parsed
-            .map(normalizePendingStorageDeleteEntry)
-            .filter(Boolean)
-            .forEach((entry) => {
-                uniqueEntries.set(`${entry.url}\n${entry.guardDocPath || ''}`, entry);
-            });
-        return Array.from(uniqueEntries.values());
-    } catch (error) {
-        console.warn('[pending-storage-delete] read failed:', error);
-        return [];
+export async function releaseUserMediaReference(downloadUrl, options = {}) {
+    const u = String(downloadUrl || '').trim();
+    if (!u) return true;
+    if (isPendingMediaUrl(u)) {
+        await purgePendingMediaUrls([u], { target: options.target || null });
+        return true;
     }
-}
-
-function normalizePendingStorageDeleteEntry(entry) {
-    const rawUrl = typeof entry === 'string' ? entry : entry?.url;
-    const url = normalizePendingStorageDeleteUrl(rawUrl);
-    if (!url) return null;
-    return {
-        url,
-        guardDocPath: String(typeof entry === 'object' ? entry?.guardDocPath || '' : '').trim()
-    };
-}
-
-function writePendingStorageDeleteQueue(entries) {
-    const uniqueEntries = new Map();
-    (entries || [])
-        .map(normalizePendingStorageDeleteEntry)
-        .filter(Boolean)
-        .forEach((entry) => {
-            uniqueEntries.set(`${entry.url}\n${entry.guardDocPath || ''}`, entry);
-        });
-    const nextEntries = Array.from(uniqueEntries.values());
-    try {
-        if (nextEntries.length > 0) {
-            localStorage.setItem(PENDING_STORAGE_DELETE_QUEUE_KEY, JSON.stringify(nextEntries));
-        } else {
-            localStorage.removeItem(PENDING_STORAGE_DELETE_QUEUE_KEY);
-        }
-    } catch (error) {
-        console.warn('[pending-storage-delete] write failed:', error);
-    }
-    return nextEntries;
-}
-
-function isFirebaseStorageDownloadUrl(downloadUrl) {
-    const u = normalizePendingStorageDeleteUrl(downloadUrl);
-    const bucket = firebaseConfig.storageBucket;
-    if (!u || !bucket) return false;
-    return (
-        (u.startsWith('gs://') && u.includes(bucket)) ||
-        (u.includes('firebasestorage.googleapis.com') && u.includes(bucket))
-    );
-}
-
-function queuePendingStorageDeleteUrl(downloadUrl, options = {}) {
-    const u = normalizePendingStorageDeleteUrl(downloadUrl);
-    if (!isFirebaseStorageDownloadUrl(u)) return false;
-    const currentQueue = readPendingStorageDeleteQueue();
-    writePendingStorageDeleteQueue([
-        ...currentQueue,
-        {
-            url: u,
-            guardDocPath: String(options.guardDocPath || '').trim()
-        }
-    ]);
+    // The URL has already been removed by the owning Firestore mutation.
+    // Immutable cloud media is reclaimed only by the server registry.
     return true;
-}
-
-function documentValueContainsUrl(value, targetUrl, seen = new Set()) {
-    if (value === targetUrl) return true;
-    if (!value || typeof value !== 'object') return false;
-    if (seen.has(value)) return false;
-    seen.add(value);
-    if (Array.isArray(value)) {
-        return value.some((item) => documentValueContainsUrl(item, targetUrl, seen));
-    }
-    return Object.values(value).some((item) => documentValueContainsUrl(item, targetUrl, seen));
-}
-
-async function canDeleteGuardedStorageEntry(entry) {
-    if (!entry?.guardDocPath) return true;
-    try {
-        const snapshot = await getDoc(doc(db, entry.guardDocPath));
-        if (!snapshot.exists()) return true;
-        return !documentValueContainsUrl(snapshot.data(), entry.url);
-    } catch (error) {
-        console.warn('[pending-storage-delete] guard read failed:', entry.guardDocPath, error);
-        return false;
-    }
-}
-
-async function deleteUserFirebaseStorageFileNow(downloadUrl, options = {}) {
-    const u = normalizePendingStorageDeleteUrl(downloadUrl);
-    if (!u) return true;
-    if (isPendingMediaUrl(u)) {
-        await deletePendingMediaUpload(u);
-        return true;
-    }
-    if (!isFirebaseStorageDownloadUrl(u)) return true;
-
-    try {
-        await deleteObject(ref(storage, u));
-        return true;
-    } catch (e) {
-        const msg = `${e?.code || ''} ${e?.message || e || ''}`;
-        if (/object-not-found|404/i.test(msg)) return true;
-        console.warn('deleteUserFirebaseStorageFileByDownloadUrl:', e);
-        if (!options.silent) {
-            showToast('Не удалось удалить файл из хранилища', 'error');
-        }
-        return false;
-    }
-}
-
-async function processPendingStorageDeleteQueue(options = {}) {
-    if (isOfflineModeActive() && options.force !== true) {
-        return { ok: false, skipped: 'offline' };
-    }
-
-    if (isExclusiveSessionWriteBlocked()) {
-        return { ok: false, skipped: 'read-only-session' };
-    }
-
-    const queuedEntries = readPendingStorageDeleteQueue();
-    if (!queuedEntries.length) {
-        return { ok: true, processed: 0, deleted: 0, failed: 0 };
-    }
-
-    const remainingEntries = [];
-    let deleted = 0;
-    let failed = 0;
-
-    for (const entry of queuedEntries) {
-        const url = entry.url;
-        if (isOfflineModeActive()) {
-            remainingEntries.push(entry);
-            failed += 1;
-            continue;
-        }
-
-        const guardAllowsDelete = await canDeleteGuardedStorageEntry(entry);
-        if (!guardAllowsDelete) {
-            remainingEntries.push(entry);
-            failed += 1;
-            continue;
-        }
-
-        const ok = await deleteUserFirebaseStorageFileNow(url, { silent: true });
-        if (ok) {
-            void deleteCachedMediaUrl(url).catch((error) => {
-                console.warn('[media-cache] pending storage delete cache cleanup failed:', error);
-            });
-            deleted += 1;
-        } else {
-            remainingEntries.push(entry);
-            failed += 1;
-        }
-    }
-
-    writePendingStorageDeleteQueue(remainingEntries);
-
-    return {
-        ok: failed === 0,
-        processed: queuedEntries.length,
-        deleted,
-        failed
-    };
-}
-
-function schedulePendingStorageDeleteFlush(options = {}) {
-    if (pendingStorageDeleteFlushPromise) {
-        return pendingStorageDeleteFlushPromise;
-    }
-
-    const run = Promise.resolve()
-        .then(() => processPendingStorageDeleteQueue(options))
-        .catch((error) => {
-            console.warn('[pending-storage-delete] flush failed:', error);
-            return { ok: false, skipped: 'error', error };
-        });
-
-    const trackedRun = run.finally(() => {
-        if (pendingStorageDeleteFlushPromise === trackedRun) {
-            pendingStorageDeleteFlushPromise = null;
-        }
-    });
-    pendingStorageDeleteFlushPromise = trackedRun;
-
-    return pendingStorageDeleteFlushPromise;
-}
-
-export function flushPendingStorageDeleteQueue(options = {}) {
-    return schedulePendingStorageDeleteFlush(options);
-}
-
-export async function deleteUserFirebaseStorageFileByDownloadUrl(downloadUrl, options = {}) {
-    const u = normalizePendingStorageDeleteUrl(downloadUrl);
-    if (!u) return true;
-    if (isPendingMediaUrl(u)) {
-        await deletePendingMediaUpload(u);
-        return true;
-    }
-    if (!isFirebaseStorageDownloadUrl(u)) return true;
-
-    if (isOfflineModeActive()) {
-        queuePendingStorageDeleteUrl(u, options);
-        void deleteCachedMediaUrl(u).catch((error) => {
-            console.warn('[media-cache] queued delete cache cleanup failed:', error);
-        });
-        return false;
-    }
-
-    const entry = normalizePendingStorageDeleteEntry({
-        url: u,
-        guardDocPath: options.guardDocPath
-    });
-    const guardAllowsDelete = await canDeleteGuardedStorageEntry(entry);
-    if (!guardAllowsDelete) {
-        queuePendingStorageDeleteUrl(u, options);
-        void schedulePendingStorageDeleteFlush();
-        return false;
-    }
-
-    const deleted = await deleteUserFirebaseStorageFileNow(u, options);
-    if (deleted) {
-        void deleteCachedMediaUrl(u).catch((error) => {
-            console.warn('[media-cache] delete cache cleanup failed:', error);
-        });
-    }
-    if (!deleted && options.queueOnFailure !== false) {
-        queuePendingStorageDeleteUrl(u, options);
-        void schedulePendingStorageDeleteFlush();
-    }
-    return deleted;
 }
 
 function normalizeTrainingMediaReferenceUrl(url) {
@@ -7504,70 +8319,15 @@ function getTrainingMediaItemType(item, fallbackUrl = '') {
     return /\.(mp4|mov|m4v|avi|webm)(?:[?#].*)?$/i.test(url) ? 'video' : 'photo';
 }
 
-function mediaObjectReferencesUrl(item, targetUrl) {
-    if (!item || !targetUrl) return false;
-    return getTrainingMediaItemUrl(item) === targetUrl;
-}
-
-function journalExerciseReferencesMediaUrl(exercise, targetUrl) {
-    if (!exercise || !targetUrl) return false;
-
-    const exercisePhoto = normalizeExercisePhoto(exercise.photo || exercise.photoUrl);
-    if (normalizeTrainingMediaReferenceUrl(exercisePhoto?.url) === targetUrl) {
-        return true;
-    }
-
-    const media = Array.isArray(exercise.media) ? exercise.media : [];
-    return media.some((item) => mediaObjectReferencesUrl(item, targetUrl));
-}
-
-function journalRecordReferencesMediaUrl(record, targetUrl) {
-    if (!record || !targetUrl) return false;
-
-    const recordMedia = Array.isArray(record.media) ? record.media : [];
-    if (recordMedia.some((item) => mediaObjectReferencesUrl(item, targetUrl))) {
-        return true;
-    }
-
-    const trainingMedia = Array.isArray(record.trainingMedia) ? record.trainingMedia : [];
-    if (trainingMedia.some((item) => mediaObjectReferencesUrl(item, targetUrl))) {
-        return true;
-    }
-
-    const exercises = Array.isArray(record.exercises) ? record.exercises : [];
-    return exercises.some((exercise) => journalExerciseReferencesMediaUrl(exercise, targetUrl));
-}
-
-function isTrainingMediaUrlReferencedByJournal(url) {
-    const targetUrl = normalizeTrainingMediaReferenceUrl(url);
-    if (!targetUrl) return false;
-
-    const journal = Array.isArray(state?.journal) ? state.journal : [];
-    return journal.some((record) => journalRecordReferencesMediaUrl(record, targetUrl));
-}
-
-async function deleteTrainingMediaStorageIfUnusedByJournal(downloadUrl, options = {}) {
+async function releaseTrainingMediaReference(downloadUrl, options = {}) {
     const u = normalizeTrainingMediaReferenceUrl(downloadUrl);
     if (!u) return true;
 
-    if (isTrainingMediaUrlReferencedByJournal(u)) {
-        console.info('[training-media-delete] storage file preserved because completed journal references it:', u);
-        return false;
+    if (isPendingMediaUrl(u)) {
+        await purgePendingMediaUrls([u], { target: options.target || null });
+        return true;
     }
-
-    const programsCollection = getUserProgramsCollection();
-    const activeProgramId = String(state.selectedProgramIdForDetails || '').trim();
-    const guardDocPath = String(options.guardDocPath || '').trim()
-        || (
-            programsCollection?.path && activeProgramId
-                ? `${programsCollection.path}/${activeProgramId}`
-                : ''
-        );
-
-    return deleteUserFirebaseStorageFileByDownloadUrl(u, {
-        ...options,
-        guardDocPath
-    });
+    return true;
 }
 
 // -----------------------------------------------------------
@@ -7631,13 +8391,12 @@ function openDuplicateSetModal(message, onYes, onNo) {
     const modal = document.createElement('div');
     modal.className = 'modal-content duplicate-modal'; // 👈 отдельный стиль
 
-    modal.innerHTML = `
-        <p class="duplicate-text">${message}</p>
-        <div class="modal-controls duplicate-controls">
-            <button class="btn btn-primary dup-yes">Да</button>
-            <button class="btn btn-secondary dup-no">Нет</button>
-        </div>
-    `;
+    const messageElement = createElement('p', 'duplicate-text', message);
+    const controls = createElement('div', 'modal-controls duplicate-controls');
+    const yesButton = createElement('button', 'btn btn-primary dup-yes', 'Да');
+    const noButton = createElement('button', 'btn btn-secondary dup-no', 'Нет');
+    controls.append(yesButton, noButton);
+    modal.append(messageElement, controls);
 
     overlay.appendChild(modal);
     document.body.appendChild(overlay);
@@ -7816,7 +8575,7 @@ function renderMediaPreview(container, media, options = {}) {
 
         delBtn.addEventListener('click', async () => {
             const urlToDrop = getTrainingMediaItemUrl(file);
-            if (urlToDrop) await deleteTrainingMediaStorageIfUnusedByJournal(urlToDrop);
+            if (urlToDrop) await releaseTrainingMediaReference(urlToDrop);
             media.splice(index, 1);      // Удаляем из массива
             renderMediaPreview(container, media); // Перерисовываем
         });
@@ -8014,10 +8773,10 @@ function createExercisePhotoPicker(initialPhoto = null) {
             await purgePendingMediaUrls(Array.from(draftPendingUrls));
             draftPendingUrls.clear();
         },
-        purgeRemovedAfterSave: async () => {
+        purgeRemovedAfterSave: async (target = null) => {
             const activeUrl = String(currentPhoto?.url || '').trim();
             const urls = Array.from(removedPendingUrls).filter((url) => url && url !== activeUrl);
-            await purgePendingMediaUrls(urls);
+            await purgePendingMediaUrls(urls, { target });
             removedPendingUrls.clear();
         }
     };
@@ -8033,7 +8792,7 @@ async function saveTrainingNote(programId, note, media = []) {
     const programDocPath = programsCollection ? doc(programsCollection, programId).path : '';
 
     try {
-        updateProgramDocument(programsCollection, programId, {
+        await updateProgramDocument(programsCollection, programId, {
             trainingNote: note,
             trainingMedia: media
         });
@@ -8081,7 +8840,7 @@ async function saveExerciseNote(programId, exerciseId, note, media = []) {
     const programDocPath = programsCollection ? doc(programsCollection, programId).path : '';
 
     try {
-        updateProgramDocument(programsCollection, programId, {
+        await updateProgramDocument(programsCollection, programId, {
             exercises: cleanedExercises
         });
         await attachPendingMediaTargetsByUrls(media.map(getTrainingMediaItemUrl), {
@@ -10354,7 +11113,13 @@ exerciseHeader.addEventListener('click', (event) => {
                     queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, {
                         errorMessage: 'Не удалось сохранить удаление фото упражнения'
                     });
-                    await deleteTrainingMediaStorageIfUnusedByJournal(exercisePhoto.url);
+                    await releaseTrainingMediaReference(exercisePhoto.url, {
+                        target: {
+                            type: 'program-exercise-photo',
+                            docPath: `${getUserProgramsCollection()?.path || ''}/${selectedProgram.id}`,
+                            exerciseId: exercise.id
+                        }
+                    });
                     render();
                 }, {
                     message: 'Удалить фото упражнения?'
@@ -10391,7 +11156,7 @@ exerciseHeader.addEventListener('click', (event) => {
                     openCommentModal(
                         exercise.id,
                         exercise.note,
-                        `Комментарий к <span class="exercise-name-span">- ${exercise.name}</span>`,
+                        { prefix: 'Комментарий к', name: exercise.name },
                         (newNote, media) => saveExerciseNote(selectedProgram.id, exercise.id, newNote, media)
                     );
                 });
@@ -10666,7 +11431,7 @@ exerciseHeader.addEventListener('click', (event) => {
                         openCommentModal(
                             exercise.id,
                             exercise.note,
-                            `Комментарий к <span class="exercise-name-span">- ${exercise.name}</span>`,
+                            { prefix: 'Комментарий к', name: exercise.name },
                             (newNote, media) => saveExerciseNote(selectedProgram.id, exercise.id, newNote, media)
                         );
                     });
@@ -10710,7 +11475,13 @@ exerciseHeader.addEventListener('click', (event) => {
                             attachMediaLongPressDelete(img, async () => {
                                 const nextMedia = (exercise.media || []).filter((item) => item !== file);
                                 await saveExerciseNote(selectedProgram.id, exercise.id, exercise.note || '', nextMedia);
-                                await deleteTrainingMediaStorageIfUnusedByJournal(mediaUrl);
+                                await releaseTrainingMediaReference(mediaUrl, {
+                                    target: {
+                                        type: 'program-exercise-media',
+                                        docPath: `${getUserProgramsCollection()?.path || ''}/${selectedProgram.id}`,
+                                        exerciseId: exercise.id
+                                    }
+                                });
                                 render();
                             }, {
                                 message: 'Удалить фото из комментария?'
@@ -10901,7 +11672,12 @@ if (hasTrainingNote) {
         attachMediaLongPressDelete(img, async () => {
           const nextMedia = (selectedProgram.trainingMedia || []).filter((item) => item !== file);
           await saveTrainingNote(selectedProgram.id, selectedProgram.trainingNote || '', nextMedia);
-          await deleteTrainingMediaStorageIfUnusedByJournal(mediaUrl);
+          await releaseTrainingMediaReference(mediaUrl, {
+            target: {
+              type: 'program-training-media',
+              docPath: `${getUserProgramsCollection()?.path || ''}/${selectedProgram.id}`
+            }
+          });
           render();
         }, {
           message: 'Удалить фото из комментария тренировки?'
@@ -11116,7 +11892,10 @@ function applyFullscreenPhotoSource(img, url, options = {}) {
     img.decoding = 'async';
     img.loading = options.loading || 'eager';
 
-    const initialDisplayUrl = getInitialFullscreenDisplayUrl(url, options);
+    const initialDisplayUrl = sanitizeMediaUrl(
+        getInitialFullscreenDisplayUrl(url, options),
+        { allowPending: false }
+    );
     if (initialDisplayUrl && img.src !== initialDisplayUrl) {
         img.src = initialDisplayUrl;
     }
@@ -11411,11 +12190,15 @@ function openAddExerciseModal(program) {
         program.exercises = program.exercises || [];
         program.exercises.push(newExercise);
 
-        queueProgramExercisesSave(program.id, program.exercises, { errorMessage: 'Не удалось сохранить изменения тренировки' });
+        await queueProgramExercisesSave(program.id, program.exercises, { errorMessage: 'Не удалось сохранить изменения тренировки' });
         isAddExerciseSaved = true;
         photoPicker.markSaved();
         await bindPendingExercisePhotoTarget(program.id, newExercise.id, exercisePhoto);
-        await photoPicker.purgeRemovedAfterSave();
+        await photoPicker.purgeRemovedAfterSave({
+            type: 'program-exercise-photo',
+            docPath: `${getUserProgramsCollection()?.path || ''}/${program.id}`,
+            exerciseId: newExercise.id
+        });
         document.body.removeChild(modal);
         render();
     });
@@ -11563,13 +12346,17 @@ function openExerciseMenuModal(program, exercise) {
               delete exercise.photo;
           }
           delete exercise.photoUrl;
-          queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, {
+          await queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, {
               errorMessage: 'Не удалось сохранить изменения тренировки'
           });
           isEditExerciseSaved = true;
           photoPicker.markSaved();
           await bindPendingExercisePhotoTarget(selectedProgram.id, exercise.id, exercisePhoto);
-          await photoPicker.purgeRemovedAfterSave();
+          await photoPicker.purgeRemovedAfterSave({
+              type: 'program-exercise-photo',
+              docPath: `${getUserProgramsCollection()?.path || ''}/${selectedProgram.id}`,
+              exerciseId: exercise.id
+          });
           showToast('Обновлено');
           document.body.removeChild(overlay);
           render();
@@ -11932,7 +12719,14 @@ function deleteSelectedJournalRecordFromDetails() {
 
     openConfirmModal('Удалить эту тренировку?', () => {
         try {
-            deleteJournalRecord(getUserJournalCollection(), record.id);
+            const journalCollection = getUserJournalCollection();
+            deleteJournalRecord(journalCollection, record.id);
+            if (journalCollection?.path) {
+                void removePendingMediaTargetsForDocumentPath(
+                    `${journalCollection.path}/${record.id}`,
+                    { ownerUid: getCurrentAuthUid() }
+                );
+            }
             state.journal = (state.journal || []).filter((item) => item.id !== record.id);
             showToast('Тренировка удалена');
             state.selectedJournalRecord = null;
@@ -12568,7 +13362,14 @@ function getJournalDayRecords(dateStr, cycle = null) {
 
 function removeJournalRecordOptimistically(record, message = 'Тренировка удалена') {
     if (!record?.id) return;
-    deleteJournalRecord(getUserJournalCollection(), record.id);
+    const journalCollection = getUserJournalCollection();
+    deleteJournalRecord(journalCollection, record.id);
+    if (journalCollection?.path) {
+        void removePendingMediaTargetsForDocumentPath(
+            `${journalCollection.path}/${record.id}`,
+            { ownerUid: getCurrentAuthUid() }
+        );
+    }
     state.journal = (state.journal || []).filter((item) => item.id !== record.id);
     showToast(message);
     render();
@@ -14167,7 +14968,14 @@ function renderJournalRecordDetails(container) {
     const deleteTraining = () => {
         openConfirmModal('Удалить эту тренировку?', () => {
             try {
-                deleteJournalRecord(getUserJournalCollection(), record.id);
+                const journalCollection = getUserJournalCollection();
+                deleteJournalRecord(journalCollection, record.id);
+                if (journalCollection?.path) {
+                    void removePendingMediaTargetsForDocumentPath(
+                        `${journalCollection.path}/${record.id}`,
+                        { ownerUid: getCurrentAuthUid() }
+                    );
+                }
                 state.journal = (state.journal || []).filter((item) => item.id !== record.id);
                 showToast('Тренировка удалена');
                 state.selectedJournalRecord = null;
@@ -14937,10 +15745,14 @@ function openExerciseLibraryPicker(targetProgram) {
         const wrap = createElement('div', 'exercise-library-cycle-select');
         const trigger = createElement('button', 'exercise-library-cycle-trigger');
         trigger.type = 'button';
-        trigger.innerHTML = `
-            <span>${getExerciseLibraryCycleName(pickerState.selectedCycleId)}</span>
-            <span class="exercise-library-cycle-trigger__arrow">${createCycleLabelArrow().innerHTML}</span>
-        `;
+        const cycleName = createElement(
+            'span',
+            null,
+            getExerciseLibraryCycleName(pickerState.selectedCycleId)
+        );
+        const cycleArrow = createElement('span', 'exercise-library-cycle-trigger__arrow');
+        cycleArrow.append(createCycleLabelArrow());
+        trigger.append(cycleName, cycleArrow);
         trigger.classList.toggle('open', pickerState.cycleDropdownOpen);
         trigger.addEventListener('click', () => {
             pickerState.cycleDropdownOpen = !pickerState.cycleDropdownOpen;
@@ -15270,12 +16082,48 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
                             data: [],
                             doseMerges: []
                         };
-                        const resolvedStructurePlan = resolveLatestSupplementStructurePlan(
+                        const resolvedStructureState = resolveSupplementStructurePlan(
                             legacyBasePlan,
                             state.supplementStructureDocs
                         );
-                        const { plan: basePlan } = sanitizeSupplementPlan(resolvedStructurePlan);
+                        state.supplementStructureConflicts = Array.isArray(resolvedStructureState.conflicts)
+                            ? resolvedStructureState.conflicts
+                            : [];
+                        const { plan: basePlan } = sanitizeSupplementPlan(resolvedStructureState.plan);
                         state.supplementPlanBase = basePlan;
+                        const hasV3Structure = state.supplementStructureDocs.some((entry) => (
+                            ['structure-op-v3', 'structure-base-v3'].includes(entry?.kind)
+                        ));
+                        if (
+                            !hasV3Structure
+                            && state.supplementStructureMigrationCycleId !== listenerCycleId
+                            && (
+                                basePlan.supplements.length > 0
+                                || basePlan.data.length > 0
+                                || basePlan.doseMerges.length > 0
+                            )
+                        ) {
+                            state.supplementStructureMigrationCycleId = listenerCycleId;
+                            void queueSupplementStructureMigration(cycleRef, basePlan);
+                        }
+                        const compactionCheckpoint = resolvedStructureState.compactionCheckpoint;
+                        if (compactionCheckpoint?.checkpointMode === 'safe-prefix-v4') {
+                            const checkpointSignature = JSON.stringify({
+                                cycleId: listenerCycleId,
+                                baseGeneration: resolvedStructureState.baseGeneration,
+                                operationIds: compactionCheckpoint.prefixOperationIds,
+                                plan: getSupplementPlanSnapshotSignature(compactionCheckpoint.plan),
+                                conflicts: compactionCheckpoint.replayState?.conflicts || []
+                            });
+                            if (state.supplementStructureCheckpointSignature !== checkpointSignature) {
+                                state.supplementStructureCheckpointSignature = checkpointSignature;
+                                void queueSupplementStructureCheckpoint(
+                                    cycleRef,
+                                    basePlan,
+                                    resolvedStructureState
+                                );
+                            }
+                        }
                         const planWithDoseEdits = applySupplementDoseEditsOverlay(
                             basePlan,
                             state.supplementDoseEdits
@@ -15333,7 +16181,11 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
                                 const doseDay = doseDayDoc.data() || {};
                                 if (doseDay.kind === 'dose-day-v2') {
                                     nextDoseEdits[doseDayDoc.id] = doseDay;
-                                } else if (doseDay.kind === 'structure-v2') {
+                                } else if ([
+                                    'structure-v2',
+                                    'structure-op-v3',
+                                    'structure-base-v3'
+                                ].includes(doseDay.kind)) {
                                     nextStructureDocs.push({ id: doseDayDoc.id, ...doseDay });
                                 }
                             });
@@ -15372,7 +16224,12 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
                 const reportMediaUrls = collectReportMediaUrls(state.reports);
                 warmReportMediaFromLocalCache(state.reports, 'reports-listener');
                 if (reportMediaUrls.length > 0 && getAppNetworkStatus().online !== false) {
-                    void preloadOfflineMediaUrls(reportMediaUrls, { concurrency: 3, warmObjectUrl: true }).catch((error) => {
+                    void preloadOfflineMediaUrls(reportMediaUrls, {
+                        concurrency: 3,
+                        warmObjectUrl: true,
+                        ownerUid: getCurrentAuthUid(),
+                        cycleId: state.selectedCycleId
+                    }).catch((error) => {
                         console.warn('[reports] media cache preload failed:', error);
                     });
                 }
@@ -15473,13 +16330,12 @@ export function openConfirmModal(message, onConfirm, options = {}) {
     if (options?.contentZIndex != null) {
         modalContent.style.zIndex = String(options.contentZIndex);
     }
-    modalContent.innerHTML = `
-        <p>${message}</p>
-        <div class="modal-controls">
-            <button class="btn btn-secondary cancel-btn">Нет</button>
-            <button class="btn btn-danger confirm-btn">Да</button>
-        </div>
-    `;
+    const messageElement = createElement('p', null, message);
+    const controls = createElement('div', 'modal-controls');
+    const cancelButton = createElement('button', 'btn btn-secondary cancel-btn', 'Нет');
+    const confirmButton = createElement('button', 'btn btn-danger confirm-btn', 'Да');
+    controls.append(cancelButton, confirmButton);
+    modalContent.append(messageElement, controls);
     modal.append(modalContent);
     document.body.append(modal);
     attachModalButtonPressEffects({
@@ -16971,7 +17827,6 @@ function showBootstrapFallbackScreen(user) {
     try {
         if (user) {
             userId = user.uid;
-            void replayDurableFirestoreMutations({ firestore: db, ownerUid: user.uid });
             state.currentMode = null;
             state.currentPage = 'modeSelect';
             toggleAppVisibility(true);
@@ -17026,16 +17881,30 @@ runBootstrapStep('scheduleLocalBuildTrialCountdownTick', scheduleLocalBuildTrial
 syncStatusUnsubscribe = subscribeSyncStatus(() => {
     applyAppConnectivityState();
     const syncSnapshot = getAppSyncStatus();
-    if (getAppNetworkStatus().online !== false && !syncSnapshot.hasPendingWrites) {
+    if (
+        getAppNetworkStatus().online !== false
+        && !syncSnapshot.hasPendingWrites
+        && isSessionWriteSyncAllowed(getCurrentAuthUid())
+    ) {
         void schedulePendingMediaUploadFlush();
-        void schedulePendingStorageDeleteFlush();
     }
+});
+sessionWriteGateUnsubscribe = subscribeSessionWriteGate(() => {
+    syncExclusiveSessionWriteGuard();
+    scheduleAppSyncDiagnosticsRefresh();
 });
 durableMutationQueueUnsubscribe = subscribeDurableMutationQueue(() => {
     scheduleAppSyncDiagnosticsRefresh();
+    if (
+        getAppNetworkStatus().online !== false
+        && isSessionWriteSyncAllowed(getCurrentAuthUid())
+    ) {
+        void schedulePendingMediaUploadFlush({ force: true });
+    }
 });
 pendingMediaQueueUnsubscribe = subscribePendingMediaQueue(({ record } = {}) => {
     scheduleAppSyncDiagnosticsRefresh();
+    void armPendingMediaRetryWake();
     const pendingUrl = String(record?.pendingUrl || '').trim();
     if (pendingUrl) {
         schedulePendingMediaRetryUiRefresh(pendingUrl);
@@ -17046,12 +17915,20 @@ networkStatusUnsubscribe = subscribeNetworkStatus(() => {
     const snapshot = getAppNetworkStatus();
     const isOnline = snapshot.online !== false;
     if (isOnline && !exclusiveSessionWasOnline) {
-        maybeClaimExclusiveSessionAfterReconnect();
+        maybeValidateExclusiveSessionAfterReconnect();
         maybePreloadSelectedCycleAfterReconnect();
-        void schedulePendingMediaUploadFlush({ force: true });
-        void schedulePendingStorageDeleteFlush({ force: true });
+    } else if (!isOnline && exclusiveSessionWasOnline && auth.currentUser?.uid) {
+        markSessionWriteGateOffline({
+            ownerUid: auth.currentUser.uid,
+            deviceId: getOrCreateExclusiveSessionDeviceId()
+        });
+        syncExclusiveSessionWriteGuard();
+        void pauseFirestoreNetworkForSessionCheck();
     }
     exclusiveSessionWasOnline = isOnline;
+    if (isOnline && isSessionWriteSyncAllowed(getCurrentAuthUid())) {
+        void schedulePendingMediaUploadFlush({ force: true });
+    }
 });
 void Promise.resolve()
     .then(() => initNetworkMonitoring())
@@ -17218,12 +18095,65 @@ export function render() {
 }
 window.render = render;
 
-window.addEventListener('pageshow', () => clearStaleAppScrollLocks());
-window.addEventListener('focus', () => clearStaleAppScrollLocks());
+function wakeDurableMutationsAfterForeground() {
+    const ownerUid = getCurrentAuthUid();
+    if (!ownerUid || !isSessionWriteSyncAllowed(ownerUid)) return;
+    void replayDurableFirestoreMutations({
+        firestore: db,
+        ownerUid,
+        adoptLegacy: false
+    }).catch((error) => {
+        console.warn('[durable-mutations] foreground retry wake failed:', error);
+    });
+}
+
+let pendingMediaForegroundMaintenanceAt = 0;
+
+function wakePendingMediaAfterForeground() {
+    const ownerUid = getCurrentAuthUid();
+    if (!ownerUid || !isSessionWriteSyncAllowed(ownerUid)) return;
+
+    const now = Date.now();
+    const shouldRunMaintenance = now - pendingMediaForegroundMaintenanceAt >= 5 * 60_000;
+    if (shouldRunMaintenance) {
+        pendingMediaForegroundMaintenanceAt = now;
+        void scheduleMediaCacheMaintenance({
+            ownerUid,
+            activeCycleId: state.selectedCycleId,
+            validCycleIds: (state.cycles || []).map((item) => item?.id).filter(Boolean),
+            reconcile: true
+        });
+        void Promise.resolve()
+            .then(() => recoverInterruptedPendingMediaUploads({ ownerUid }))
+            .then(() => pruneStalePendingMediaDrafts({ ownerUid }))
+            .catch((error) => {
+                console.warn('[pending-media-queue] foreground maintenance failed:', error);
+            })
+            .finally(() => {
+                void schedulePendingMediaUploadFlush();
+            });
+    } else {
+        void schedulePendingMediaUploadFlush();
+    }
+    void armPendingMediaRetryWake();
+}
+
+window.addEventListener('pageshow', () => {
+    clearStaleAppScrollLocks();
+    wakeDurableMutationsAfterForeground();
+    wakePendingMediaAfterForeground();
+});
+window.addEventListener('focus', () => {
+    clearStaleAppScrollLocks();
+    wakeDurableMutationsAfterForeground();
+    wakePendingMediaAfterForeground();
+});
 document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
         clearStaleAppScrollLocks();
         scheduleRootScrollLockState();
+        wakeDurableMutationsAfterForeground();
+        wakePendingMediaAfterForeground();
     }
 });
 
@@ -17434,7 +18364,8 @@ async function submitEmailPasswordLogin(email, password) {
         const sessionClaim = await ensureExclusiveSessionClaim(cred.user, {
             reason: 'login',
             forceTokenRefresh: true,
-            ignoreOfflineGuard: true
+            ignoreOfflineGuard: true,
+            adoptLegacy: true
         });
         if (sessionClaim?.error === 'stale_session' || auth.currentUser?.uid !== cred.user.uid) {
             return { ok: false, cancelled: true };
@@ -17470,7 +18401,8 @@ async function submitRegistrationFlow(email, password, messages = {}) {
     await ensureExclusiveSessionClaim(cred.user, {
         reason: 'register',
         forceTokenRefresh: true,
-        ignoreOfflineGuard: true
+        ignoreOfflineGuard: true,
+        adoptLegacy: true
     });
     if (auth.currentUser?.uid !== cred.user.uid) {
         return;
@@ -17513,7 +18445,8 @@ async function handleAuthSubmit() {
             await ensureExclusiveSessionClaim(cred.user, {
                 reason: 'register',
                 forceTokenRefresh: true,
-                ignoreOfflineGuard: true
+                ignoreOfflineGuard: true,
+                adoptLegacy: true
             });
             if (auth.currentUser?.uid !== cred.user.uid) {
                 return;
@@ -17720,9 +18653,14 @@ onAuthStateChanged(auth, async (user) => {
     teardownExclusiveSessionListener();
 
     if (user) {
+        await pauseFirestoreNetworkForSessionCheck();
+        beginSessionWriteCheck({
+            ownerUid: user.uid,
+            deviceId: getOrCreateExclusiveSessionDeviceId(),
+            online: getAppNetworkStatus().online !== false
+        });
         clearExclusiveSessionReadOnly();
         userId = user.uid;
-        void replayDurableFirestoreMutations({ firestore: db, ownerUid: user.uid });
         console.log('🔑 Пользователь вошёл:', userId);
 
         setStartupLoadingStatus('Подготавливаем сессию...');
@@ -17732,8 +18670,14 @@ onAuthStateChanged(auth, async (user) => {
             return null;
         });
         markStartup('session-meta-end', { runId: bootstrapRunId });
-        attachExclusiveSessionListener(user);
-        startBootstrapExclusiveSessionClaimInBackground(user, bootstrapRunId);
+        if (isSessionWriteSyncAllowed(user.uid)) {
+            await resumeFirestoreNetworkForVerifiedSession(user.uid);
+            attachExclusiveSessionListener(user);
+            void releaseVerifiedSessionQueues(user, { adoptLegacy: false });
+        } else if (!pendingExclusiveSessionLoginAttempt) {
+            attachExclusiveSessionListener(user);
+            startBootstrapExclusiveSessionClaimInBackground(user, bootstrapRunId);
+        }
 
         setStartupLoadingStatus('Загружаем профиль из кеша...');
         markStartup('profile-cache-start', { runId: bootstrapRunId });
@@ -17770,10 +18714,12 @@ onAuthStateChanged(auth, async (user) => {
         }
 
     } else {
+        await pauseFirestoreNetworkForSessionCheck();
         setStartupLoadingStatus('Готовим экран входа...');
         markStartup('auth-no-user', { runId: bootstrapRunId });
         userId = null;
         clearDurableMutationQueueSession();
+        clearSessionWriteGate({ removeLease: false });
         clearExclusiveSessionReadOnly();
         clearExclusiveSessionRuntime();
         state.currentMode = null;

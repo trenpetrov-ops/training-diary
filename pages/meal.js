@@ -49,9 +49,17 @@ import {
     discardPendingMediaDraftUrls,
     flushPendingMediaUploadQueue,
     uploadUserMediaFileOrQueueWithProgress,
-    deleteUserFirebaseStorageFileByDownloadUrl
+    releaseUserMediaReference
 } from '../script.js';
 import { debounce } from '../utils/debounce.js';
+import {
+    escapeHtml as escapeUserHtml,
+    sanitizeMediaUrl
+} from '../utils/security.js';
+import {
+    buildAppleHealthCardSignature,
+    createAppleHealthRefreshGuard
+} from './meal/apple-health-cache-first.js';
 import {
     cloneMealItemsArray,
     clearMealGoalConfig,
@@ -97,6 +105,7 @@ import {
     normalizeMealBarcode
 } from './meal/barcode-view.js';
 import {
+    MEAL_SEARCH_INDEX_VERSION,
     buildMealSearchTokens,
     filterMealSearchRowsByText,
     getMealSearchPrimaryToken,
@@ -2613,6 +2622,7 @@ async function saveFoodEntity(foodId, payload) {
             payload.brand,
             payload.barcode
         ].filter(Boolean).join(' ')),
+        searchTokensVersion: MEAL_SEARCH_INDEX_VERSION,
         description: String(payload.description || '').trim(),
         baseAmount: Number(payload.baseAmount || 0),
         baseUnit: String(payload.baseUnit || 'г').trim(),
@@ -2675,12 +2685,7 @@ function getMealSearchBarcodeBadgeMarkup(barcode) {
 }
 
 function escapeMealHtml(value) {
-    return String(value || '')
-        .replaceAll('&', '&amp;')
-        .replaceAll('<', '&lt;')
-        .replaceAll('>', '&gt;')
-        .replaceAll('"', '&quot;')
-        .replaceAll("'", '&#39;');
+    return escapeUserHtml(value);
 }
 
 function buildMealSearchFoodNameMarkup(name, isShared = false, barcode = '') {
@@ -2820,6 +2825,7 @@ async function syncSharedFoodToGlobalCatalogIfNeeded(foodId, patch) {
                 normalizeMealBarcode(nextData.barcode)
             ].map(value => String(value || '').trim()).filter(Boolean).join(' ');
             upd.searchTokens = buildMealSearchTokens(tokenSource);
+            upd.searchTokensVersion = MEAL_SEARCH_INDEX_VERSION;
         }
         if (upd.defaultAmount != null) upd.defaultAmount = Number(upd.defaultAmount || 0);
         await updateGlobalMealFoodRecord(gCol, sharedId, upd);
@@ -2828,10 +2834,25 @@ async function syncSharedFoodToGlobalCatalogIfNeeded(foodId, patch) {
     }
 }
 
+function canAppendItemToSelectedMeal() {
+    try {
+        const guard = window.__TRAINING_DIARY_WRITE_GUARD__?.();
+        if (!guard?.blocked || guard.reason === 'offline-held') return true;
+        showToast(
+            guard.message
+            || 'Проверяем активную сессию. Попробуйте ещё раз через несколько секунд.'
+        );
+        return false;
+    } catch (_) {
+        return true;
+    }
+}
+
 function appendItemToSelectedMeal(item, mealId = state.currentMealId, options = {}) {
     const cycleRef = getCycleDocRef();
     const dateStr = options.dateStr || state.selectedDate;
     if (!cycleRef || !mealId || !dateStr || !item) return false;
+    if (!canAppendItemToSelectedMeal()) return false;
 
     const nextMealsData = normalizeMealsDataForMealUi(state.mealsData || {});
     const currentItems = cloneMealItemsArray(nextMealsData[mealId]);
@@ -2903,7 +2924,7 @@ function buildMealFoodItemSnapshot(food = {}, options = {}) {
 }
 
 async function addFoodSnapshotToCurrentMeal(food, grams) {
-    appendItemToSelectedMeal(buildMealFoodItemSnapshot(food, {
+    return appendItemToSelectedMeal(buildMealFoodItemSnapshot(food, {
         foodId: state.currentFoodId,
         grams
     }), state.currentMealId, {
@@ -2940,7 +2961,7 @@ async function addQuickFoodToCurrentMeal(payload = {}) {
             : Number((protein * 4 + fat * 9 + carbs * 4).toFixed(1))
     );
 
-    appendItemToSelectedMeal({
+    return appendItemToSelectedMeal({
         id: crypto.randomUUID(),
         isQuickAdded: true,
         hideWeightDisplay: !hasPortionSize,
@@ -2960,11 +2981,10 @@ async function addQuickFoodToCurrentMeal(payload = {}) {
         errorMessage: 'Не удалось сохранить быстрый продукт'
     });
 
-    return true;
 }
 
 async function addRecipeToCurrentMeal(recipe, servings) {
-    if (!state.currentMealId) return;
+    if (!state.currentMealId) return false;
 
     const baseServings = Math.max(0.1, Number(recipe.servings || 1));
     const currentServings = Math.max(0.1, Number(servings || baseServings));
@@ -2985,7 +3005,7 @@ async function addRecipeToCurrentMeal(recipe, servings) {
         calories: 0
     });
 
-    appendItemToSelectedMeal({
+    const saved = appendItemToSelectedMeal({
         id: crypto.randomUUID(),
         recipeId: recipe.id,
         isRecipe: true,
@@ -3006,6 +3026,7 @@ async function addRecipeToCurrentMeal(recipe, servings) {
         delayMs: 260,
         errorMessage: 'Не удалось сохранить рецепт в приёме'
     });
+    if (!saved) return false;
 
     const recipeRef = await getRecipeDocumentRef(recipe.id);
     if (recipeRef) {
@@ -3019,6 +3040,7 @@ async function addRecipeToCurrentMeal(recipe, servings) {
     recipesPreviewCacheKey = null;
     historyPreviewCache = null;
     historyPreviewCacheKey = null;
+    return true;
 }
 
 function isMealPhotoItem(item = {}) {
@@ -3262,6 +3284,7 @@ function buildGlobalFoodPayloadFromFood(food = {}, foodId = '') {
         name: String(food.name || '').trim(),
         nameLower: normalizeSearchText(food.name),
         searchTokens: buildMealSearchTokens(tokenSource),
+        searchTokensVersion: MEAL_SEARCH_INDEX_VERSION,
         description: String(food.description || '').trim(),
         baseAmount: Number(food.baseAmount || 100),
         baseUnit: String(food.baseUnit || 'г'),
@@ -3384,7 +3407,7 @@ function createGlobalCatalogFoodCard(catalogId, row = {}, { allowAdd = true } = 
     info.innerHTML = `
         ${buildMealSearchFoodNameMarkup(pseudoFood.name, true, pseudoFood.barcode)}
         ${pseudoFood.description ? `<div class="meal-search-item-desc">${escapeMealHtml(pseudoFood.description)}</div>` : ''}
-        <div class="meal-search-item-macros"><span class="meal-search-item-weight">${amount}${unit}</span>Б ${formatMacro(macros.protein, 1)} · Ж ${formatMacro(macros.fat, 1)} · У ${formatMacro(macros.carbs, 1)} · ${Math.round(macros.calories)} ккал</div>
+        <div class="meal-search-item-macros"><span class="meal-search-item-weight">${amount}${escapeMealHtml(unit)}</span>Б ${formatMacro(macros.protein, 1)} · Ж ${formatMacro(macros.fat, 1)} · У ${formatMacro(macros.carbs, 1)} · ${Math.round(macros.calories)} ккал</div>
     `;
 
     info.onclick = (e) => {
@@ -3406,7 +3429,8 @@ function createGlobalCatalogFoodCard(catalogId, row = {}, { allowAdd = true } = 
                 const foodId = await ensureGlobalCatalogFoodSaved(row, catalogId);
                 if (!foodId) return;
                 await getFoodsMap(true);
-                await addFoodToMeal(foodId);
+                const saved = await addFoodToMeal(foodId);
+                if (!saved) return;
                 showToast('Продукт добавлен в прием');
                 await showMealSearchAddButtonConfirm(addBtn);
             } catch (error) {
@@ -4079,7 +4103,8 @@ function openMealPhotoCaptureFlow(mealId, anchorElement = null) {
         const currentOverlay = ensureOverlay();
         const previewEl = currentOverlay._previewEl;
         if (previewEl) {
-            previewEl.src = currentPreviewUrl;
+            const safePreviewUrl = sanitizeMediaUrl(currentPreviewUrl, { allowPending: false });
+            if (safePreviewUrl) previewEl.src = safePreviewUrl;
         }
     };
 
@@ -5538,7 +5563,10 @@ function refreshMealMainScreenForDateChange() {
 
     const title = contentContainer.querySelector('h3');
     if (title) {
-        title.innerHTML = `Питание: <span>${currentCycle.name}</span>`;
+        title.replaceChildren(
+            document.createTextNode('Питание: '),
+            createElement('span', null, currentCycle.name || '')
+        );
     }
 
     const weekDates = getWeekDates(state.selectedDate);
@@ -7294,7 +7322,10 @@ function renderMealMainScreen() {
     hydrateSelectedDateMealsFromLocalSnapshot(state.selectedDate);
 
     const title = createElement('h3');
-    title.innerHTML = `Питание: <span>${currentCycle.name}</span>`;
+    title.append(
+        document.createTextNode('Питание: '),
+        createElement('span', null, currentCycle.name || '')
+    );
     contentContainer.append(title);
 
     const weekDates = getWeekDates(state.selectedDate);
@@ -7969,6 +8000,41 @@ async function getMealEatenCaloriesForDate(dateStr) {
     return Math.round(Number(calcMealsTotalsFast(snap.data(), foodsMap).total.cal || 0));
 }
 
+function getCachedMealEatenCaloriesForDate(dateStr) {
+    const normalizedDate = String(dateStr || '').trim();
+    if (!normalizedDate) return 0;
+
+    const monthDate = getMonthStart(parseLocalDate(normalizedDate));
+    const summaryCacheKey = getMonthMealsDailySummaryCacheKey(monthDate);
+    const cachedSummaryEntry = monthMealsDailySummaryCache?.[summaryCacheKey]?.[normalizedDate];
+    if (cachedSummaryEntry && Number.isFinite(Number(cachedSummaryEntry.eatenCalories))) {
+        return Math.round(Number(cachedSummaryEntry.eatenCalories));
+    }
+
+    const monthKey = getMealSummaryMonthKey(monthDate);
+    const monthIndex = readMealMonthIndexCache(monthKey, state.selectedCycleId);
+    const indexEntry = monthIndex?.days?.[normalizedDate];
+    if (indexEntry && Number.isFinite(Number(indexEntry.eatenCalories))) {
+        return Math.round(Number(indexEntry.eatenCalories));
+    }
+
+    if (
+        state.selectedDate === normalizedDate
+        && mealsDataLoadedDate === normalizedDate
+        && state.mealsData
+        && foodsMapCache
+    ) {
+        return Math.round(Number(calcMealsTotalsFast(state.mealsData, foodsMapCache).total.cal || 0));
+    }
+
+    const cachedDay = readMealDaySnapshotCache(normalizedDate, state.selectedCycleId);
+    if (cachedDay.hit && foodsMapCache) {
+        return Math.round(Number(calcMealsTotalsFast(cachedDay.data || {}, foodsMapCache).total.cal || 0));
+    }
+
+    return 0;
+}
+
 function renderMealBurnedSummaryStubPage() {
     ensureMealShell();
     setMealBaseTopBarVisible(false);
@@ -8014,6 +8080,8 @@ function renderMealBurnedSummaryStubPage() {
             ? state.appleHealthSyncReturn
             : null;
     let dailyHealthLoadPromise = null;
+    let lastHealthCardSignature = '';
+    const healthRefreshGuard = createAppleHealthRefreshGuard();
 
     if (!isAppleShortcutsLaunchSupported()) {
         iosHint.style.display = '';
@@ -8042,6 +8110,7 @@ function renderMealBurnedSummaryStubPage() {
     }
 
     function renderLoading() {
+        lastHealthCardSignature = '';
         content.innerHTML = `
             <div class="meal-apple-health-loading">
                 <div class="meal-apple-health-loading-card"></div>
@@ -8051,6 +8120,7 @@ function renderMealBurnedSummaryStubPage() {
     }
 
     function renderMessageCard(titleText, bodyText, modifier = '') {
+        lastHealthCardSignature = '';
         watchCard.className = `meal-burned-summary-stub-card meal-apple-health-watch-card ${modifier}`.trim();
         watchCard.innerHTML = `
             <div class="meal-burned-summary-stub-icon meal-apple-health-watch-icon" aria-hidden="true">
@@ -8065,6 +8135,10 @@ function renderMealBurnedSummaryStubPage() {
     }
 
     function renderHealthCard(healthDaily, eatenKcal) {
+        const nextSignature = buildAppleHealthCardSignature(dateStr, healthDaily, eatenKcal);
+        if (nextSignature && nextSignature === lastHealthCardSignature) return;
+        lastHealthCardSignature = nextSignature;
+
         const totalBurned = Number(healthDaily?.totalBurned || 0);
         const activeKcal = Number(healthDaily?.activeKcal || 0);
         const restingKcal = Number(healthDaily?.restingKcal || 0);
@@ -8221,6 +8295,9 @@ function renderMealBurnedSummaryStubPage() {
     }
 
     async function performDailyHealthLoad() {
+        const requestToken = healthRefreshGuard.begin();
+        if (!requestToken) return;
+
         if (state.currentMode !== 'own') {
             syncBtn.disabled = true;
             renderMessageCard(
@@ -8231,14 +8308,20 @@ function renderMealBurnedSummaryStubPage() {
             return;
         }
 
+        const cachedHealthDaily = getCachedMealHealthDailyForDate(dateStr)
+            || readPersistedAppleHealthDaily(dateStr);
+        const cachedEatenKcal = getCachedMealEatenCaloriesForDate(dateStr);
+
+        if (cachedHealthDaily) {
+            renderHealthCard(cachedHealthDaily, cachedEatenKcal);
+        } else {
+            renderLoading();
+        }
+
         if (isOfflineModeActive()) {
             syncBtn.disabled = true;
-            const cachedHealthDaily = getCachedMealHealthDailyForDate(dateStr)
-                || readPersistedAppleHealthDaily(dateStr);
-            const cachedEatenKcal = await getMealEatenCaloriesForDate(dateStr).catch(() => 0);
             if (cachedHealthDaily) {
                 setNotice('muted', 'Показаны последние сохраненные данные. Для обновления подключитесь к интернету.');
-                renderHealthCard(cachedHealthDaily, cachedEatenKcal);
             } else {
                 setNotice('muted', APPLE_HEALTH_ONLINE_ONLY_MESSAGE);
                 renderMessageCard(
@@ -8250,17 +8333,22 @@ function renderMealBurnedSummaryStubPage() {
         }
 
         syncBtn.disabled = false;
-        renderLoading();
+        if (cachedHealthDaily) {
+            setNotice('muted', pendingSync
+                ? 'Получены новые данные Apple Health. Обновляем сохраненную сводку…'
+                : 'Проверяем обновления Apple Health…');
+        }
 
         try {
             const [healthDaily, eatenKcal] = await Promise.all([
                 getAppleHealthDailyForDate(dateStr),
                 getMealEatenCaloriesForDate(dateStr)
             ]);
+            if (!healthRefreshGuard.isCurrent(requestToken) || !screen.isConnected) return;
 
             const stableHealthDaily = healthDaily
                 ? rememberAppleHealthDaily(dateStr, healthDaily)
-                : getCachedMealHealthDailyForDate(dateStr);
+                : cachedHealthDaily || getCachedMealHealthDailyForDate(dateStr);
             updateCachedMonthMealsDailySummaryHealthForDate(dateStr, stableHealthDaily);
 
             updateNotice(stableHealthDaily);
@@ -8275,7 +8363,12 @@ function renderMealBurnedSummaryStubPage() {
 
             renderHealthCard(stableHealthDaily, eatenKcal);
         } catch (error) {
+            if (!healthRefreshGuard.isCurrent(requestToken) || !screen.isConnected) return;
             console.error(error);
+            if (cachedHealthDaily) {
+                setNotice('muted', 'Показаны сохраненные данные. Не удалось проверить обновления.');
+                return;
+            }
             setNotice('error', 'Не удалось загрузить данные Apple Health.');
             renderMessageCard(
                 'Не удалось загрузить данные',
@@ -8350,6 +8443,7 @@ function renderMealBurnedSummaryStubPage() {
     attachMealOverlayTopbarMode(screen);
 
     screen._mealOverlayCleanup = () => {
+        healthRefreshGuard.dispose();
         document.removeEventListener('visibilitychange', handleVisibilityResume);
         window.removeEventListener('focus', handleWindowFocus);
         cleanupSticky?.();
@@ -11375,7 +11469,7 @@ function openMealGoalSheet(targetKey) {
 // ================================ КОНЕЦ СТРАНИЦА ЦЕЛЬ
 
 async function addFoodToMealFromDetails(food, grams) {
-    appendItemToSelectedMeal({
+    return appendItemToSelectedMeal({
         id: crypto.randomUUID(),
         foodId: state.currentFoodId,
         addedAt: Date.now(),
@@ -11795,6 +11889,7 @@ async function renderEditFood() {
                 food.brand,
                 editBarcode
             ].filter(Boolean).join(' ')),
+            searchTokensVersion: MEAL_SEARCH_INDEX_VERSION,
             description: description.value.trim(),
             ...nutritionPayload,
             protein: Number(protein.value),
@@ -12455,7 +12550,8 @@ async function renderFoodDetails() {
                     return;
                 }
 
-               await addFoodSnapshotToCurrentMeal(updatedFood, newAmount);
+               const saved = await addFoodSnapshotToCurrentMeal(updatedFood, newAmount);
+               if (!saved) return;
 
                showToast('Продукт добавлен в прием');
 
@@ -12513,7 +12609,8 @@ async function renderFoodDetails() {
                const foodId = await addFood(payload);
                state.currentFoodId = foodId;
                await getFoodsMap(true);
-               await addFoodSnapshotToCurrentMeal(payload, newAmount);
+               const saved = await addFoodSnapshotToCurrentMeal(payload, newAmount);
+               if (!saved) return;
                showToast('Продукт добавлен в прием');
                if (state.mealSearchReturnTab) {
                    state.mealSearchTab = state.mealSearchReturnTab;
@@ -12546,7 +12643,8 @@ async function renderFoodDetails() {
                if (!foodId) return;
                state.currentFoodId = foodId;
                await getFoodsMap(true);
-               await addFoodSnapshotToCurrentMeal(payload, newAmount);
+               const saved = await addFoodSnapshotToCurrentMeal(payload, newAmount);
+               if (!saved) return;
                showToast('Продукт добавлен в прием');
                if (state.mealSearchReturnTab) {
                    state.mealSearchTab = state.mealSearchReturnTab;
@@ -12627,7 +12725,7 @@ async function renderFoodDetails() {
 
         <div class="food-passport-portion-row">
             <span>Порция</span>
-            <span>${Number(food.baseAmount || 100)} ${food.baseUnit || 'г'}</span>
+            <span>${Number(food.baseAmount || 100)} ${escapeMealHtml(food.baseUnit || 'г')}</span>
         </div>
 
         <div class="food-passport-bar"></div>
@@ -12804,22 +12902,18 @@ async function renderFoodDetails() {
             const modal = createElement('div', 'modal-overlay');
             const modalContent = createElement('div', 'modal-content modal-compact');
             const title = String(foodName || 'продукт');
-            const esc = (s) => String(s || '')
-                .replaceAll('&', '&amp;')
-                .replaceAll('<', '&lt;')
-                .replaceAll('>', '&gt;')
-                .replaceAll('"', '&quot;')
-                .replaceAll("'", '&#39;');
-
-            modalContent.innerHTML = `
-                <p>Удалить продукт «${esc(title)}»?</p>
-                <div class="modal-controls" style="display:flex;flex-direction:column;gap:10px;">
-                    <button class="btn btn-danger delete-local-btn">Удалить у себя</button>
-                    <button class="btn btn-danger delete-global-btn">Удалить только из общей базы</button>
-                    <button class="btn btn-danger delete-both-btn">Удалить у себя и в общей базе</button>
-                    <button class="btn btn-secondary cancel-btn">Отмена</button>
-                </div>
-            `;
+            const prompt = createElement('p', null, `Удалить продукт «${title}»?`);
+            const controls = createElement('div', 'modal-controls');
+            controls.style.display = 'flex';
+            controls.style.flexDirection = 'column';
+            controls.style.gap = '10px';
+            controls.append(
+                createElement('button', 'btn btn-danger delete-local-btn', 'Удалить у себя'),
+                createElement('button', 'btn btn-danger delete-global-btn', 'Удалить только из общей базы'),
+                createElement('button', 'btn btn-danger delete-both-btn', 'Удалить у себя и в общей базе'),
+                createElement('button', 'btn btn-secondary cancel-btn', 'Отмена')
+            );
+            modalContent.append(prompt, controls);
 
             modal.append(modalContent);
             document.body.append(modal);
@@ -13429,7 +13523,8 @@ async function renderRecipeDetails() {
             try {
                 saveBtn.disabled = true;
 
-                await addRecipeToCurrentMeal(recipe, newAmount);
+                const saved = await addRecipeToCurrentMeal(recipe, newAmount);
+                if (!saved) return;
 
                 showToast('Рецепт добавлен в прием');
                 state.recipeServingsDraft = null;
@@ -13736,9 +13831,9 @@ async function renderRecipeDetails() {
 
             const row = createElement('div', `food-passport-row food-passport-row--recipe ${index === ingredients.length - 1 ? 'food-passport-row-last' : ''}`);
             row.innerHTML = `
-                <div class="food-passport-name food-passport-name--recipe">${item.name || 'Без названия'}</div>
+                <div class="food-passport-name food-passport-name--recipe">${escapeMealHtml(item.name || 'Без названия')}</div>
                 <div class="food-passport-value food-passport-value--recipe">
-                    ${formatMacro(grams, 1)}${item.baseUnit || 'г'} · Б ${formatMacro(protein, 1)} · Ж ${formatMacro(fat, 1)} · У ${formatMacro(carbs, 1)} · ${Math.round(calories)} кал
+                    ${formatMacro(grams, 1)}${escapeMealHtml(item.baseUnit || 'г')} · Б ${formatMacro(protein, 1)} · Ж ${formatMacro(fat, 1)} · У ${formatMacro(carbs, 1)} · ${Math.round(calories)} кал
                 </div>
             `;
             passportBlock.append(row);
@@ -14426,8 +14521,8 @@ function buildMealRows(items, foodsMap) {
         rowsHtml += `
             <tr class="food-row">
                 <td class="food-name-cell">
-                    <div class="food-name">${food.name || '—'}</div>
-                    <div class="food-weight">${formatShortWeight(item, food)}</div>
+                    <div class="food-name">${escapeMealHtml(food.name || '—')}</div>
+                    <div class="food-weight">${escapeMealHtml(formatShortWeight(item, food))}</div>
                 </td>
                 <td>${p.toFixed(2)}</td>
                 <td>${f.toFixed(2)}</td>
@@ -14485,7 +14580,7 @@ function buildOneDayReportBlock(dateStr, meals, foodsMap) {
 
         contentHtml += `
             <tr class="meal-section-row">
-                <td class="meal-section-title">${meal.name}</td>
+                <td class="meal-section-title">${escapeMealHtml(meal.name)}</td>
                 <td></td>
                 <td></td>
                 <td></td>
@@ -14528,11 +14623,13 @@ function formatDateShort(dateStr) {
 }
 
 function buildFatSecretLikeHtml({ titleCenter, bodyHtml }) {
+    const safeTitleCenter = escapeMealHtml(titleCenter);
     return `
         <!DOCTYPE html>
         <html>
         <head>
             <meta charset="UTF-8">
+            <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: blob: https://firebasestorage.googleapis.com https://storage.googleapis.com https://res.cloudinary.com;">
             <title>Food Diary Report</title>
             <style>
 
@@ -14698,7 +14795,7 @@ function buildFatSecretLikeHtml({ titleCenter, bodyHtml }) {
             <div class="report-page">
                 <div class="top-header">
 
-                    <div class="center">${titleCenter}</div>
+                    <div class="center">${safeTitleCenter}</div>
                 </div>
 
                 ${bodyHtml}
@@ -14744,7 +14841,6 @@ export function renderMealsReportPage(htmlContent) {
     container.append(header, content);
     root.append(container);
 
-    document.querySelector('.navigation').style.display = 'none';
 }
 
 
@@ -14850,11 +14946,17 @@ async function removeFoodFromMeal(mealId, index){
 
     if (removed && isMealPhotoItem(removed)) {
         if (String(removed.photoUrl || '').startsWith('local-media://')) {
-            void discardPendingMediaDraftUrls([removed.photoUrl]).catch((error) => {
+            void discardPendingMediaDraftUrls([removed.photoUrl], {
+                target: {
+                    type: 'meal-photo',
+                    docPath: `${cycleRef.path}/meals/${state.selectedDate}`,
+                    mealId
+                }
+            }).catch((error) => {
                 console.warn('meal pending photo cleanup failed', error);
             });
         } else {
-            void deleteUserFirebaseStorageFileByDownloadUrl(removed.photoUrl, {
+            void releaseUserMediaReference(removed.photoUrl, {
                 guardDocPath: `${cycleRef.path}/meals/${state.selectedDate}`
             }).catch((error) => {
                 console.warn('meal photo cleanup failed', error);
@@ -16773,7 +16875,9 @@ function renderMealSearch() {
             if (!el) return;
             const hasAnyContent = (el.childNodes && el.childNodes.length > 0) && String(el.textContent || '').trim().length > 0;
             if (!hasAnyContent) {
-                el.innerHTML = `<div class="meal-search-empty meal-search-empty--loading">${text}</div>`;
+                el.replaceChildren(
+                    createElement('div', 'meal-search-empty meal-search-empty--loading', text)
+                );
             }
         };
         ensureLoadingIfEmpty(listAll, 'Загрузка истории…');
@@ -17084,7 +17188,7 @@ function renderMealSearch() {
             info.innerHTML = `
                 ${buildMealSearchFoodNameMarkup(pseudoFood.name, true, pseudoFood.barcode)}
                 ${pseudoFood.description ? `<div class="meal-search-item-desc">${escapeHtml(pseudoFood.description)}</div>` : ''}
-                <div class="meal-search-item-macros"><span class="meal-search-item-weight">${_gAmt}${_gUnit}</span>Б ${formatMacro(_gM.protein, 1)} · Ж ${formatMacro(_gM.fat, 1)} · У ${formatMacro(_gM.carbs, 1)} · ${Math.round(_gM.calories)} ккал</div>
+                <div class="meal-search-item-macros"><span class="meal-search-item-weight">${_gAmt}${escapeHtml(_gUnit)}</span>Б ${formatMacro(_gM.protein, 1)} · Ж ${formatMacro(_gM.fat, 1)} · У ${formatMacro(_gM.carbs, 1)} · ${Math.round(_gM.calories)} ккал</div>
             `;
 
             info.style.cursor = 'pointer';
@@ -17114,7 +17218,8 @@ function renderMealSearch() {
                     const foodId = await ensureGlobalCatalogFoodSaved(d, catalogId);
                     if (!foodId) return;
                     await getFoodsMap(true);
-                    await addFoodToMeal(foodId);
+                    const saved = await addFoodToMeal(foodId);
+                    if (!saved) return;
                     showToast('Продукт добавлен в прием');
                     await showMealSearchAddButtonConfirm(addBtn);
                 } catch (err) {
@@ -17296,10 +17401,10 @@ function renderMealSearch() {
             const descText = String(it?.description || '').trim();
 
             info.innerHTML = `
-                <div class="meal-search-item-name">${pseudoFood.name}</div>
+                <div class="meal-search-item-name">${escapeMealHtml(pseudoFood.name)}</div>
                 ${descText ? `<div class="meal-search-item-desc">${escapeHtml(descText)}</div>` : ''}
                 ${_fM
-                    ? `<div class="meal-search-item-macros"><span class="meal-search-item-weight">${_fAmt}${_fUnit}</span>Б ${formatMacro(_fM.protein, 1)} · Ж ${formatMacro(_fM.fat, 1)} · У ${formatMacro(_fM.carbs, 1)} · ${Math.round(_fM.calories)} ккал</div>`
+                    ? `<div class="meal-search-item-macros"><span class="meal-search-item-weight">${_fAmt}${escapeMealHtml(_fUnit)}</span>Б ${formatMacro(_fM.protein, 1)} · Ж ${formatMacro(_fM.fat, 1)} · У ${formatMacro(_fM.carbs, 1)} · ${Math.round(_fM.calories)} ккал</div>`
                     : `<div class="meal-search-item-macros">Детали · выберите порцию</div>`}
             `;
 
@@ -17319,7 +17424,8 @@ function renderMealSearch() {
                     addBtn.disabled = true;
                     const foodId = await ensureFatSecretFoodSaved(it);
                     if (!foodId) return;
-                    await addFoodToMeal(foodId);
+                    const saved = await addFoodToMeal(foodId);
+                    if (!saved) return;
                     showToast('Продукт добавлен в прием');
                     await showMealSearchAddButtonConfirm(addBtn);
                 } catch (err) {
@@ -17370,12 +17476,7 @@ function renderMealSearch() {
     }
 
     function escapeHtml(s) {
-        return String(s || '')
-            .replaceAll('&', '&amp;')
-            .replaceAll('<', '&lt;')
-            .replaceAll('>', '&gt;')
-            .replaceAll('"', '&quot;')
-            .replaceAll("'", '&#39;');
+        return escapeUserHtml(s);
     }
 
     async function ensureFatSecretFoodSaved(searchItem) {
@@ -17964,7 +18065,7 @@ async function renderRecipeFoodPreview() {
 
         <div class="food-passport-portion-row">
             <span>Порция</span>
-            <span>${Number(food.baseAmount || 100)} ${food.baseUnit || 'г'}</span>
+            <span>${Number(food.baseAmount || 100)} ${escapeMealHtml(food.baseUnit || 'г')}</span>
         </div>
 
         <div class="food-passport-bar"></div>
@@ -18216,7 +18317,6 @@ function renderQuickAddStub() {
             });
 
             if (!saved) {
-                showToast('Не удалось сохранить продукт в прием');
                 return;
             }
 
@@ -19011,6 +19111,7 @@ function renderCreateRecipe() {
             title: String(draft.title || '').trim(),
             titleLower: normalizeSearchText(draft.title),
             searchTokens: buildMealSearchTokens(draft.title),
+            searchTokensVersion: MEAL_SEARCH_INDEX_VERSION,
             description: String(draft.description || '').trim(),
             servings: String(draft.servings || '').trim(),
             ingredients: Array.isArray(draft.ingredients) ? draft.ingredients : [],
@@ -19384,6 +19485,7 @@ async function renderEditRecipe() {
             title: String(draft.title || '').trim(),
             titleLower: normalizeSearchText(draft.title),
             searchTokens: buildMealSearchTokens(draft.title),
+            searchTokensVersion: MEAL_SEARCH_INDEX_VERSION,
             description: String(draft.description || '').trim(),
             servings: String(draft.servings || '').trim(),
             prepMinutes: deleteField(),
@@ -19578,8 +19680,8 @@ function createFoodSearchSwipeItem(food, onDeleted) {
     const _m = calcFoodMacrosByAmount(food, _amt);
     info.innerHTML = `
         ${buildMealSearchFoodNameMarkup(food.name, isFoodLinkedToGlobalCatalog(food), food.barcode)}
-        ${food.description?.trim() ? `<div class="meal-search-item-desc">${food.description}</div>` : ''}
-        <div class="meal-search-item-macros"><span class="meal-search-item-weight">${_amt}${_unit}</span>Б ${formatMacro(_m.protein, 1)} · Ж ${formatMacro(_m.fat, 1)} · У ${formatMacro(_m.carbs, 1)} · ${Math.round(_m.calories)} ккал</div>
+        ${food.description?.trim() ? `<div class="meal-search-item-desc">${escapeMealHtml(food.description)}</div>` : ''}
+        <div class="meal-search-item-macros"><span class="meal-search-item-weight">${_amt}${escapeMealHtml(_unit)}</span>Б ${formatMacro(_m.protein, 1)} · Ж ${formatMacro(_m.fat, 1)} · У ${formatMacro(_m.carbs, 1)} · ${Math.round(_m.calories)} ккал</div>
     `;
 
     info.style.cursor = 'pointer';
@@ -19620,7 +19722,8 @@ function createFoodSearchSwipeItem(food, onDeleted) {
 
         try {
             addBtn.disabled = true;
-            await addFoodToMeal(food);
+            const saved = await addFoodToMeal(food);
+            if (!saved) return;
             showToast('Продукт добавлен в прием');
             await showMealSearchAddButtonConfirm(addBtn);
             const promotedInHistory = promoteMealHistorySearchItem(item);
@@ -19738,8 +19841,8 @@ function createRecipeSearchSwipeItem(recipe, onDeleted = null) {
     const scaled = getScaledRecipeValues(recipe, _displayServings);
 
     info.innerHTML = `
-        <div class="meal-search-item-name">${recipe.title || 'Без названия'}</div>
-        ${recipe.description?.trim() ? `<div class="meal-search-item-desc">${recipe.description}</div>` : ''}
+        <div class="meal-search-item-name">${escapeMealHtml(recipe.title || 'Без названия')}</div>
+        ${recipe.description?.trim() ? `<div class="meal-search-item-desc">${escapeMealHtml(recipe.description)}</div>` : ''}
         <div class="meal-search-item-macros"><span class="meal-search-item-weight">${_displayServings} порц.</span>Б ${formatMacro(scaled.protein, 1)} · Ж ${formatMacro(scaled.fat, 1)} · У ${formatMacro(scaled.carbs, 1)} · ${Math.round(scaled.calories)} ккал</div>
     `;
 
@@ -19773,7 +19876,11 @@ function createRecipeSearchSwipeItem(recipe, onDeleted = null) {
         if (addBtn.disabled) return;
         addBtn.disabled = true;
         try {
-            await addRecipeToCurrentMeal(recipe, Number(recipe.defaultServings || recipe.servings || 1));
+            const saved = await addRecipeToCurrentMeal(
+                recipe,
+                Number(recipe.defaultServings || recipe.servings || 1)
+            );
+            if (!saved) return;
             showToast('Рецепт добавлен в прием');
             await showMealSearchAddButtonConfirm(addBtn);
             const promotedInHistory = promoteMealHistorySearchItem(item);
@@ -19835,11 +19942,11 @@ function createMealFoodSwipeItem({ item, index, mealId, food }) {
     text.style.cursor = 'pointer';
     text.innerHTML = `
         <div class="meal-food-top">
-            <span>${food.name}</span>
+            <span>${escapeMealHtml(food.name)}</span>
 
         </div>
         <div class="meal-food-grams">
-            <span class="meal-food-grams-amount">${weightLabel}</span>
+            <span class="meal-food-grams-amount">${escapeMealHtml(weightLabel)}</span>
             <span class="meal-food-grams-kcal"><span></span> ${Math.round(cal)}</span>
         </div>
         <div class="meal-food-macros">
@@ -20154,8 +20261,8 @@ function createRecipeFoodSearchSwipeItem(food, onDeleted = null) {
     const unit = food.baseUnit || 'г';
     info.innerHTML = `
         ${buildMealSearchFoodNameMarkup(food.name, isFoodLinkedToGlobalCatalog(food), food.barcode)}
-        ${food.description?.trim() ? `<div class="meal-search-item-desc">${food.description}</div>` : ''}
-        <div class="meal-search-item-macros"><span class="meal-search-item-weight">${actualAmt}${unit}</span>Б ${formatMacro(scaledPreview.protein, 1)} · Ж ${formatMacro(scaledPreview.fat, 1)} · У ${formatMacro(scaledPreview.carbs, 1)} · ${Math.round(scaledPreview.calories)} ккал</div>
+        ${food.description?.trim() ? `<div class="meal-search-item-desc">${escapeMealHtml(food.description)}</div>` : ''}
+        <div class="meal-search-item-macros"><span class="meal-search-item-weight">${actualAmt}${escapeMealHtml(unit)}</span>Б ${formatMacro(scaledPreview.protein, 1)} · Ж ${formatMacro(scaledPreview.fat, 1)} · У ${formatMacro(scaledPreview.carbs, 1)} · ${Math.round(scaledPreview.calories)} ккал</div>
     `;
 
     info.style.cursor = 'pointer';
@@ -20326,6 +20433,7 @@ async function addFood(food, opts = {}) {
             food?.brand,
             barcode
         ].filter(Boolean).join(' ')),
+        searchTokensVersion: MEAL_SEARCH_INDEX_VERSION,
         createdAt: Date.now()
     };
 
@@ -20391,7 +20499,7 @@ function patchSearchCardSubtitle(foodId) {
     const cards = mealOverlayEl.querySelectorAll(`.meal-search-item[data-food-id="${foodId}"]`);
     cards.forEach(card => {
         const macrosEl = card.querySelector('.meal-search-item-macros');
-        if (macrosEl) macrosEl.innerHTML = `<span class="meal-search-item-weight">${amt}${unit}</span>Б ${formatMacro(m.protein, 1)} · Ж ${formatMacro(m.fat, 1)} · У ${formatMacro(m.carbs, 1)} · ${Math.round(m.calories)} ккал`;
+        if (macrosEl) macrosEl.innerHTML = `<span class="meal-search-item-weight">${amt}${escapeMealHtml(unit)}</span>Б ${formatMacro(m.protein, 1)} · Ж ${formatMacro(m.fat, 1)} · У ${formatMacro(m.carbs, 1)} · ${Math.round(m.calories)} ккал`;
     });
 }
 
@@ -20495,10 +20603,10 @@ async function addFoodToMeal(foodOrId) {
 
     if (!food) {
         showToast('Продукт не найден');
-        return;
+        return false;
     }
 
-    appendItemToSelectedMeal(buildMealFoodItemSnapshot(food, {
+    return appendItemToSelectedMeal(buildMealFoodItemSnapshot(food, {
         foodId
     }), state.currentMealId, {
         delayMs: 260,
@@ -20652,7 +20760,7 @@ async function ensureMealSearchIndexFieldsOnce() {
     const recipesCol = getMealLibraryRecipesCollection();
     if (!foodsCol && !recipesCol) return;
 
-    const key = `mealSearchIndexLibraryV8:${libKey}`;
+    const key = `mealSearchIndexLibraryV9:${libKey}`;
     if (localStorage.getItem(key) === '1') return;
 
     try {
@@ -20689,6 +20797,9 @@ async function ensureMealSearchIndexFieldsOnce() {
                         expectedSearchTokens.some(token => !currentSearchTokens.has(token))
                     ) {
                         patch.searchTokens = expectedSearchTokens;
+                    }
+                    if (Number(data.searchTokensVersion || 0) !== MEAL_SEARCH_INDEX_VERSION) {
+                        patch.searchTokensVersion = MEAL_SEARCH_INDEX_VERSION;
                     }
 
                     if (!Object.keys(patch).length) continue;
@@ -20735,6 +20846,9 @@ async function ensureMealSearchIndexFieldsOnce() {
                         expectedSearchTokens.some(token => !currentSearchTokens.has(token))
                     ) {
                         patch.searchTokens = expectedSearchTokens;
+                    }
+                    if (Number(data.searchTokensVersion || 0) !== MEAL_SEARCH_INDEX_VERSION) {
+                        patch.searchTokensVersion = MEAL_SEARCH_INDEX_VERSION;
                     }
 
                     if (data.createdAt === undefined || data.createdAt === null) {

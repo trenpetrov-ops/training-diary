@@ -29,7 +29,7 @@ export function updateReport(reportsCollection, reportId, data) {
         doc(reportsCollection, reportId),
         'update',
         { ...data }
-    ).then(() => undefined);
+    );
 }
 
 export function deleteReportDocument(reportsCollection, reportId) {

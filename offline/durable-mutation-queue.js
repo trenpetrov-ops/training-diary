@@ -16,11 +16,20 @@ import {
     getDataSyncTitle,
     upsertSyncJournalEntry
 } from './sync-journal.js';
+import {
+    buildSessionQueueScope,
+    evaluateSessionBoundRecord,
+    getSessionWriteGateSnapshot,
+    getSessionWriteRecordContext,
+    isSessionWriteSyncAllowed,
+    subscribeSessionWriteGate
+} from './session-write-gate.js';
 
 const DB_NAME = 'training-diary-durable-mutations-v1';
 const STORE_NAME = 'mutations';
 
 const timers = new Map();
+const inFlightMutations = new Map();
 const errorHandlers = new Map();
 const queueListeners = new Set();
 let dbPromise = null;
@@ -29,6 +38,83 @@ let activeOwnerUid = '';
 let revisionCounter = 0;
 const TRANSFORM_MARKER = '__tdFirestoreTransform';
 const TIMESTAMP_MARKER = '__tdFirestoreTimestamp';
+const RETRY_DELAYS_MS = Object.freeze([
+    5_000,
+    15_000,
+    30_000,
+    60_000,
+    5 * 60_000,
+    15 * 60_000
+]);
+const RETRY_JITTER_RATIO = 0.1;
+const RETRYABLE_ERROR_CODES = new Set([
+    'aborted',
+    'cancelled',
+    'deadline-exceeded',
+    'internal',
+    'network-request-failed',
+    'resource-exhausted',
+    'unavailable',
+    'unknown'
+]);
+const PERMANENT_ERROR_CODES = new Set([
+    'already-exists',
+    'data-loss',
+    'failed-precondition',
+    'invalid-argument',
+    'not-found',
+    'out-of-range',
+    'permission-denied',
+    'unauthenticated',
+    'unimplemented'
+]);
+
+function normalizeMutationErrorCode(error) {
+    const explicit = String(error?.code || '')
+        .trim()
+        .toLowerCase()
+        .replace(/^firestore\//, '');
+    if (explicit) return explicit;
+
+    const message = String(error?.message || error || '').toLowerCase();
+    const knownCodes = [...RETRYABLE_ERROR_CODES, ...PERMANENT_ERROR_CODES];
+    return knownCodes.find((code) => (
+        message.includes(code)
+        || message.includes(code.replaceAll('-', ' '))
+    )) || '';
+}
+
+export function classifyDurableMutationError(error) {
+    const code = normalizeMutationErrorCode(error);
+    const message = String(error?.message || error || '').trim();
+    if (RETRYABLE_ERROR_CODES.has(code)) {
+        return { code, retryable: true, message };
+    }
+    if (PERMANENT_ERROR_CODES.has(code)) {
+        return { code, retryable: false, message };
+    }
+
+    const normalizedMessage = message.toLowerCase();
+    const retryable = (
+        /\b(408|425|429|500|502|503|504)\b/.test(normalizedMessage)
+        || /network|offline|timeout|timed out|connection|socket|fetch failed|temporar|server unavailable/.test(
+            normalizedMessage
+        )
+    );
+    return {
+        code: code || (retryable ? 'network-unavailable' : 'unknown-permanent'),
+        retryable,
+        message
+    };
+}
+
+export function getDurableMutationRetryDelayMs(retryAttempt, random = Math.random) {
+    const attempt = Math.max(1, Math.floor(Number(retryAttempt) || 1));
+    const baseDelay = RETRY_DELAYS_MS[Math.min(attempt - 1, RETRY_DELAYS_MS.length - 1)];
+    const randomValue = Math.min(1, Math.max(0, Number(random()) || 0));
+    const jitterMultiplier = 1 - RETRY_JITTER_RATIO + (randomValue * RETRY_JITTER_RATIO * 2);
+    return Math.max(1_000, Math.round(baseDelay * jitterMultiplier));
+}
 
 function encodeFirestoreValue(value) {
     if (Array.isArray(value)) {
@@ -124,6 +210,40 @@ function syncMutationJournal(record, patch = {}) {
     }).catch((error) => {
         console.warn('[durable-mutations] journal update failed:', error);
     });
+}
+
+function cancelMutationTimer(key) {
+    const normalizedKey = String(key || '');
+    const timer = timers.get(normalizedKey);
+    if (timer) clearTimeout(timer);
+    timers.delete(normalizedKey);
+}
+
+function cancelAllMutationTimers() {
+    Array.from(timers.keys()).forEach((key) => cancelMutationTimer(key));
+}
+
+function getRecordRetryMetadata(record = {}) {
+    if (typeof record.retryable === 'boolean') {
+        return {
+            retryable: record.retryable,
+            code: String(record.lastErrorCode || '').trim()
+        };
+    }
+    if (!String(record.lastError || '').trim()) {
+        return { retryable: true, code: '' };
+    }
+    return classifyDurableMutationError({
+        code: record.lastErrorCode,
+        message: record.lastError
+    });
+}
+
+function getRecordRetryDelayMs(record = {}, options = {}) {
+    if (options.retryNow === true) return 0;
+    const nextRetryAt = Math.max(0, Number(record.nextRetryAt) || 0);
+    if (!nextRetryAt) return 0;
+    return Math.max(0, nextRetryAt - Date.now());
 }
 
 function wrapRequest(request) {
@@ -270,6 +390,87 @@ async function listMutations() {
     return wrapRequest(tx.objectStore(STORE_NAME).getAll()).catch(() => []);
 }
 
+function mutationTouchesPath(record = {}, path = '') {
+    const normalizedPath = String(path || '').trim();
+    if (!normalizedPath) return false;
+    if (String(record.path || '').trim() === normalizedPath) return true;
+    return (Array.isArray(record.actions) ? record.actions : [])
+        .some((action) => String(action?.path || '').trim() === normalizedPath);
+}
+
+function createMutationDependency(record = {}, path = '') {
+    if (!record?.key) return null;
+    return {
+        key: String(record.key || '').trim(),
+        revision: String(record.revision || '').trim(),
+        path: String(path || record.path || '').trim()
+    };
+}
+
+export async function getDurableMutationDependencyForPath(path, options = {}) {
+    const normalizedPath = String(path || '').trim();
+    if (!normalizedPath) return null;
+    const ownerUid = String(options.ownerUid || '').trim();
+    const records = (await listMutations())
+        .filter((record) => !ownerUid || !record.ownerUid || record.ownerUid === ownerUid)
+        .filter((record) => mutationTouchesPath(record, normalizedPath))
+        .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+    return records.length ? createMutationDependency(records[0], normalizedPath) : null;
+}
+
+export async function getDurableMutationDependencyState(dependency = null, options = {}) {
+    const normalizedDependency = dependency && typeof dependency === 'object'
+        ? {
+            key: String(dependency.key || '').trim(),
+            revision: String(dependency.revision || '').trim(),
+            path: String(dependency.path || options.path || '').trim()
+        }
+        : null;
+    const fallbackPath = String(options.path || normalizedDependency?.path || '').trim();
+    let record = normalizedDependency?.key
+        ? await getMutation(normalizedDependency.key)
+        : null;
+
+    if (!record && fallbackPath) {
+        const latestDependency = await getDurableMutationDependencyForPath(fallbackPath, options);
+        if (latestDependency) {
+            record = await getMutation(latestDependency.key);
+        }
+    }
+
+    if (!record) {
+        return {
+            state: 'settled',
+            dependency: normalizedDependency
+        };
+    }
+
+    const currentDependency = createMutationDependency(record, fallbackPath);
+    if (record.status === 'quarantined') {
+        return {
+            state: 'quarantined',
+            dependency: currentDependency,
+            reason: String(record.quarantineReason || 'stale-session')
+        };
+    }
+
+    const retryMetadata = getRecordRetryMetadata(record);
+    if (record.lastError && retryMetadata.retryable === false) {
+        return {
+            state: 'blocked',
+            dependency: currentDependency,
+            reason: String(record.lastError || record.lastErrorCode || 'durable_mutation_failed')
+        };
+    }
+
+    return {
+        state: 'pending',
+        dependency: currentDependency,
+        status: String(record.status || 'pending'),
+        nextRetryAt: Math.max(0, Number(record.nextRetryAt || 0) || 0)
+    };
+}
+
 async function deleteMutationIfCurrent(key, revision) {
     const db = await openDb();
     if (!db) return;
@@ -301,13 +502,19 @@ async function ensureMutationJournalRecord(record) {
         status: String(record.status || 'pending'),
         attempts: Number(record.attempts || 0),
         lastAttemptAt: Number(record.lastAttemptAt || 0),
-        lastError: String(record.lastError || '')
+        lastError: String(record.lastError || ''),
+        lastErrorCode: String(record.lastErrorCode || ''),
+        retryable: typeof record.retryable === 'boolean' ? record.retryable : true,
+        retryAttempt: Math.max(0, Number(record.retryAttempt) || 0),
+        nextRetryAt: Math.max(0, Number(record.nextRetryAt) || 0)
     };
     await putMutation(next);
     syncMutationJournal(next, {
-        status: next.lastError ? 'error' : next.status,
+        status: next.lastError && next.retryable ? 'retrying' : (next.lastError ? 'error' : next.status),
         attempts: next.attempts,
-        error: next.lastError
+        error: next.lastError,
+        retryable: next.retryable,
+        nextRetryAt: next.nextRetryAt
     });
     return next;
 }
@@ -316,12 +523,46 @@ async function executeMutation(record, firestore = activeFirestore) {
     if (!record?.path || !firestore) return false;
     if (activeOwnerUid && record.ownerUid && record.ownerUid !== activeOwnerUid) return false;
 
+    const initialDisposition = evaluateSessionBoundRecord(record);
+    if (!initialDisposition.allowed) {
+        if (initialDisposition.action === 'quarantine') {
+            await updateMutationAttempt(record, {
+                status: 'quarantined',
+                quarantineReason: initialDisposition.reason,
+                quarantinedAt: Date.now(),
+                lastError: '',
+                lastErrorCode: '',
+                retryable: false,
+                nextRetryAt: 0
+            });
+            syncMutationJournal(record, {
+                status: 'quarantined',
+                error: initialDisposition.reason
+            });
+        } else {
+            await updateMutationAttempt(record, {
+                status: 'held',
+                lastError: '',
+                lastErrorCode: '',
+                retryable: true,
+                nextRetryAt: 0
+            });
+            syncMutationJournal(record, {
+                status: 'held',
+                error: ''
+            });
+        }
+        return false;
+    }
+
     const attempts = Math.max(0, Number(record.attempts) || 0) + 1;
     await updateMutationAttempt(record, {
         status: 'syncing',
         attempts,
         lastAttemptAt: Date.now(),
-        lastError: ''
+        lastError: '',
+        lastErrorCode: '',
+        nextRetryAt: 0
     });
     syncMutationJournal(record, {
         status: 'syncing',
@@ -330,6 +571,38 @@ async function executeMutation(record, firestore = activeFirestore) {
     });
 
     try {
+        const commitDisposition = evaluateSessionBoundRecord(record);
+        if (!commitDisposition.allowed) {
+            if (commitDisposition.action === 'quarantine') {
+                await updateMutationAttempt(record, {
+                    status: 'quarantined',
+                    quarantineReason: commitDisposition.reason,
+                    quarantinedAt: Date.now(),
+                    lastError: '',
+                    lastErrorCode: '',
+                    retryable: false,
+                    nextRetryAt: 0
+                });
+                syncMutationJournal(record, {
+                    status: 'quarantined',
+                    error: commitDisposition.reason
+                });
+            } else {
+                await updateMutationAttempt(record, {
+                    status: 'held',
+                    lastError: '',
+                    lastErrorCode: '',
+                    retryable: true,
+                    nextRetryAt: 0
+                });
+                syncMutationJournal(record, {
+                    status: 'held',
+                    error: ''
+                });
+            }
+            return false;
+        }
+
         if (record.operation === 'batch') {
             const batch = createWriteBatch(firestore);
             (Array.isArray(record.actions) ? record.actions : []).forEach((action) => {
@@ -374,43 +647,131 @@ async function executeMutation(record, firestore = activeFirestore) {
         });
         return true;
     } catch (error) {
-        const message = String(error?.message || error || 'sync_failed').trim();
-        await updateMutationAttempt(record, {
-            status: 'error',
+        const failure = classifyDurableMutationError(error);
+        const message = failure.message || 'sync_failed';
+        const failureDisposition = evaluateSessionBoundRecord(record);
+        if (!failureDisposition.allowed) {
+            const quarantined = failureDisposition.action === 'quarantine'
+                || failureDisposition.action === 'legacy';
+            await updateMutationAttempt(record, {
+                status: quarantined ? 'quarantined' : 'held',
+                quarantineReason: quarantined ? failureDisposition.reason : '',
+                quarantinedAt: quarantined ? Date.now() : 0,
+                attempts,
+                lastAttemptAt: Date.now(),
+                lastError: '',
+                lastErrorCode: '',
+                retryable: !quarantined,
+                nextRetryAt: 0
+            });
+            syncMutationJournal(record, {
+                status: quarantined ? 'quarantined' : 'held',
+                attempts,
+                error: quarantined ? failureDisposition.reason : ''
+            });
+            return false;
+        }
+
+        const retryAttempt = failure.retryable
+            ? Math.max(0, Number(record.retryAttempt) || 0) + 1
+            : 0;
+        const retryDelayMs = failure.retryable
+            ? getDurableMutationRetryDelayMs(retryAttempt)
+            : 0;
+        const nextRetryAt = retryDelayMs ? Date.now() + retryDelayMs : 0;
+        const updatedRecord = await updateMutationAttempt(record, {
+            status: failure.retryable ? 'retry-wait' : 'error',
             attempts,
             lastAttemptAt: Date.now(),
-            lastError: message
+            lastError: message,
+            lastErrorCode: failure.code,
+            retryable: failure.retryable,
+            retryAttempt,
+            nextRetryAt
         });
         syncMutationJournal(record, {
-            status: 'error',
+            status: failure.retryable ? 'retrying' : 'error',
             attempts,
-            error: message
+            error: message,
+            retryable: failure.retryable,
+            nextRetryAt
         });
+        if (updatedRecord && failure.retryable) {
+            armMutation(updatedRecord.key, retryDelayMs);
+        }
         throw error;
     }
 }
 
 async function executeKey(key) {
-    timers.delete(String(key));
-    const record = await getMutation(key);
-    if (!record) return false;
+    const normalizedKey = String(key);
+    timers.delete(normalizedKey);
+    const existingRun = inFlightMutations.get(normalizedKey);
+    if (existingRun) return existingRun;
+
+    let executedRevision = '';
+    const run = (async () => {
+        const record = await getMutation(normalizedKey);
+        if (!record) return false;
+        executedRevision = String(record.revision || '');
+
+        try {
+            return await executeMutation(record);
+        } catch (error) {
+            const classification = classifyDurableMutationError(error);
+            if (classification.retryable) {
+                console.warn('[durable-mutations] replay failed:', record.key, error);
+            } else {
+                console.error('[durable-mutations] replay failed:', record.key, error);
+            }
+            errorHandlers.get(record.key)?.(error);
+            return false;
+        }
+    })();
+    inFlightMutations.set(normalizedKey, run);
 
     try {
-        return await executeMutation(record);
-    } catch (error) {
-        console.error('[durable-mutations] replay failed:', record.key, error);
-        errorHandlers.get(record.key)?.(error);
-        return false;
+        return await run;
+    } finally {
+        if (inFlightMutations.get(normalizedKey) === run) {
+            inFlightMutations.delete(normalizedKey);
+        }
+        const latest = await getMutation(normalizedKey);
+        if (
+            latest
+            && executedRevision
+            && latest.revision !== executedRevision
+            && latest.status !== 'quarantined'
+            && isSessionWriteSyncAllowed(latest.ownerUid)
+        ) {
+            armMutation(normalizedKey, 0);
+        }
     }
 }
 
 function armMutation(key, delayMs = 0) {
     const normalizedKey = String(key);
-    const existing = timers.get(normalizedKey);
-    if (existing) clearTimeout(existing);
+    cancelMutationTimer(normalizedKey);
     timers.set(normalizedKey, setTimeout(() => {
         void executeKey(normalizedKey);
     }, Math.max(0, Number(delayMs) || 0)));
+}
+
+function resolveMutationOwnerUid(options, path = '') {
+    const gateOwnerUid = String(getSessionWriteGateSnapshot().ownerUid || '').trim();
+    return String(
+        options.ownerUid
+        || gateOwnerUid
+        || activeOwnerUid
+        || extractOwnerUid(path)
+        || ''
+    ).trim();
+}
+
+function buildMutationKey(ownerUid, logicalKey, context) {
+    if (!ownerUid) return logicalKey;
+    if (context.sessionStatus === 'unmanaged') return `${ownerUid}::${logicalKey}`;
+    return `${ownerUid}::session:${buildSessionQueueScope(context)}::${logicalKey}`;
 }
 
 export async function scheduleDurableFirestoreMutation(options = {}) {
@@ -419,13 +780,9 @@ export async function scheduleDurableFirestoreMutation(options = {}) {
     if (!path || !logicalKey) throw new Error('durable_mutation_path_missing');
 
     activeFirestore = options.firestore || activeFirestore;
-    const ownerUid = String(
-        options.ownerUid
-        || activeOwnerUid
-        || extractOwnerUid(path)
-        || ''
-    ).trim();
-    const key = ownerUid ? `${ownerUid}::${logicalKey}` : logicalKey;
+    const ownerUid = resolveMutationOwnerUid(options, path);
+    const sessionContext = getSessionWriteRecordContext(ownerUid);
+    const key = buildMutationKey(ownerUid, logicalKey, sessionContext);
     const previousRecord = await getMutation(key);
     const preserveJournal = previousRecord && previousRecord.status !== 'syncing';
     const nextRecord = {
@@ -435,6 +792,11 @@ export async function scheduleDurableFirestoreMutation(options = {}) {
             ? (previousRecord.journalId || createSyncJournalId('data', key))
             : createSyncJournalId('data', key),
         ownerUid,
+        logicalKey,
+        originDeviceId: sessionContext.originDeviceId,
+        originDeviceHash: sessionContext.originDeviceHash,
+        sessionVersion: sessionContext.sessionVersion,
+        originSessionStatus: sessionContext.sessionStatus,
         operation: ['set', 'update', 'delete'].includes(options.operation)
             ? options.operation
             : 'set',
@@ -443,10 +805,16 @@ export async function scheduleDurableFirestoreMutation(options = {}) {
         merge: options.merge === true,
         createdAt: Date.now(),
         updatedAt: Date.now(),
-        status: 'pending',
+        status: sessionContext.shouldQuarantine ? 'quarantined' : 'pending',
+        quarantineReason: sessionContext.shouldQuarantine ? 'stale-session' : '',
+        quarantinedAt: sessionContext.shouldQuarantine ? Date.now() : 0,
         attempts: preserveJournal ? Number(previousRecord.attempts || 0) : 0,
         lastAttemptAt: preserveJournal ? Number(previousRecord.lastAttemptAt || 0) : 0,
-        lastError: ''
+        lastError: '',
+        lastErrorCode: '',
+        retryable: !sessionContext.shouldQuarantine,
+        retryAttempt: 0,
+        nextRetryAt: 0
     };
     const record = coalesceMutation(previousRecord, nextRecord);
 
@@ -456,16 +824,20 @@ export async function scheduleDurableFirestoreMutation(options = {}) {
 
     const persisted = await putMutation(record);
     syncMutationJournal(record, {
-        status: 'pending',
+        status: record.status === 'quarantined' ? 'quarantined' : 'pending',
         attempts: Number(record.attempts || 0),
-        error: ''
+        error: record.status === 'quarantined' ? record.quarantineReason : '',
+        retryable: record.status !== 'quarantined',
+        nextRetryAt: 0
     });
     if (!persisted) {
         await executeMutation(record, activeFirestore);
         return { persisted: false, key, revision: record.revision };
     }
 
-    armMutation(key, options.delayMs);
+    if (sessionContext.canSynchronize && record.status !== 'quarantined') {
+        armMutation(key, options.delayMs);
+    }
     return { persisted: true, key, revision: record.revision };
 }
 
@@ -488,13 +860,12 @@ export async function scheduleDurableFirestoreBatch(options = {}) {
         || `batch:${actions.map((action) => action.path).join('|')}`
     ).trim();
     activeFirestore = options.firestore || activeFirestore;
-    const ownerUid = String(
-        options.ownerUid
-        || activeOwnerUid
-        || actions.map((action) => extractOwnerUid(action.path)).find(Boolean)
-        || ''
-    ).trim();
-    const key = ownerUid ? `${ownerUid}::${logicalKey}` : logicalKey;
+    const ownerUid = resolveMutationOwnerUid(
+        options,
+        actions.map((action) => action.path).find(Boolean) || ''
+    );
+    const sessionContext = getSessionWriteRecordContext(ownerUid);
+    const key = buildMutationKey(ownerUid, logicalKey, sessionContext);
     const previousRecord = await getMutation(key);
     const preserveJournal = previousRecord && previousRecord.status !== 'syncing';
     const record = {
@@ -504,15 +875,26 @@ export async function scheduleDurableFirestoreBatch(options = {}) {
             ? (previousRecord.journalId || createSyncJournalId('data', key))
             : createSyncJournalId('data', key),
         ownerUid,
+        logicalKey,
+        originDeviceId: sessionContext.originDeviceId,
+        originDeviceHash: sessionContext.originDeviceHash,
+        sessionVersion: sessionContext.sessionVersion,
+        originSessionStatus: sessionContext.sessionStatus,
         operation: 'batch',
         path: actions[0].path,
         actions,
         createdAt: Date.now(),
         updatedAt: Date.now(),
-        status: 'pending',
+        status: sessionContext.shouldQuarantine ? 'quarantined' : 'pending',
+        quarantineReason: sessionContext.shouldQuarantine ? 'stale-session' : '',
+        quarantinedAt: sessionContext.shouldQuarantine ? Date.now() : 0,
         attempts: preserveJournal ? Number(previousRecord.attempts || 0) : 0,
         lastAttemptAt: preserveJournal ? Number(previousRecord.lastAttemptAt || 0) : 0,
-        lastError: ''
+        lastError: '',
+        lastErrorCode: '',
+        retryable: !sessionContext.shouldQuarantine,
+        retryAttempt: 0,
+        nextRetryAt: 0
     };
 
     if (typeof options.onError === 'function') {
@@ -521,16 +903,20 @@ export async function scheduleDurableFirestoreBatch(options = {}) {
 
     const persisted = await putMutation(record);
     syncMutationJournal(record, {
-        status: 'pending',
+        status: record.status === 'quarantined' ? 'quarantined' : 'pending',
         attempts: Number(record.attempts || 0),
-        error: ''
+        error: record.status === 'quarantined' ? record.quarantineReason : '',
+        retryable: record.status !== 'quarantined',
+        nextRetryAt: 0
     });
     if (!persisted) {
         await executeMutation(record, activeFirestore);
         return { persisted: false, key, revision: record.revision };
     }
 
-    armMutation(key, options.delayMs);
+    if (sessionContext.canSynchronize && record.status !== 'quarantined') {
+        armMutation(key, options.delayMs);
+    }
     return { persisted: true, key, revision: record.revision };
 }
 
@@ -538,14 +924,85 @@ export async function replayDurableFirestoreMutations(options = {}) {
     activeFirestore = options.firestore || activeFirestore;
     activeOwnerUid = String(options.ownerUid || activeOwnerUid || '').trim();
     if (!activeFirestore || !activeOwnerUid) return { replayed: 0, pending: 0 };
+    if (!isSessionWriteSyncAllowed(activeOwnerUid)) {
+        cancelAllMutationTimers();
+        return { replayed: 0, pending: 0, skipped: 'session-unverified' };
+    }
 
-    const records = await Promise.all((await listMutations())
+    const candidateRecords = (await listMutations())
         .filter((record) => !record.ownerUid || record.ownerUid === activeOwnerUid)
-        .sort((a, b) => Number(a.updatedAt || 0) - Number(b.updatedAt || 0))
-        .map((record) => ensureMutationJournalRecord(record)));
+        .sort((a, b) => Number(a.updatedAt || 0) - Number(b.updatedAt || 0));
+    const gateContext = getSessionWriteRecordContext(activeOwnerUid);
+    const records = [];
+    let quarantined = 0;
 
-    records.forEach((record) => armMutation(record.key, 0));
-    return { replayed: records.length, pending: records.length };
+    for (const candidate of candidateRecords) {
+        let record = await ensureMutationJournalRecord(candidate);
+        if (!record || record.status === 'quarantined') {
+            quarantined += record?.status === 'quarantined' ? 1 : 0;
+            continue;
+        }
+
+        const disposition = evaluateSessionBoundRecord(record);
+        if (disposition.action === 'legacy' && options.adoptLegacy === true) {
+            record = await updateMutationAttempt(record, {
+                originDeviceId: gateContext.originDeviceId,
+                originDeviceHash: gateContext.originDeviceHash,
+                sessionVersion: gateContext.sessionVersion,
+                status: 'pending',
+                quarantineReason: '',
+                quarantinedAt: 0,
+                lastError: '',
+                lastErrorCode: '',
+                retryable: true,
+                retryAttempt: 0,
+                nextRetryAt: 0
+            }) || record;
+        } else if (!disposition.allowed) {
+            if (disposition.action === 'quarantine') {
+                await updateMutationAttempt(record, {
+                    status: 'quarantined',
+                    quarantineReason: disposition.reason,
+                    quarantinedAt: Date.now(),
+                    lastError: '',
+                    lastErrorCode: '',
+                    retryable: false,
+                    nextRetryAt: 0
+                });
+                syncMutationJournal(record, {
+                    status: 'quarantined',
+                    error: disposition.reason
+                });
+                quarantined += 1;
+            }
+            continue;
+        }
+        records.push(record);
+    }
+
+    let immediate = 0;
+    let scheduled = 0;
+    let blocked = 0;
+    records.forEach((record) => {
+        const retryMetadata = getRecordRetryMetadata(record);
+        const hasFailed = Boolean(String(record.lastError || '').trim());
+        if (hasFailed && retryMetadata.retryable === false) {
+            blocked += 1;
+            return;
+        }
+        const delayMs = getRecordRetryDelayMs(record, options);
+        armMutation(record.key, delayMs);
+        if (delayMs > 0) scheduled += 1;
+        else immediate += 1;
+    });
+    return {
+        replayed: immediate + scheduled,
+        immediate,
+        scheduled,
+        blocked,
+        pending: immediate + scheduled,
+        quarantined
+    };
 }
 
 export async function listPendingDurableFirestoreMutations(options = {}) {
@@ -567,9 +1024,18 @@ export async function listPendingDurableFirestoreMutations(options = {}) {
                 : [],
             updatedAt: Number(record.updatedAt || 0),
             status: String(record.status || 'pending'),
+            sessionVersion: Number(record.sessionVersion || 0),
+            originDeviceHash: String(record.originDeviceHash || ''),
+            originSessionStatus: String(record.originSessionStatus || ''),
+            quarantineReason: String(record.quarantineReason || ''),
+            quarantinedAt: Number(record.quarantinedAt || 0),
             attempts: Number(record.attempts || 0),
             lastAttemptAt: Number(record.lastAttemptAt || 0),
             lastError: String(record.lastError || ''),
+            lastErrorCode: String(record.lastErrorCode || ''),
+            retryable: getRecordRetryMetadata(record).retryable,
+            retryAttempt: Math.max(0, Number(record.retryAttempt) || 0),
+            nextRetryAt: Math.max(0, Number(record.nextRetryAt) || 0),
             journalId: String(record.journalId || '')
         }));
 }
@@ -579,15 +1045,28 @@ export async function retryDurableFirestoreMutation(key) {
     if (!normalizedKey) return { ok: false, skipped: 'missing-key' };
     const record = await getMutation(normalizedKey);
     if (!record) return { ok: false, skipped: 'missing-record' };
+    if (record.status === 'quarantined') {
+        return { ok: false, skipped: 'quarantined' };
+    }
+    if (!isSessionWriteSyncAllowed(record.ownerUid)) {
+        return { ok: false, skipped: 'session-unverified' };
+    }
 
-    await updateMutationAttempt(record, {
+    cancelMutationTimer(normalizedKey);
+    const updatedRecord = await updateMutationAttempt(record, {
         status: 'pending',
         lastError: '',
+        lastErrorCode: '',
+        retryable: true,
+        retryAttempt: 0,
+        nextRetryAt: 0,
         updatedAt: Date.now()
     });
-    syncMutationJournal(record, {
+    syncMutationJournal(updatedRecord || record, {
         status: 'pending',
-        error: ''
+        error: '',
+        retryable: true,
+        nextRetryAt: 0
     });
     const ok = await executeKey(normalizedKey);
     return { ok };
@@ -601,18 +1080,26 @@ export function subscribeDurableMutationQueue(listener) {
 export async function flushDurableFirestoreMutations(options = {}) {
     activeFirestore = options.firestore || activeFirestore;
     activeOwnerUid = String(options.ownerUid || activeOwnerUid || '').trim();
+    if (!isSessionWriteSyncAllowed(activeOwnerUid)) {
+        cancelAllMutationTimers();
+        return {
+            flushed: 0,
+            failed: 0,
+            timedOut: false,
+            skipped: 'session-unverified'
+        };
+    }
     const records = (await listMutations())
-        .filter((record) => !activeOwnerUid || !record.ownerUid || record.ownerUid === activeOwnerUid);
+        .filter((record) => !activeOwnerUid || !record.ownerUid || record.ownerUid === activeOwnerUid)
+        .filter((record) => record.status !== 'quarantined');
 
     records.forEach((record) => {
-        const timer = timers.get(record.key);
-        if (timer) clearTimeout(timer);
-        timers.delete(record.key);
+        cancelMutationTimer(record.key);
     });
 
     let settledResults = null;
     const commitTask = Promise.allSettled(
-        records.map((record) => executeMutation(record, activeFirestore))
+        records.map((record) => executeKey(record.key))
     ).then((results) => {
         settledResults = results;
         return results;
@@ -632,7 +1119,9 @@ export async function flushDurableFirestoreMutations(options = {}) {
         return {
             flushed: records.length,
             failed: settledResults
-                ? settledResults.filter((result) => result.status === 'rejected').length
+                ? settledResults.filter((result) => (
+                    result.status === 'rejected' || result.value !== true
+                )).length
                 : 0,
             timedOut
         };
@@ -641,24 +1130,54 @@ export async function flushDurableFirestoreMutations(options = {}) {
     await commitTask;
     return {
         flushed: records.length,
-        failed: settledResults.filter((result) => result.status === 'rejected').length,
+        failed: settledResults.filter((result) => (
+            result.status === 'rejected' || result.value !== true
+        )).length,
         timedOut: false
     };
 }
 
+export async function quarantineDurableFirestoreMutations(options = {}) {
+    const ownerUid = String(options.ownerUid || activeOwnerUid || '').trim();
+    const reason = String(options.reason || 'stale-session').trim() || 'stale-session';
+    cancelAllMutationTimers();
+    const records = (await listMutations())
+        .filter((record) => !ownerUid || !record.ownerUid || record.ownerUid === ownerUid)
+        .filter((record) => record.status !== 'quarantined');
+
+    await Promise.all(records.map(async (record) => {
+        await updateMutationAttempt(record, {
+            status: 'quarantined',
+            quarantineReason: reason,
+            quarantinedAt: Date.now(),
+            lastError: '',
+            lastErrorCode: '',
+            retryable: false,
+            nextRetryAt: 0
+        });
+        syncMutationJournal(record, {
+            status: 'quarantined',
+            error: reason
+        });
+    }));
+    return { quarantined: records.length };
+}
+
 export function clearDurableMutationQueueSession() {
+    cancelAllMutationTimers();
     activeFirestore = null;
     activeOwnerUid = '';
     errorHandlers.clear();
 }
 
-if (typeof window !== 'undefined') {
-    window.addEventListener('pagehide', () => {
-        void flushDurableFirestoreMutations();
-    });
-    document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'hidden') {
-            void flushDurableFirestoreMutations();
-        }
-    });
-}
+subscribeSessionWriteGate((snapshot) => {
+    if (snapshot.status !== 'verified' && snapshot.status !== 'unmanaged') {
+        cancelAllMutationTimers();
+    }
+    if (snapshot.status === 'revoked') {
+        void quarantineDurableFirestoreMutations({
+            ownerUid: snapshot.ownerUid,
+            reason: snapshot.reason || 'stale-session'
+        });
+    }
+});

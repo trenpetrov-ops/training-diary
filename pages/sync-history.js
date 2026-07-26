@@ -29,6 +29,21 @@ function formatDateTime(value) {
     }
 }
 
+function formatRetryTime(value) {
+    const timestamp = Number(value || 0);
+    if (!timestamp || timestamp <= Date.now()) return 'Повторяем автоматически';
+    try {
+        const time = new Intl.DateTimeFormat('ru-RU', {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit'
+        }).format(new Date(timestamp));
+        return `Повтор автоматически в ${time}`;
+    } catch (_) {
+        return 'Повторим автоматически';
+    }
+}
+
 function getStatusMeta(entry) {
     switch (entry.status) {
         case 'success':
@@ -40,11 +55,21 @@ function getStatusMeta(entry) {
             };
         case 'error':
             return { label: 'Ошибка', className: 'is-error' };
+        case 'retrying':
+            return {
+                label: formatRetryTime(entry.nextRetryAt),
+                className: 'is-pending'
+            };
         case 'cancelled':
             return { label: 'Отменено', className: 'is-cancelled' };
         case 'queued':
             return {
                 label: 'Передано в очередь',
+                className: 'is-cancelled'
+            };
+        case 'quarantined':
+            return {
+                label: 'Не отправлено: сессия перенесена',
                 className: 'is-cancelled'
             };
         default:
@@ -71,6 +96,7 @@ function createSummaryCard(diagnostics = {}) {
         + Number(diagnostics.mediaPendingCount || 0);
     const errorCount = Number(diagnostics.dataErrorCount || 0)
         + Number(diagnostics.mediaErrorCount || 0);
+    const quarantinedCount = Number(diagnostics.quarantinedCount || 0);
 
     const createMetric = (label, value, modifier = '') => {
         const item = createElement('div', `sync-history-summary__metric ${modifier}`.trim());
@@ -84,6 +110,7 @@ function createSummaryCard(diagnostics = {}) {
     card.append(
         createMetric('в очереди', pendingCount),
         createMetric('ошибки', errorCount, errorCount ? 'has-error' : ''),
+        createMetric('локально', quarantinedCount),
         createMetric('сеть', diagnostics.online === false ? 'нет' : 'есть')
     );
     return card;
@@ -132,14 +159,26 @@ async function renderEntries(list, generation) {
         const statusLine = createElement('div', 'sync-history-item__status', status.label);
         copy.append(head, statusLine);
 
-        if (entry.error) {
+        if (entry.status === 'quarantined') {
+            copy.append(createElement(
+                'p',
+                'sync-history-item__detail',
+                'Изменение оставлено на этом устройстве и не отправлено автоматически.'
+            ));
+        } else if (entry.status === 'retrying') {
+            copy.append(createElement(
+                'p',
+                'sync-history-item__detail',
+                'Данные сохранены на устройстве. Следующая попытка выполнится автоматически.'
+            ));
+        } else if (entry.error) {
             copy.append(createElement('p', 'sync-history-item__error', 'Не удалось выгрузить. Можно повторить.'));
         } else if (entry.detail && entry.kind === 'media') {
             copy.append(createElement('p', 'sync-history-item__detail', entry.detail));
         }
 
         item.append(icon, copy);
-        if (entry.status === 'error' && entry.queueKey) {
+        if (['error', 'retrying'].includes(entry.status) && entry.queueKey) {
             const retry = createRetryIcon();
             retry.onclick = async () => {
                 if (retry.classList.contains('is-loading')) return;

@@ -3,7 +3,7 @@ import {
     bindPendingMediaUrlsToTarget,
     closeSupportPage,
     createElement,
-    deleteUserFirebaseStorageFileByDownloadUrl,
+    releaseUserMediaReference,
     discardPendingMediaDraftUrls,
     flushPendingMediaUploadQueue,
     getSupportContextSnapshot,
@@ -45,7 +45,7 @@ function cleanupSupportAttachment(url) {
 
     const task = isPendingSupportMediaUrl(normalized)
         ? discardPendingMediaDraftUrls([normalized])
-        : deleteUserFirebaseStorageFileByDownloadUrl(normalized);
+        : releaseUserMediaReference(normalized);
 
     void Promise.resolve(task).catch((error) => {
         console.warn('[support] attachment cleanup failed:', error);

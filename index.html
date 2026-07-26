@@ -2,6 +2,7 @@
 <html lang="ru">
 <head>
     <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; script-src 'self'; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: capacitor: https://firebasestorage.googleapis.com https://storage.googleapis.com https://training-diary-51f0f.storage.googleapis.com https://training-diary-51f0f.firebasestorage.app https://res.cloudinary.com https://training-diary-51f0f.firebaseapp.com https://training-diary-51f0f.web.app; media-src 'self' data: blob: capacitor: https://firebasestorage.googleapis.com https://storage.googleapis.com https://training-diary-51f0f.storage.googleapis.com https://training-diary-51f0f.firebasestorage.app https://res.cloudinary.com; connect-src 'self' https://training-diary-51f0f.firebaseapp.com https://training-diary-51f0f.web.app https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://firebasestorage.googleapis.com https://storage.googleapis.com https://training-diary-51f0f.storage.googleapis.com https://training-diary-51f0f.firebasestorage.app https://api.cloudinary.com; frame-src 'self' https://training-diary-51f0f.firebaseapp.com; worker-src 'self' blob:; child-src 'self' blob:; manifest-src 'self';">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 
 
@@ -97,75 +98,7 @@
 </div>
 
 
-<script>
-    (async function lockOrientationWithFallback() {
-      // 1) Нативный лок там, где он есть (Android/Chrome и часть десктопов)
-      try {
-        if (screen.orientation && screen.orientation.lock) {
-          await screen.orientation.lock('portrait');
-        }
-      } catch (e) {
-        // тихо игнорируем — iOS сюда обычно попадает
-      }
-
-      // 2) Фолбэк для iOS: показываем оверлей в альбомной ориентации
-      const overlayId = 'rotate-overlay';
-      let overlay = document.getElementById(overlayId);
-      if (!overlay) {
-        overlay = document.createElement('div');
-        overlay.id = overlayId;
-        overlay.innerHTML = `
-          <div class="rotate-box">
-            <div class="rotate-icon">📱↩️</div>
-            <div class="rotate-text">Пожалуйста, поверните устройство вертикально</div>
-          </div>
-        `;
-        document.body.appendChild(overlay);
-      }
-
-      const scrollLockSources = window.__TD_SCROLL_LOCK_SOURCES__ || new Set();
-      window.__TD_SCROLL_LOCK_SOURCES__ = scrollLockSources;
-      const unlockedStyles = {
-        htmlOverflow: document.documentElement.style.overflow,
-        bodyOverscrollBehavior: document.body.style.overscrollBehavior,
-        bodyTouchAction: document.body.style.touchAction
-      };
-
-      window.__TD_SET_SCROLL_LOCK__ = function setScrollLocked(source, locked) {
-        const key = String(source || 'unknown');
-        if (locked) scrollLockSources.add(key);
-        else scrollLockSources.delete(key);
-
-        const shouldLock = scrollLockSources.size > 0;
-        const shouldBlockTouches = scrollLockSources.has('orientation');
-        document.documentElement.style.overflow = shouldLock ? 'hidden' : unlockedStyles.htmlOverflow;
-        document.body.style.overscrollBehavior = shouldLock ? 'none' : unlockedStyles.bodyOverscrollBehavior;
-        document.body.style.touchAction = shouldBlockTouches ? 'none' : unlockedStyles.bodyTouchAction;
-        document.documentElement.classList.toggle('app-scroll-locked', shouldLock);
-      };
-
-      function updateOverlay() {
-        const isLandscape = window.matchMedia('(orientation: landscape)').matches;
-        overlay.style.display = isLandscape ? 'flex' : 'none';
-        window.__TD_SET_SCROLL_LOCK__('orientation', isLandscape);
-      }
-
-      // Первичная установка и слушатели
-      updateOverlay();
-      window.addEventListener('orientationchange', updateOverlay);
-      window.addEventListener('resize', updateOverlay);
-    })();
-
-
-
-</script>
-<script>
-    window.__TD_STARTUP_BOOT_TS__ = performance.now();
-    try {
-        performance.mark('td-startup:index-before-module');
-    } catch (_) {}
-</script>
-<script type="module" src="./script.js"></script>
+<script type="module" src="./startup-bootstrap.js"></script>
 
 </body>
 </html>

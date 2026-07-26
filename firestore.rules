@@ -6,6 +6,27 @@ service cloud.firestore {
       return request.auth != null && request.auth.uid == uid;
     }
 
+    function hasActiveWriteSession(appIdVal) {
+      return request.auth != null
+        && request.auth.token.tdSessionVersion is int
+        && request.auth.token.tdSessionVersion > 0
+        && request.auth.token.tdSessionDeviceHash is string
+        && request.auth.token.tdSessionDeviceHash.size() > 0
+        && exists(/databases/$(database)/documents/artifacts/$(appIdVal)/users/$(request.auth.uid)/private/authSession)
+        && get(/databases/$(database)/documents/artifacts/$(appIdVal)/users/$(request.auth.uid)/private/authSession).data.activeDeviceId is string
+        && get(/databases/$(database)/documents/artifacts/$(appIdVal)/users/$(request.auth.uid)/private/authSession).data.activeDeviceId.size() > 0
+        && get(/databases/$(database)/documents/artifacts/$(appIdVal)/users/$(request.auth.uid)/private/authSession).data.version == request.auth.token.tdSessionVersion
+        && get(/databases/$(database)/documents/artifacts/$(appIdVal)/users/$(request.auth.uid)/private/authSession).data.activeDeviceHash == request.auth.token.tdSessionDeviceHash;
+    }
+
+    function ownerCanWrite(appIdVal, uid) {
+      return isOwner(uid) && hasActiveWriteSession(appIdVal);
+    }
+
+    function activeSessionCanWrite(appIdVal) {
+      return request.auth != null && hasActiveWriteSession(appIdVal);
+    }
+
     function clientLinkedTrainerAccess(appIdVal, clientUid) {
       return request.auth != null
         && exists(/databases/$(database)/documents/artifacts/$(appIdVal)/users/$(clientUid)/linkedTrainers/$(request.auth.uid))
@@ -31,6 +52,11 @@ service cloud.firestore {
       return isOwner(clientUid) || trainerCanAccessCycle(appIdVal, clientUid, cycleId);
     }
 
+    function ownerOrCycleTrainerCanWrite(appIdVal, clientUid, cycleId) {
+      return ownerOrCycleTrainer(appIdVal, clientUid, cycleId)
+        && activeSessionCanWrite(appIdVal);
+    }
+
     function trainerCanAccessMealLibrary(appIdVal, clientUid) {
       return clientLinkedTrainerAccess(appIdVal, clientUid)
         && (
@@ -39,23 +65,48 @@ service cloud.firestore {
         );
     }
 
+    function isSupplementStructureOperationV3(data) {
+      return data != null
+        && data.keys().hasAll(['kind'])
+        && data.kind == 'structure-op-v3';
+    }
+
+    function isServerManagedSupplementStructure(data) {
+      return data != null
+        && data.keys().hasAll(['kind'])
+        && data.kind in ['structure-base-v3', 'structure-conflict-v3'];
+    }
+
+    function isIdempotentSupplementStructureRetry() {
+      return isSupplementStructureOperationV3(resource.data)
+        && isSupplementStructureOperationV3(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['updatedAt']);
+    }
+
     match /artifacts/{appId}/users/{userId} {
-      allow read, write: if isOwner(userId);
+      allow read: if isOwner(userId);
+      allow write: if ownerCanWrite(appId, userId);
 
       match /mealLibraryFoods/{foodId} {
-        allow read, write: if isOwner(userId) || trainerCanAccessMealLibrary(appId, userId);
+        allow read: if isOwner(userId) || trainerCanAccessMealLibrary(appId, userId);
+        allow write: if (isOwner(userId) || trainerCanAccessMealLibrary(appId, userId))
+          && activeSessionCanWrite(appId);
       }
 
       match /mealLibraryRecipes/{recipeId} {
-        allow read, write: if isOwner(userId) || trainerCanAccessMealLibrary(appId, userId);
+        allow read: if isOwner(userId) || trainerCanAccessMealLibrary(appId, userId);
+        allow write: if (isOwner(userId) || trainerCanAccessMealLibrary(appId, userId))
+          && activeSessionCanWrite(appId);
       }
 
       match /account/{docId} {
-        allow read, write: if isOwner(userId);
+        allow read: if isOwner(userId);
+        allow write: if ownerCanWrite(appId, userId);
       }
 
       match /private/{docId} {
-        allow read, write: if isOwner(userId);
+        allow read: if isOwner(userId);
+        allow write: if docId != 'authSession' && ownerCanWrite(appId, userId);
       }
 
       match /healthDaily/{date} {
@@ -63,28 +114,35 @@ service cloud.firestore {
         allow write: if false;
       }
 
+      match /mediaAssets/{assetId} {
+        // Internal reference registry. Only Admin SDK Cloud Functions may change it.
+        allow read, write: if false;
+      }
+
       match /trainerInvites/{inviteId} {
-        allow create: if request.auth != null
+        allow create: if activeSessionCanWrite(appId)
           && request.auth.uid == request.resource.data.trainerUid
           && request.resource.data.status == 'pending'
           && request.resource.data.keys().hasAll(['trainerUid', 'trainerClientCardId', 'status', 'createdAt']);
         allow read: if request.auth != null
           && (request.auth.uid == userId || resource.data.trainerUid == request.auth.uid);
-        allow update: if request.auth != null
+        allow update: if activeSessionCanWrite(appId)
           && request.auth.uid == userId
           && resource.data.status == 'pending'
           && request.resource.data.trainerUid == resource.data.trainerUid
           && request.resource.data.trainerClientCardId == resource.data.trainerClientCardId
           && request.resource.data.status in ['accepted', 'rejected'];
-        allow delete: if request.auth != null && request.auth.uid == userId;
+        allow delete: if ownerCanWrite(appId, userId);
       }
 
       match /linkedTrainers/{trainerUid} {
         allow read: if request.auth != null
           && (request.auth.uid == userId || request.auth.uid == trainerUid);
-        allow create, delete: if isOwner(userId);
+        allow create, delete: if ownerCanWrite(appId, userId);
         // Клиент — полный контроль; тренер из связи может только дополнять allowedCycleIds (+ метка времени).
-        allow update: if isOwner(userId)
+        allow update: if activeSessionCanWrite(appId)
+          && (
+            isOwner(userId)
           || (
             request.auth != null
             && request.auth.uid == trainerUid
@@ -99,100 +157,163 @@ service cloud.firestore {
             && request.resource.data.allowedCycleIds is list
             && resource.data.allowedCycleIds is list
             && request.resource.data.allowedCycleIds.hasAll(resource.data.allowedCycleIds)
-          );
+          )
+        );
       }
 
       match /cycles/{cycleId} {
-        allow read, write: if ownerOrCycleTrainer(appId, userId, cycleId);
+        allow read: if ownerOrCycleTrainer(appId, userId, cycleId);
+        allow write: if ownerOrCycleTrainerCanWrite(appId, userId, cycleId);
 
         match /programs/{programId} {
-          allow read, write: if ownerOrCycleTrainer(appId, userId, cycleId);
+          allow read: if ownerOrCycleTrainer(appId, userId, cycleId);
+          allow write: if ownerOrCycleTrainerCanWrite(appId, userId, cycleId);
         }
 
         match /reports/{reportId} {
-          allow read, write: if ownerOrCycleTrainer(appId, userId, cycleId);
+          allow read: if ownerOrCycleTrainer(appId, userId, cycleId);
+          allow write: if ownerOrCycleTrainerCanWrite(appId, userId, cycleId);
         }
 
         match /supplements/{docId} {
-          allow read, write: if ownerOrCycleTrainer(appId, userId, cycleId);
+          allow read: if ownerOrCycleTrainer(appId, userId, cycleId);
+          allow create: if ownerOrCycleTrainerCanWrite(appId, userId, cycleId)
+            && !isServerManagedSupplementStructure(request.resource.data);
+          allow update: if ownerOrCycleTrainerCanWrite(appId, userId, cycleId)
+            && !isServerManagedSupplementStructure(resource.data)
+            && !isServerManagedSupplementStructure(request.resource.data)
+            && (
+              (
+                !isSupplementStructureOperationV3(resource.data)
+                && !isSupplementStructureOperationV3(request.resource.data)
+              )
+              || isIdempotentSupplementStructureRetry()
+            );
+          allow delete: if ownerOrCycleTrainerCanWrite(appId, userId, cycleId)
+            && !isSupplementStructureOperationV3(resource.data)
+            && !isServerManagedSupplementStructure(resource.data);
         }
 
         match /foods/{foodId} {
-          allow read, write: if ownerOrCycleTrainer(appId, userId, cycleId);
+          allow read: if ownerOrCycleTrainer(appId, userId, cycleId);
+          allow write: if ownerOrCycleTrainerCanWrite(appId, userId, cycleId);
         }
 
         match /meals/{mealId} {
-          allow read, write: if ownerOrCycleTrainer(appId, userId, cycleId);
+          allow read: if ownerOrCycleTrainer(appId, userId, cycleId);
+          allow write: if ownerOrCycleTrainerCanWrite(appId, userId, cycleId);
         }
 
         match /recipes/{recipeId} {
-          allow read, write: if ownerOrCycleTrainer(appId, userId, cycleId);
+          allow read: if ownerOrCycleTrainer(appId, userId, cycleId);
+          allow write: if ownerOrCycleTrainerCanWrite(appId, userId, cycleId);
         }
       }
 
       match /clients/{clientId} {
         allow read: if isOwner(userId);
-        allow create, update: if isOwner(userId);
-        allow delete: if isOwner(userId)
-          || (request.auth != null && resource.data.linkedUserUid == request.auth.uid);
+        allow create, update: if ownerCanWrite(appId, userId);
+        allow delete: if activeSessionCanWrite(appId)
+          && (
+            isOwner(userId)
+            || (request.auth != null && resource.data.linkedUserUid == request.auth.uid)
+          );
 
         match /mealLibraryFoods/{foodId} {
-          allow read, write: if isOwner(userId);
+          allow read: if isOwner(userId);
+          allow write: if ownerCanWrite(appId, userId);
         }
 
         match /mealLibraryRecipes/{recipeId} {
-          allow read, write: if isOwner(userId);
+          allow read: if isOwner(userId);
+          allow write: if ownerCanWrite(appId, userId);
         }
 
         match /cycles/{cycleId} {
-          allow read, write: if isOwner(userId);
+          allow read: if isOwner(userId);
+          allow write: if ownerCanWrite(appId, userId);
 
           match /programs/{programId} {
-            allow read, write: if isOwner(userId);
+            allow read: if isOwner(userId);
+            allow write: if ownerCanWrite(appId, userId);
           }
           match /reports/{reportId} {
-            allow read, write: if isOwner(userId);
+            allow read: if isOwner(userId);
+            allow write: if ownerCanWrite(appId, userId);
           }
           match /supplements/{docId} {
-            allow read, write: if isOwner(userId);
+            allow read: if isOwner(userId);
+            allow create: if ownerCanWrite(appId, userId)
+              && !isServerManagedSupplementStructure(request.resource.data);
+            allow update: if ownerCanWrite(appId, userId)
+              && !isServerManagedSupplementStructure(resource.data)
+              && !isServerManagedSupplementStructure(request.resource.data)
+              && (
+                (
+                  !isSupplementStructureOperationV3(resource.data)
+                  && !isSupplementStructureOperationV3(request.resource.data)
+                )
+                || isIdempotentSupplementStructureRetry()
+              );
+            allow delete: if ownerCanWrite(appId, userId)
+              && !isSupplementStructureOperationV3(resource.data)
+              && !isServerManagedSupplementStructure(resource.data);
           }
           match /foods/{foodId} {
-            allow read, write: if isOwner(userId);
+            allow read: if isOwner(userId);
+            allow write: if ownerCanWrite(appId, userId);
           }
           match /meals/{mealId} {
-            allow read, write: if isOwner(userId);
+            allow read: if isOwner(userId);
+            allow write: if ownerCanWrite(appId, userId);
           }
           match /recipes/{recipeId} {
-            allow read, write: if isOwner(userId);
+            allow read: if isOwner(userId);
+            allow write: if ownerCanWrite(appId, userId);
           }
         }
 
         match /journal/{docId} {
-          allow read, write: if isOwner(userId);
+          allow read: if isOwner(userId);
+          allow write: if ownerCanWrite(appId, userId);
         }
       }
 
       match /journal/{docId} {
-        allow read, delete: if isOwner(userId)
+        allow read: if isOwner(userId)
           || (
             resource.data.cycleId is string
             && trainerCanAccessCycle(appId, userId, resource.data.cycleId)
           );
-        allow create: if isOwner(userId)
-          || (
-            request.resource.data.cycleId is string
-            && trainerCanAccessCycle(appId, userId, request.resource.data.cycleId)
+        allow delete: if activeSessionCanWrite(appId)
+          && (
+            isOwner(userId)
+            || (
+              resource.data.cycleId is string
+              && trainerCanAccessCycle(appId, userId, resource.data.cycleId)
+            )
           );
-        allow update: if isOwner(userId)
-          || (
-            resource.data.cycleId is string
-            && request.resource.data.cycleId == resource.data.cycleId
-            && trainerCanAccessCycle(appId, userId, resource.data.cycleId)
+        allow create: if activeSessionCanWrite(appId)
+          && (
+            isOwner(userId)
+            || (
+              request.resource.data.cycleId is string
+              && trainerCanAccessCycle(appId, userId, request.resource.data.cycleId)
+            )
+          );
+        allow update: if activeSessionCanWrite(appId)
+          && (
+            isOwner(userId)
+            || (
+              resource.data.cycleId is string
+              && request.resource.data.cycleId == resource.data.cycleId
+              && trainerCanAccessCycle(appId, userId, resource.data.cycleId)
+            )
           );
       }
 
       match /supportTickets/{ticketId} {
-        allow create: if isOwner(userId)
+        allow create: if ownerCanWrite(appId, userId)
           && request.resource.data.status == 'new'
           && request.resource.data.user.uid == request.auth.uid
           && request.resource.data.message is string
@@ -207,7 +328,7 @@ service cloud.firestore {
 
     match /artifacts/{appId}/publicUserCodes/{code} {
       allow read: if request.auth != null;
-      allow create: if request.auth != null
+      allow create: if activeSessionCanWrite(appId)
         && request.resource.data.uid == request.auth.uid
         && request.resource.data.keys().hasAll(['uid', 'assignedAt']);
       allow update, delete: if false;
@@ -215,19 +336,24 @@ service cloud.firestore {
 
     match /artifacts/{appId}/appleHealthImportTokens/{tokenHash} {
       allow read: if false;
-      allow create: if request.auth != null
+      allow create: if activeSessionCanWrite(appId)
         && request.resource.data.uid == request.auth.uid;
-      allow update: if request.auth != null
+      allow update: if activeSessionCanWrite(appId)
         && resource.data.uid == request.auth.uid
         && request.resource.data.uid == request.auth.uid;
-      allow delete: if request.auth != null
+      allow delete: if activeSessionCanWrite(appId)
         && resource.data.uid == request.auth.uid;
+    }
+
+    match /artifacts/{appId}/systemMigrations/{migrationId} {
+      // Migration cursors and counters are internal Cloud Functions state.
+      allow read, write: if false;
     }
 
     // Общий каталог продуктов приложения (копии при создании у пользователя/клиента).
     match /artifacts/{appId}/globalFoodCatalog/{foodId} {
       allow read: if request.auth != null;
-      allow create: if request.auth != null
+      allow create: if activeSessionCanWrite(appId)
         && request.resource.data.createdByUid == request.auth.uid
         && request.resource.data.keys().hasAll(['name', 'nameLower', 'createdByUid', 'createdAt'])
         && (
@@ -238,7 +364,7 @@ service cloud.firestore {
             && foodId == 'barcode_' + request.resource.data.barcode
           )
         );
-      allow update: if request.auth != null
+      allow update: if activeSessionCanWrite(appId)
         && resource.data.createdByUid == request.auth.uid
         && request.resource.data.createdByUid == resource.data.createdByUid
         && (
@@ -253,7 +379,7 @@ service cloud.firestore {
             && foodId == 'barcode_' + request.resource.data.barcode
           )
         );
-      allow delete: if request.auth != null
+      allow delete: if activeSessionCanWrite(appId)
         && resource.data.createdByUid == request.auth.uid;
     }
   }

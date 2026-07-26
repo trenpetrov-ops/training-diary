@@ -20,14 +20,16 @@ import {
     applyOfflineMediaSource,
     bindPendingMediaUrlsToTarget,
     discardPendingMediaDraftUrls,
+    discardPendingMediaTargetsForDocument,
     flushPendingMediaUploadQueue,
     uploadUserMediaFileOrQueueWithProgress,
-    deleteUserFirebaseStorageFileByDownloadUrl
+    releaseUserMediaReference
 } from '../script.js';
 import { openImageGallery } from '../media-picker.js';
+import { sanitizeMediaUrl } from '../utils/security.js';
 
 function normalizeReportPhotoUrl(url) {
-    return typeof url === 'string' ? url.trim() : '';
+    return sanitizeMediaUrl(url);
 }
 
 function isLocalPendingReportPhotoUrl(url) {
@@ -49,8 +51,15 @@ function cleanupReportPhotoUrl(url, options = {}) {
     if (!normalizedUrl) return;
 
     const cleanupTask = isLocalPendingReportPhotoUrl(normalizedUrl)
-        ? discardPendingMediaDraftUrls([normalizedUrl])
-        : deleteUserFirebaseStorageFileByDownloadUrl(normalizedUrl, {
+        ? discardPendingMediaDraftUrls([normalizedUrl], {
+            target: options.guardDocPath
+                ? {
+                    type: 'report-photo',
+                    docPath: options.guardDocPath
+                }
+                : null
+        })
+        : releaseUserMediaReference(normalizedUrl, {
             guardDocPath: options.guardDocPath
         });
 
@@ -92,7 +101,7 @@ const reportPhotoDisplayUrlMemoryCache = new Map();
 
 function rememberReportPhotoDisplayUrl(url, displayUrl) {
     const normalizedUrl = normalizeReportPhotoUrl(url);
-    const source = String(displayUrl || '').trim();
+    const source = sanitizeMediaUrl(displayUrl, { allowPending: false });
     if (!normalizedUrl || !source || /^about:/i.test(source)) return;
     reportPhotoDisplayUrlMemoryCache.set(normalizedUrl, source);
 }
@@ -101,13 +110,16 @@ function getReportPhotoFastDisplayUrl(url, fallback = '') {
     const normalizedUrl = normalizeReportPhotoUrl(url);
     if (!normalizedUrl) return '';
 
-    const fallbackUrl = String(fallback || '').trim();
+    const fallbackUrl = sanitizeMediaUrl(fallback, { allowPending: false });
     if (fallbackUrl && !/^about:/i.test(fallbackUrl)) return fallbackUrl;
 
     const memoryUrl = reportPhotoDisplayUrlMemoryCache.get(normalizedUrl);
     if (memoryUrl) return memoryUrl;
 
-    return getCachedMediaObjectUrlSync(normalizedUrl) || '';
+    return sanitizeMediaUrl(
+        getCachedMediaObjectUrlSync(normalizedUrl),
+        { allowPending: false }
+    );
 }
 
 function applyReportPhotoSource(img, url, options = {}) {
@@ -609,11 +621,11 @@ function createReportCard(report) {
 
     const dateBlock = createElement('button', 'report-summary-date');
     dateBlock.type = 'button';
-    dateBlock.innerHTML = `
-        <span class="report-summary-date__month">${dateParts.month}</span>
-        <span class="report-summary-date__day">${dateParts.day}</span>
-        <span class="report-summary-date__weekday">${dateParts.weekday}</span>
-    `;
+    dateBlock.append(
+        createElement('span', 'report-summary-date__month', dateParts.month),
+        createElement('span', 'report-summary-date__day', dateParts.day),
+        createElement('span', 'report-summary-date__weekday', dateParts.weekday)
+    );
 
     const card = createElement('div', 'report-summary-card');
     const weight = formatReportWeight(report);
@@ -623,14 +635,14 @@ function createReportCard(report) {
     const hiddenPhotoCount = Math.max(0, photos.length - visiblePhotos.length);
     const comment = String(report?.comment || '').trim();
 
-    card.innerHTML = `
-        <div class="report-summary-card__main">
-            <div class="report-summary-weight">
-                <span>Вес</span>
-                <strong>${weight}</strong>
-            </div>
-        </div>
-    `;
+    const cardMain = createElement('div', 'report-summary-card__main');
+    const weightBlock = createElement('div', 'report-summary-weight');
+    weightBlock.append(
+        createElement('span', null, 'Вес'),
+        createElement('strong', null, weight)
+    );
+    cardMain.append(weightBlock);
+    card.append(cardMain);
 
     if (comment) {
         const commentEl = createElement('div', 'report-summary-comment');
@@ -902,8 +914,8 @@ function setReportFormAddActionContent(button, label) {
         <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 14 14" aria-hidden="true">
             <path fill="currentColor" fill-rule="evenodd" d="M8 1a1 1 0 0 0-2 0v5H1a1 1 0 0 0 0 2h5v5a1 1 0 1 0 2 0V8h5a1 1 0 1 0 0-2H8z" clip-rule="evenodd"></path>
         </svg>
-        <span>${label}</span>
     `;
+    button.append(createElement('span', null, label));
 }
 
 function renderReportFormPage() {
@@ -1472,10 +1484,10 @@ function openReportDetailsModal(report) {
     const modal = createElement('div', 'report-details-modal');
     const header = createElement('div', 'report-details-header');
     const titleWrap = createElement('div', 'report-details-title-wrap');
-    titleWrap.innerHTML = `
-        <div class="report-details-kicker">Отчет</div>
-        <div class="report-details-title">${latestReport?.date || 'Без даты'}</div>
-    `;
+    titleWrap.append(
+        createElement('div', 'report-details-kicker', 'Отчет'),
+        createElement('div', 'report-details-title', latestReport?.date || 'Без даты')
+    );
 
     const editBtn = createElement('button', 'report-details-edit-btn');
     editBtn.type = 'button';
@@ -1503,13 +1515,16 @@ function openReportDetailsModal(report) {
     }
 
     const metricsBlock = createElement('div', 'report-details-section');
-    metricsBlock.innerHTML = '<h4>Данные</h4>';
+    metricsBlock.append(createElement('h4', null, 'Данные'));
     const metricsList = createElement('div', 'report-details-metrics');
     if (metrics.length) {
         metrics.forEach(metric => {
             if (!metric?.name && !metric?.value) return;
             const row = createElement('div', 'report-details-metric-row');
-            row.innerHTML = `<span>${metric.name || 'Параметр'}</span><strong>${metric.value || '—'}</strong>`;
+            row.append(
+                createElement('span', null, metric.name || 'Параметр'),
+                createElement('strong', null, metric.value || '—')
+            );
             metricsList.append(row);
         });
     } else {
@@ -1520,7 +1535,10 @@ function openReportDetailsModal(report) {
 
     if (comment) {
         const commentBlock = createElement('div', 'report-details-section report-details-comment');
-        commentBlock.innerHTML = `<h4>Комментарий</h4><p>${comment}</p>`;
+        commentBlock.append(
+            createElement('h4', null, 'Комментарий'),
+            createElement('p', null, comment)
+        );
         body.append(commentBlock);
     }
 
@@ -1569,13 +1587,16 @@ function renderReportDetailsPage() {
     }
 
     const metricsBlock = createElement('div', 'report-details-section');
-    metricsBlock.innerHTML = '<h4>Данные</h4>';
+    metricsBlock.append(createElement('h4', null, 'Данные'));
     const metricsList = createElement('div', 'report-details-metrics');
     if (metrics.length) {
         metrics.forEach(metric => {
             if (!metric?.name && !metric?.value) return;
             const row = createElement('div', 'report-details-metric-row');
-            row.innerHTML = `<span>${metric.name || 'Параметр'}</span><strong>${metric.value || '—'}</strong>`;
+            row.append(
+                createElement('span', null, metric.name || 'Параметр'),
+                createElement('strong', null, metric.value || '—')
+            );
             metricsList.append(row);
         });
     } else {
@@ -1586,7 +1607,10 @@ function renderReportDetailsPage() {
 
     if (comment) {
         const commentBlock = createElement('div', 'report-details-section report-details-comment');
-        commentBlock.innerHTML = `<h4>Комментарий</h4><p>${comment}</p>`;
+        commentBlock.append(
+            createElement('h4', null, 'Комментарий'),
+            createElement('p', null, comment)
+        );
         body.append(commentBlock);
     }
 
@@ -1636,8 +1660,6 @@ export function renderReportsPage() {
         scrollHost.appendChild(createElement('div', 'muted reports-empty-state', 'Выберите цикл на вкладке "Тренировки", чтобы создавать отчеты.'));
         contentContainer.append(stickyHeader, scrollHost);
         root.appendChild(contentContainer);
-        const nav = document.querySelector('.navigation');
-        if (nav) nav.style.display = 'flex';
         setupReportsTopBarBorder();
         return;
     }
@@ -1678,8 +1700,6 @@ function renderReportsPageLegacy() {
         root.appendChild(contentContainer);
 
         // Навигация остаётся видимой
-        const nav = document.querySelector('.navigation');
-        if (nav) nav.style.display = 'flex';
         return;
     }
 
@@ -2043,8 +2063,14 @@ export function openReportsSummaryModal() {
     toBtn.type = 'button';
 
     const syncLabels = () => {
-        fromBtn.innerHTML = `<span>С даты</span><strong>${fromDate}</strong>`;
-        toBtn.innerHTML = `<span>По дату</span><strong>${toDate}</strong>`;
+        fromBtn.replaceChildren(
+            createElement('span', null, 'С даты'),
+            createElement('strong', null, fromDate)
+        );
+        toBtn.replaceChildren(
+            createElement('span', null, 'По дату'),
+            createElement('strong', null, toDate)
+        );
     };
 
     const openPeriodDatePicker = (currentDate, onPick) => {
@@ -2524,7 +2550,11 @@ function showCompareMetrics(idBefore, idAfter) {
     table.style.borderCollapse = 'collapse';
 
     const header = createElement('tr');
-    header.innerHTML = `<th>Параметр</th><th>${report1.date}</th><th>${report2.date}</th>`;
+    header.append(
+        createElement('th', null, 'Параметр'),
+        createElement('th', null, report1.date),
+        createElement('th', null, report2.date)
+    );
     table.appendChild(header);
 
     const metricsSet = new Set([
@@ -2536,11 +2566,11 @@ function showCompareMetrics(idBefore, idAfter) {
         const row = createElement('tr');
         const m1 = (report1.metrics || []).find(m => m.name === name);
         const m2 = (report2.metrics || []).find(m => m.name === name);
-        row.innerHTML = `
-            <td>${name}</td>
-            <td>${m1 ? m1.value : '-'}</td>
-            <td>${m2 ? m2.value : '-'}</td>
-        `;
+        row.append(
+            createElement('td', null, name),
+            createElement('td', null, m1 ? m1.value : '-'),
+            createElement('td', null, m2 ? m2.value : '-')
+        );
         row.style.borderBottom = '1px solid #ccc';
         table.appendChild(row);
     });
@@ -3046,9 +3076,7 @@ async function saveProgressReport(reportData, reportId = null) {
             : await createReport(reportsCollection, reportData);
 
         if (reportId) {
-            void updateReport(reportsCollection, reportId, reportData).catch((error) => {
-                console.error('[reports] update queue failed:', error);
-            });
+            await updateReport(reportsCollection, reportId, reportData);
         }
 
         const currentReports = Array.isArray(state.reports) ? state.reports : [];
@@ -3096,6 +3124,7 @@ function deleteReport(reportId) {
         void deleteReportDocument(reportsCollection, reportId).catch((error) => {
             console.error('[reports] delete queue failed:', error);
         });
+        void discardPendingMediaTargetsForDocument(getReportDocumentPath(reportId));
         state.reports = (Array.isArray(state.reports) ? state.reports : [])
             .filter((report) => report?.id !== reportId);
         cleanupReportPhotoUrls(photoUrlsToCleanup, {

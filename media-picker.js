@@ -25,13 +25,14 @@ function getFileIconMarkup() {
 function makeSourceButton({ className, icon, title, text, onClick }) {
     const button = createPickerElement('button', `app-media-source ${className || ''}`.trim());
     button.type = 'button';
-    button.innerHTML = `
-        <span class="app-media-source__icon">${icon}</span>
-        <span class="app-media-source__copy">
-            <span class="app-media-source__title">${title}</span>
-            ${text ? `<span class="app-media-source__text">${text}</span>` : ''}
-        </span>
-    `;
+    const iconElement = createPickerElement('span', 'app-media-source__icon');
+    iconElement.innerHTML = icon;
+    const copy = createPickerElement('span', 'app-media-source__copy');
+    copy.append(createPickerElement('span', 'app-media-source__title', title));
+    if (text) {
+        copy.append(createPickerElement('span', 'app-media-source__text', text));
+    }
+    button.append(iconElement, copy);
     button.addEventListener('click', onClick);
     return button;
 }

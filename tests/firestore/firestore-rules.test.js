@@ -5,8 +5,8 @@ import {
     assertSucceeds,
     initializeTestEnvironment
 } from '@firebase/rules-unit-testing';
-import { doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
-import { ref, uploadBytes } from 'firebase/storage';
+import { deleteDoc, doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
+import { deleteObject, ref, uploadBytes } from 'firebase/storage';
 
 // Keep the Rules Unit Testing clients in the same isolated project as both emulators.
 // This is required for Storage Rules that read linked-trainer access from Firestore.
@@ -16,6 +16,40 @@ let testEnv;
 
 function userPath(uid, suffix = '') {
     return `artifacts/${APP_ID}/users/${uid}${suffix ? `/${suffix}` : ''}`;
+}
+
+function sessionDeviceHash(uid) {
+    return `test-device-hash-${uid}`;
+}
+
+function authenticatedUser(uid, overrides = {}) {
+    return testEnv.authenticatedContext(uid, {
+        tdSessionVersion: overrides.sessionVersion ?? 1,
+        tdSessionDeviceHash: overrides.deviceHash ?? sessionDeviceHash(uid)
+    });
+}
+
+async function seedActiveSession(uid, options = {}) {
+    const version = options.version ?? 1;
+    const deviceHash = options.deviceHash ?? sessionDeviceHash(uid);
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+        const db = context.firestore();
+        await Promise.all([
+            setDoc(doc(db, userPath(uid, 'private/authSession')), {
+                version,
+                activeDeviceHash: deviceHash,
+                activeDeviceId: `device-${uid}`
+            }),
+            setDoc(doc(
+                db,
+                `artifacts/training-diary-51f0f/users/${uid}/private/authSession`
+            ), {
+                version,
+                activeDeviceHash: deviceHash,
+                activeDeviceId: `device-${uid}`
+            })
+        ]);
+    });
 }
 
 beforeAll(async () => {
@@ -33,10 +67,51 @@ beforeAll(async () => {
 beforeEach(async () => {
     await testEnv.clearFirestore();
     await testEnv.clearStorage();
+    await Promise.all(
+        ['owner', 'client', 'trainer', 'stranger'].map((uid) => seedActiveSession(uid))
+    );
 });
 
 afterAll(async () => {
     await testEnv.cleanup();
+});
+
+describe('exclusive session write rules', () => {
+    it('allows reads but blocks writes from a revoked session version', async () => {
+        await testEnv.withSecurityRulesDisabled(async (context) => {
+            await setDoc(doc(context.firestore(), userPath('owner', 'cycles/cycle-1')), {
+                name: 'Current'
+            });
+        });
+
+        const staleDb = authenticatedUser('owner', {
+            sessionVersion: 0,
+            deviceHash: 'stale-device'
+        }).firestore();
+        const cycleRef = doc(staleDb, userPath('owner', 'cycles/cycle-1'));
+        await assertSucceeds(getDoc(cycleRef));
+        await assertFails(updateDoc(cycleRef, { name: 'Stale overwrite' }));
+    });
+
+    it('does not let an app client rewrite the server session document', async () => {
+        const ownerDb = authenticatedUser('owner').firestore();
+        await assertFails(updateDoc(
+            doc(ownerDb, userPath('owner', 'private/authSession')),
+            { version: 99 }
+        ));
+    });
+
+    it('blocks Storage uploads from a stale session token', async () => {
+        const staleStorage = authenticatedUser('owner', {
+            sessionVersion: 2,
+            deviceHash: 'old-device-hash'
+        }).storage();
+        await assertFails(uploadBytes(
+            ref(staleStorage, 'users/owner/reports/stale.png'),
+            new Uint8Array([137, 80, 78, 71]),
+            { contentType: 'image/png' }
+        ));
+    });
 });
 
 describe('cycle access rules', () => {
@@ -53,7 +128,7 @@ describe('cycle access rules', () => {
             });
         });
 
-        const trainerDb = testEnv.authenticatedContext('trainer').firestore();
+        const trainerDb = authenticatedUser('trainer').firestore();
         await assertSucceeds(getDoc(doc(trainerDb, userPath('client', 'cycles/allowed'))));
         await assertFails(getDoc(doc(trainerDb, userPath('client', 'cycles/denied'))));
     });
@@ -65,7 +140,7 @@ describe('cycle access rules', () => {
                 { name: 'Private' }
             );
         });
-        const strangerDb = testEnv.authenticatedContext('stranger').firestore();
+        const strangerDb = authenticatedUser('stranger').firestore();
         await assertFails(getDoc(doc(strangerDb, userPath('owner', 'cycles/private-cycle'))));
     });
 
@@ -82,7 +157,7 @@ describe('cycle access rules', () => {
             });
         });
 
-        const trainerDb = testEnv.authenticatedContext('trainer').firestore();
+        const trainerDb = authenticatedUser('trainer').firestore();
         await assertSucceeds(updateDoc(
             doc(trainerDb, userPath('client', 'cycles/allowed')),
             { name: 'Updated by trainer' }
@@ -96,7 +171,7 @@ describe('cycle access rules', () => {
 
 describe('support and global catalog rules', () => {
     it('allows creating a valid own ticket but not rewriting its status', async () => {
-        const ownerDb = testEnv.authenticatedContext('owner').firestore();
+        const ownerDb = authenticatedUser('owner').firestore();
         const ticketRef = doc(ownerDb, userPath('owner', 'supportTickets/ticket-1'));
         await assertSucceeds(setDoc(ticketRef, {
             status: 'new',
@@ -108,7 +183,7 @@ describe('support and global catalog rules', () => {
     });
 
     it('rejects malformed or foreign support tickets', async () => {
-        const ownerDb = testEnv.authenticatedContext('owner').firestore();
+        const ownerDb = authenticatedUser('owner').firestore();
         await assertFails(setDoc(
             doc(ownerDb, userPath('owner', 'supportTickets/short-message')),
             {
@@ -130,7 +205,7 @@ describe('support and global catalog rules', () => {
     });
 
     it('requires the deterministic document id for barcode products', async () => {
-        const ownerDb = testEnv.authenticatedContext('owner').firestore();
+        const ownerDb = authenticatedUser('owner').firestore();
         const payload = {
             name: 'Product',
             nameLower: 'product',
@@ -147,14 +222,138 @@ describe('support and global catalog rules', () => {
             payload
         ));
     });
+
+    it('keeps server migration progress hidden from app clients', async () => {
+        const migrationPath = `artifacts/${APP_ID}/systemMigrations/globalFoodSearchTokensV1`;
+        await testEnv.withSecurityRulesDisabled(async (context) => {
+            await setDoc(doc(context.firestore(), migrationPath), {
+                status: 'running',
+                scanned: 100
+            });
+        });
+
+        const ownerDb = authenticatedUser('owner').firestore();
+        await assertFails(getDoc(doc(ownerDb, migrationPath)));
+        await assertFails(setDoc(doc(ownerDb, migrationPath), {
+            status: 'completed'
+        }));
+    });
+});
+
+describe('media asset registry rules', () => {
+    it('keeps the server registry hidden and immutable for app clients', async () => {
+        await testEnv.withSecurityRulesDisabled(async (context) => {
+            await setDoc(
+                doc(context.firestore(), userPath('owner', 'mediaAssets/asset-1')),
+                {
+                    storagePath: 'users/owner/reports/photo.jpg',
+                    referenceCount: 1,
+                    status: 'active'
+                }
+            );
+        });
+
+        const ownerDb = authenticatedUser('owner').firestore();
+        const strangerDb = authenticatedUser('stranger').firestore();
+        const registryRef = doc(ownerDb, userPath('owner', 'mediaAssets/asset-1'));
+
+        await assertFails(getDoc(registryRef));
+        await assertFails(updateDoc(registryRef, { referenceCount: 0 }));
+        await assertFails(setDoc(
+            doc(ownerDb, userPath('owner', 'mediaAssets/client-created')),
+            { status: 'active', referenceCount: 99 }
+        ));
+        await assertFails(getDoc(
+            doc(strangerDb, userPath('owner', 'mediaAssets/asset-1'))
+        ));
+    });
+});
+
+describe('supplement structure operation rules', () => {
+    it('allows an immutable operation and rejects rewriting or deleting it', async () => {
+        const ownerDb = authenticatedUser('owner').firestore();
+        const operationRef = doc(
+            ownerDb,
+            userPath('owner', 'cycles/cycle-1/supplements/structure_op_test')
+        );
+        const operation = {
+            kind: 'structure-op-v3',
+            schemaVersion: 3,
+            operationId: 'test',
+            deviceId: 'phone',
+            clientUpdatedAt: 1000,
+            updatedAt: 1000,
+            changes: {
+                entities: { upserts: [], deletes: [] },
+                days: { upserts: [], deletes: [] },
+                merges: { upserts: [], deletes: [] }
+            }
+        };
+
+        await assertSucceeds(setDoc(operationRef, operation));
+        await assertSucceeds(setDoc(operationRef, {
+            ...operation,
+            updatedAt: 1100
+        }));
+        await assertFails(updateDoc(operationRef, {
+            changes: {
+                entities: {
+                    upserts: [{ id: 'changed', fields: {} }],
+                    deletes: []
+                },
+                days: { upserts: [], deletes: [] },
+                merges: { upserts: [], deletes: [] }
+            }
+        }));
+        await assertFails(deleteDoc(operationRef));
+    });
+
+    it('keeps compacted bases and open conflicts server-managed', async () => {
+        const basePath = userPath(
+            'owner',
+            'cycles/cycle-1/supplements/structure_base_v3'
+        );
+        const conflictPath = userPath(
+            'owner',
+            'cycles/cycle-1/supplements/structure_conflict_test'
+        );
+        await testEnv.withSecurityRulesDisabled(async (context) => {
+            await Promise.all([
+                setDoc(doc(context.firestore(), basePath), {
+                    kind: 'structure-base-v3',
+                    generation: 1,
+                    plan: { supplements: [], data: [], doseMerges: [] }
+                }),
+                setDoc(doc(context.firestore(), conflictPath), {
+                    kind: 'structure-conflict-v3',
+                    conflictKey: 'supplement:test:name',
+                    status: 'open'
+                })
+            ]);
+        });
+
+        const ownerDb = authenticatedUser('owner').firestore();
+        await assertFails(updateDoc(doc(ownerDb, basePath), { generation: 99 }));
+        await assertFails(deleteDoc(doc(ownerDb, conflictPath)));
+        await assertFails(setDoc(
+            doc(ownerDb, userPath(
+                'owner',
+                'cycles/cycle-1/supplements/structure_conflict_fake'
+            )),
+            {
+                kind: 'structure-conflict-v3',
+                conflictKey: 'fake'
+            }
+        ));
+    });
 });
 
 describe('storage rules', () => {
     const imageBytes = new Uint8Array([137, 80, 78, 71]);
 
     it('allows an owner but denies an unrelated user', async () => {
-        const ownerStorage = testEnv.authenticatedContext('owner').storage();
-        const strangerStorage = testEnv.authenticatedContext('stranger').storage();
+        const ownerStorage = authenticatedUser('owner').storage();
+        const strangerStorage = authenticatedUser('stranger').storage();
         await assertSucceeds(uploadBytes(
             ref(ownerStorage, 'users/owner/reports/photo.png'),
             imageBytes,
@@ -182,7 +381,7 @@ describe('storage rules', () => {
             );
         });
 
-        const trainerStorage = testEnv.authenticatedContext('trainer').storage();
+        const trainerStorage = authenticatedUser('trainer').storage();
         await assertSucceeds(uploadBytes(
             ref(trainerStorage, 'users/client/programs/exercise.png'),
             imageBytes,
@@ -212,7 +411,7 @@ describe('storage rules', () => {
             );
         });
 
-        const trainerStorage = testEnv.authenticatedContext('trainer').storage();
+        const trainerStorage = authenticatedUser('trainer').storage();
         await assertFails(uploadBytes(
             ref(trainerStorage, 'users/client/programs/denied.png'),
             imageBytes,
@@ -224,6 +423,56 @@ describe('storage rules', () => {
                     cycleId: 'cycle-2'
                 }
             }
+        ));
+    });
+
+    it('denies physical deletion to both the owner and an active trainer', async () => {
+        await testEnv.withSecurityRulesDisabled(async (context) => {
+            await setDoc(
+                doc(
+                    context.firestore(),
+                    'artifacts/training-diary-51f0f/users/client/linkedTrainers/trainer'
+                ),
+                {
+                    active: true,
+                    fullCycleAccess: false,
+                    allowedCycleIds: ['cycle-1']
+                }
+            );
+        });
+
+        const ownerStorage = authenticatedUser('client').storage();
+        const trainerStorage = authenticatedUser('trainer').storage();
+        const objectPath = 'users/client/programs/server-managed-delete.png';
+        await assertSucceeds(uploadBytes(
+            ref(ownerStorage, objectPath),
+            imageBytes,
+            {
+                contentType: 'image/png',
+                customMetadata: {
+                    uploaderUid: 'client',
+                    ownerUid: 'client',
+                    cycleId: 'cycle-1'
+                }
+            }
+        ));
+
+        await assertFails(deleteObject(ref(ownerStorage, objectPath)));
+        await assertFails(deleteObject(ref(trainerStorage, objectPath)));
+    });
+
+    it('keeps existing media immutable for app clients', async () => {
+        const ownerStorage = authenticatedUser('owner').storage();
+        const objectRef = ref(ownerStorage, 'users/owner/reports/immutable.png');
+        await assertSucceeds(uploadBytes(
+            objectRef,
+            imageBytes,
+            { contentType: 'image/png' }
+        ));
+        await assertFails(uploadBytes(
+            objectRef,
+            new Uint8Array([1, 2, 3, 4]),
+            { contentType: 'image/png' }
         ));
     });
 });

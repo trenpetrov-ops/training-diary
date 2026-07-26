@@ -63,4 +63,54 @@ describe('sync diagnostics', () => {
             title: 'Сохранение отчёта'
         });
     });
+
+    it('separates revoked-session records from the active upload queue', () => {
+        const activeSnapshot = buildSyncDiagnosticsSnapshot({
+            online: true,
+            dataRecords: [
+                { status: 'pending', lastError: '' },
+                { status: 'quarantined', lastError: '' }
+            ],
+            mediaRecords: [
+                { status: 'quarantined', lastError: 'stale-session' }
+            ]
+        });
+        const activeResult = buildBottomSyncMessages(activeSnapshot);
+
+        expect(activeSnapshot.dataPendingCount).toBe(1);
+        expect(activeSnapshot.mediaPendingCount).toBe(0);
+        expect(activeSnapshot.quarantinedCount).toBe(2);
+        expect(activeResult.messages).toEqual(['Сохраняем изменения…']);
+
+        const settledSnapshot = buildSyncDiagnosticsSnapshot({
+            online: true,
+            dataRecords: [{ status: 'quarantined', lastError: '' }],
+            mediaRecords: [{ status: 'quarantined', lastError: 'stale-session' }]
+        });
+        const result = buildBottomSyncMessages(settledSnapshot);
+
+        expect(settledSnapshot.dataPendingCount).toBe(0);
+        expect(settledSnapshot.mediaPendingCount).toBe(0);
+        expect(settledSnapshot.quarantinedCount).toBe(2);
+        expect(result.messages).toContain('Локально сохранено: 2');
+    });
+
+    it('shows an automatic retry as queued work instead of a permanent error', () => {
+        const snapshot = buildSyncDiagnosticsSnapshot({
+            online: true,
+            dataRecords: [{
+                status: 'retry-wait',
+                retryable: true,
+                nextRetryAt: Date.now() + 5_000,
+                lastError: 'network unavailable'
+            }]
+        });
+        const result = buildBottomSyncMessages(snapshot);
+
+        expect(snapshot.dataPendingCount).toBe(1);
+        expect(snapshot.dataRetryCount).toBe(1);
+        expect(snapshot.dataErrorCount).toBe(0);
+        expect(result.transient).toBe(false);
+        expect(result.messages).toContain('Повторим автоматически: 1');
+    });
 });

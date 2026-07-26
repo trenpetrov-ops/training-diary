@@ -18,49 +18,34 @@ import { requestAppChromeSync } from '../script.js';
 import { attachMonthCarouselSwipe } from '../calendar-month-carousel.js';
 import {
     clearMealBottomNavOverlayMode,
-    setMealBottomNavSuppressed,
     syncSupplementsBottomNavBadge
 } from '../nav/bottom-nav.js';
+import {
+    releaseBottomNavBlocker,
+    setBottomNavBlocker
+} from '../nav/bottom-nav-visibility-controller.js';
 import { registerSupplementPageBridge } from '../ui/supplement-page-bridge.js';
 import {
     applySupplementDoseEditsOverlay,
     applySupplementIntakeOverlay,
     diffSupplementPlanSnapshots,
     queueSupplementPlanSave,
-    resolveLatestSupplementStructurePlan,
+    resolveSupplementStructurePlan,
     setSupplementDoseTakenState,
     setSupplementIntakeStateValue
 } from '../offline/repositories/supplements-repository.js';
+import {
+    createSupplementEntityId,
+    ensureSupplementStructureV3Ids
+} from '../offline/repositories/supplements-structure-v3.js';
 import { collection, getDocs } from '../offline/firestore-ops.js';
+import { escapeHtml } from '../utils/security.js';
 
 function restoreSupplementsBottomNavForMainPage() {
     if (state.currentPage !== 'supplements' || state.supplementCalendarDetailDate) return;
 
     clearMealBottomNavOverlayMode();
-    setMealBottomNavSuppressed(false);
-
-    const nav = document.querySelector('.navigation');
-    const navFon = document.querySelector('.navigation-fon');
-
-    if (nav) {
-        nav.style.display = 'flex';
-        nav.classList.remove(
-            'navigation--suppressed',
-            'navigation--suppressed-enter',
-            'navigation--suppressed-fade-only',
-            'navigation--meal-search',
-            'navigation--meal-search-expanded'
-        );
-    }
-
-    if (navFon) {
-        navFon.style.display = '';
-        navFon.classList.remove(
-            'navigation-fon--suppressed',
-            'navigation-fon--suppressed-enter',
-            'navigation-fon--suppressed-fade-only'
-        );
-    }
+    releaseBottomNavBlocker('supplement-day-details');
 
     document.querySelectorAll('.nav-btn').forEach((btn) => btn.classList.remove('active'));
     document.getElementById('supplements-btn')?.classList.add('active');
@@ -1083,7 +1068,10 @@ export async function renderSupplementsPage() {
     // --- Заголовок ---
     const supplementViewMode = getSupplementsViewMode();
     const title = createElement('h3');
-    title.innerHTML = `План добавок: <span>${currentCycle.name}</span>`;
+    title.append(
+        document.createTextNode('План добавок: '),
+        createElement('span', null, currentCycle.name || '')
+    );
     if (supplementViewMode !== 'table') {
         contentContainer.append(title);
     }
@@ -1111,6 +1099,12 @@ export async function renderSupplementsPage() {
     root.append(contentContainer);
 
     const activePlanData = state.supplementPlan || { supplements: [], data: [] };
+    const conflicts = Array.isArray(state.supplementStructureConflicts)
+        ? state.supplementStructureConflicts
+        : [];
+    if (!isDayDetailsPage && conflicts.length > 0) {
+        contentContainer.append(createSupplementConflictNotice(conflicts));
+    }
     if (!isDayDetailsPage) {
         configureSupplementsTopBar(supplementViewMode, activePlanData);
     }
@@ -1119,14 +1113,17 @@ export async function renderSupplementsPage() {
         if (!title.isConnected) {
             contentContainer.prepend(title);
         }
-        title.innerHTML = `Добавки: <span>${formatDayAndMonth(state.supplementCalendarDetailDate)}</span>`;
+        title.append(
+            document.createTextNode('Добавки: '),
+            createElement('span', null, formatDayAndMonth(state.supplementCalendarDetailDate))
+        );
         renderSupplementCalendarDayDetailsPage(contentContainer, activePlanData, state.supplementCalendarDetailDate);
         requestSupplementChromeSync();
         return;
     }
 
     clearMealBottomNavOverlayMode();
-    setMealBottomNavSuppressed(false);
+    releaseBottomNavBlocker('supplement-day-details');
 
     if (supplementViewMode === 'calendar') {
         renderSupplementsCalendarView(contentContainer, activePlanData);
@@ -1395,6 +1392,187 @@ function setSupplementsViewMode(mode) {
     requestSupplementChromeSync();
 }
 
+function formatSupplementConflictValue(field, value) {
+    if (field === 'deleted') {
+        if (!value) return 'Оставить удалённым';
+        const name = String(value?.name || '').trim();
+        return name ? `Восстановить «${name}»` : 'Восстановить препарат';
+    }
+    if (field === 'archived') {
+        return value ? 'Да' : 'Нет';
+    }
+    if (value == null || value === '') return 'Не задано';
+    return String(value);
+}
+
+function getSupplementConflictFieldLabel(conflict) {
+    const fieldLabels = {
+        name: 'Название',
+        shortName: 'Короткое название',
+        archived: 'Статус препарата',
+        slot: 'Позиция в таблице',
+        dayOfWeek: 'День недели',
+        startDate: 'Начало объединения',
+        endDate: 'Конец объединения',
+        anchorDate: 'Основная ячейка',
+        deleted: 'Удаление препарата'
+    };
+    return fieldLabels[conflict?.field] || 'Изменённое поле';
+}
+
+function applySupplementConflictValue(plan, conflict, value) {
+    if (!plan || !conflict) return;
+    if (conflict.componentType === 'supplement') {
+        let entry = plan.supplements?.find((item) => item.id === conflict.componentId);
+        if (conflict.field === 'deleted') {
+            if (!value || entry) return;
+            entry = createSupplementMeta(
+                value.name,
+                value.shortName,
+                value.archived,
+                value.slot,
+                conflict.componentId,
+                value.aliases
+            );
+            plan.supplements = Array.isArray(plan.supplements) ? plan.supplements : [];
+            plan.supplements.push(entry);
+            (plan.data || []).forEach((day) => {
+                day.doses = day.doses || {};
+                if (!Object.prototype.hasOwnProperty.call(day.doses, entry.name)) {
+                    day.doses[entry.name] = '';
+                }
+            });
+            return;
+        }
+        if (!entry) return;
+        if (conflict.field === 'name') {
+            const previousName = entry.name;
+            const nextName = String(value || '').trim();
+            if (!nextName || nextName === previousName) return;
+            (plan.data || []).forEach((day) => {
+                if (!day?.doses || !Object.prototype.hasOwnProperty.call(day.doses, previousName)) return;
+                if (!Object.prototype.hasOwnProperty.call(day.doses, nextName)) {
+                    day.doses[nextName] = day.doses[previousName];
+                }
+                delete day.doses[previousName];
+            });
+            (plan.doseMerges || []).forEach((merge) => {
+                if (merge.supplementId === entry.id || merge.supplementName === previousName) {
+                    merge.supplementId = entry.id;
+                    merge.supplementName = nextName;
+                }
+            });
+            entry.aliases = Array.from(new Set([
+                ...(Array.isArray(entry.aliases) ? entry.aliases : []),
+                previousName
+            ].filter((alias) => alias && alias !== nextName)));
+            entry.name = nextName;
+            return;
+        }
+        entry[conflict.field] = value;
+        return;
+    }
+
+    if (conflict.componentType === 'day') {
+        const day = plan.data?.find((item) => item.date === conflict.componentId);
+        if (day) day[conflict.field] = value;
+        return;
+    }
+
+    if (conflict.componentType === 'merge') {
+        const merge = plan.doseMerges?.find((item) => item.id === conflict.componentId);
+        if (merge) merge[conflict.field] = value;
+    }
+}
+
+function createSupplementConflictNotice(conflicts) {
+    const notice = createElement('button', 'supplement-conflict-notice');
+    notice.type = 'button';
+    notice.innerHTML = `
+        <span class="supplement-conflict-notice__icon" aria-hidden="true">!</span>
+        <span class="supplement-conflict-notice__copy">
+            <strong>Нужно проверить изменения</strong>
+            <span>${conflicts.length === 1 ? 'Обнаружен 1 конфликт' : `Обнаружено конфликтов: ${conflicts.length}`}</span>
+        </span>
+        <span class="supplement-conflict-notice__arrow" aria-hidden="true">›</span>
+    `;
+    notice.addEventListener('click', () => openSupplementConflictModal(conflicts[0]));
+    return notice;
+}
+
+function openSupplementConflictModal(conflict) {
+    if (!conflict) return;
+    const backdrop = createElement('div', 'modal-backdrop supplement-conflict-backdrop');
+    const modal = createElement('div', 'modal-window supplement-conflict-modal');
+    const fieldLabel = getSupplementConflictFieldLabel(conflict);
+
+    modal.append(
+        createElement('h3', 'supplement-conflict-modal__title', 'Конфликт изменений'),
+        createElement(
+            'p',
+            'supplement-conflict-modal__description',
+            `${fieldLabel} изменено на двух устройствах. Выберите вариант, который нужно сохранить.`
+        )
+    );
+
+    const actions = createElement('div', 'supplement-conflict-modal__actions');
+    const createChoice = (label, value, modifier) => {
+        const button = createElement(
+            'button',
+            `supplement-conflict-choice ${modifier}`.trim()
+        );
+        button.type = 'button';
+        button.append(
+            createElement('span', 'supplement-conflict-choice__label', label),
+            createElement('strong', 'supplement-conflict-choice__value', formatSupplementConflictValue(conflict.field, value))
+        );
+        button.addEventListener('click', async () => {
+            if (modal.dataset.saving === '1') return;
+            modal.dataset.saving = '1';
+            actions.querySelectorAll('button').forEach((item) => {
+                item.disabled = true;
+            });
+            const previousPlan = cloneSupplementPlanHistoryEntry(state.supplementPlan);
+            const nextPlan = cloneSupplementPlanHistoryEntry(state.supplementPlan);
+            applySupplementConflictValue(nextPlan, conflict, value);
+            state.supplementStructureConflicts = (
+                Array.isArray(state.supplementStructureConflicts)
+                    ? state.supplementStructureConflicts
+                    : []
+            ).filter((item) => item.key !== conflict.key);
+            const saved = await updateSupplementPlanInFirestore(nextPlan, {
+                previousPlanOverride: previousPlan,
+                resolvedConflictKeys: [conflict.key]
+            });
+            if (!saved) {
+                state.supplementStructureConflicts.push(conflict);
+                modal.dataset.saving = '';
+                actions.querySelectorAll('button').forEach((item) => {
+                    item.disabled = false;
+                });
+                return;
+            }
+            backdrop.remove();
+            render();
+        });
+        return button;
+    };
+
+    actions.append(
+        createChoice('Текущий вариант', conflict.winnerValue, 'is-current'),
+        createChoice('Другой вариант', conflict.previousValue, 'is-alternative')
+    );
+    const cancelButton = createElement('button', 'btn btn-secondary', 'Решить позже');
+    cancelButton.type = 'button';
+    cancelButton.addEventListener('click', () => backdrop.remove());
+    modal.append(actions, cancelButton);
+    backdrop.append(modal);
+    document.body.append(backdrop);
+    backdrop.addEventListener('click', (event) => {
+        if (event.target === backdrop) backdrop.remove();
+    });
+}
+
 function getSupplementsTableRangeMode() {
     return 'two-weeks';
 }
@@ -1635,12 +1813,18 @@ export function preservePendingSupplementTableChanges(incomingPlan) {
     supplementTableSheetState.bufferedPlanBase = cloneSupplementPlanHistoryEntry(incomingPlan);
 
     let intakeState = state.supplementIntake || {};
-    getSupplementTablePendingIntakeMarks().forEach(({ dateStr, supplementName, taken }) => {
+    getSupplementTablePendingIntakeMarks().forEach(({
+        dateStr,
+        supplementName,
+        supplementId,
+        taken
+    }) => {
         intakeState = setSupplementIntakeStateValue(
             intakeState,
             dateStr,
             supplementName,
-            taken
+            taken,
+            supplementId
         );
     });
     return applySupplementIntakeOverlay(nextBase, intakeState);
@@ -3115,12 +3299,16 @@ async function loadSupplementImportSourcePlan(sourceCycle) {
         const doseDay = doseDayDoc.data() || {};
         if (doseDay.kind === 'dose-day-v2') {
             doseEdits[doseDayDoc.id] = doseDay;
-        } else if (doseDay.kind === 'structure-v2') {
+        } else if ([
+            'structure-v2',
+            'structure-op-v3',
+            'structure-base-v3'
+        ].includes(doseDay.kind)) {
             structureDocs.push({ id: doseDayDoc.id, ...doseDay });
         }
     });
-    const resolvedPlan = resolveLatestSupplementStructurePlan(sourceBasePlan, structureDocs);
-    return applySupplementDoseEditsOverlay(resolvedPlan, doseEdits);
+    const resolvedStructure = resolveSupplementStructurePlan(sourceBasePlan, structureDocs);
+    return applySupplementDoseEditsOverlay(resolvedStructure.plan, doseEdits);
 }
 
 function buildSupplementImportedPlan(sourceCycle, targetCycle, options = {}) {
@@ -3172,7 +3360,14 @@ function buildSupplementImportedPlan(sourceCycle, targetCycle, options = {}) {
     }
 
     const importedSupplements = (sourcePlan.supplements || []).map((entry) =>
-        createSupplementMeta(entry.name, entry.shortName, entry.archived, entry.slot)
+        createSupplementMeta(
+            entry.name,
+            entry.shortName,
+            entry.archived,
+            entry.slot,
+            entry.id,
+            entry.aliases
+        )
     );
     const supplementNames = importedSupplements
         .map((entry) => String(entry?.name || '').trim())
@@ -4662,7 +4857,7 @@ function syncSupplementCalendarViewportHeight(viewport, track) {
 function renderSupplementCalendarDayDetailsPage(contentContainer, planData, dateStr) {
     contentContainer.classList.add('supplements-page--day-details');
     clearMealBottomNavOverlayMode();
-    setMealBottomNavSuppressed(true);
+    setBottomNavBlocker('supplement-day-details', true);
 
     const screen = createElement('div', 'supplement-day-details-screen');
     const panel = createElement('div', 'supplement-calendar-day-panel supplement-calendar-day-panel--screen');
@@ -4680,7 +4875,7 @@ export function closeSupplementDayDetailsPage() {
     state.supplementCalendarDetailDate = null;
     setSupplementsViewMode('calendar');
     clearMealBottomNavOverlayMode();
-    setMealBottomNavSuppressed(false);
+    releaseBottomNavBlocker('supplement-day-details');
     requestSupplementChromeSync();
     render();
 }
@@ -4886,6 +5081,7 @@ function toggleSupplementDoseTaken({ dateStr, supplementName }) {
 
     const currentDose = parseSupplementDoseValue(dayRecord.doses[supplementName]);
     const nextTaken = !currentDose.taken;
+    const supplementId = getSupplementEntryByName(plan, supplementName).id;
     dayRecord.doses[supplementName] = buildSupplementDoseValue({
         dosage: currentDose.dosage,
         tablets: currentDose.tablets,
@@ -4898,11 +5094,18 @@ function toggleSupplementDoseTaken({ dateStr, supplementName }) {
         state.supplementIntake,
         dateStr,
         supplementName,
-        nextTaken
+        nextTaken,
+        supplementId
     );
     state.supplementPlan = applySupplementIntakeOverlay(plan, state.supplementIntake);
     render();
-    void setSupplementDoseTakenState(getCycleDocRef(), dateStr, supplementName, nextTaken).catch((error) => {
+    void setSupplementDoseTakenState(
+        getCycleDocRef(),
+        dateStr,
+        supplementName,
+        nextTaken,
+        supplementId
+    ).catch((error) => {
         console.error('Не удалось поставить отметку приема в очередь:', error);
         showToast('Не удалось сохранить отметку приема');
     });
@@ -5436,10 +5639,12 @@ function queueSupplementTableIntakeMark(dateStr, supplementName) {
     const date = String(dateStr || '').trim();
     const name = String(supplementName || '').trim();
     if (!date || !name) return;
+    const supplementId = getSupplementEntryByName(state.supplementPlan, name).id;
 
-    supplementTableSheetState.pendingIntakeMarks[`${date}::${name}`] = {
+    supplementTableSheetState.pendingIntakeMarks[`${date}::${supplementId || name}`] = {
         dateStr: date,
         supplementName: name,
+        supplementId,
         taken: true
     };
 }
@@ -5453,12 +5658,13 @@ function commitSupplementTablePendingIntakeMarks({ persistRemotely = true } = {}
     if (pendingMarks.length === 0) return false;
 
     let nextIntakeState = state.supplementIntake || {};
-    pendingMarks.forEach(({ dateStr, supplementName, taken }) => {
+    pendingMarks.forEach(({ dateStr, supplementName, supplementId, taken }) => {
         nextIntakeState = setSupplementIntakeStateValue(
             nextIntakeState,
             dateStr,
             supplementName,
-            taken
+            taken,
+            supplementId
         );
     });
 
@@ -5472,8 +5678,14 @@ function commitSupplementTablePendingIntakeMarks({ persistRemotely = true } = {}
     supplementTableSheetState.pendingIntakeMarks = {};
 
     if (persistRemotely) {
-        pendingMarks.forEach(({ dateStr, supplementName, taken }) => {
-            void setSupplementDoseTakenState(getCycleDocRef(), dateStr, supplementName, taken).catch((error) => {
+        pendingMarks.forEach(({ dateStr, supplementName, supplementId, taken }) => {
+            void setSupplementDoseTakenState(
+                getCycleDocRef(),
+                dateStr,
+                supplementName,
+                taken,
+                supplementId
+            ).catch((error) => {
                 console.error('Не удалось поставить отметку приема в очередь:', error);
                 showToast('Не удалось сохранить отметку приема');
             });
@@ -5542,9 +5754,11 @@ export function getSupplementPlanSnapshotSignature(planData) {
             ? planData.supplements.map((item) => {
                 if (item && typeof item === 'object' && !Array.isArray(item)) {
                     return {
+                        id: String(item.id || '').trim(),
                         name: String(item.name || '').trim(),
                         shortName: String(item.shortName || '').trim(),
-                        archived: Boolean(item.archived)
+                        archived: Boolean(item.archived),
+                        slot: normalizeSupplementSlot(item.slot)
                     };
                 }
                 return String(item || '').trim();
@@ -5565,6 +5779,8 @@ export function getSupplementPlanSnapshotSignature(planData) {
             ? planData.doseMerges
                 .filter((m) => m && typeof m === 'object')
                 .map((m) => ({
+                    id: String(m.id || '').trim(),
+                    supplementId: String(m.supplementId || '').trim(),
                     slot: Number(m.slot),
                     supplementName: String(m.supplementName || '').trim(),
                     startDate: String(m.startDate || '').trim(),
@@ -6643,11 +6859,15 @@ async function updateSupplementPlanInFirestore(newPlan, options = {}) {
                 syncSupplementPlanHistoryWithState(sanitizedPlan, state.selectedCycleId);
             }
             syncSupplementTableTopBarMenu();
-            if (Array.isArray(options.intakeUpdates) && options.intakeUpdates.length > 0) {
+            if (
+                (Array.isArray(options.intakeUpdates) && options.intakeUpdates.length > 0)
+                || (Array.isArray(options.resolvedConflictKeys) && options.resolvedConflictKeys.length > 0)
+            ) {
                 queueSupplementPlanBackgroundSave(cycleRef, sanitizedPlan, {
                     delayMs: Number.isFinite(options.delayMs) ? Math.max(0, Number(options.delayMs)) : 0,
                     errorMessage: options.errorMessage,
                     intakeUpdates: options.intakeUpdates,
+                    resolvedConflictKeys: options.resolvedConflictKeys,
                     previousPlan
                 });
             }
@@ -6666,6 +6886,7 @@ async function updateSupplementPlanInFirestore(newPlan, options = {}) {
             delayMs: Number.isFinite(options.delayMs) ? Math.max(0, Number(options.delayMs)) : 0,
             errorMessage: options.errorMessage,
             intakeUpdates: options.intakeUpdates,
+            resolvedConflictKeys: options.resolvedConflictKeys,
             previousPlan
         });
         // return true;
@@ -6806,8 +7027,8 @@ function generateCycleReportHtml(
     // -----------------------------------------------------------
 
     let contentHtml = `
-        <h1 style="color: #333; border-bottom: 3px solid #007bff; padding-bottom: 10px; font-size: 1.5em; text-align: center;">Отчет по добавкам: ${currentCycle.name}</h1>
-        <p class="pdf-date-range" style="font-size: 1em; margin-bottom: 30px; text-align: center;">Период: ${startDateString} — ${endDateString}</p>
+        <h1 style="color: #333; border-bottom: 3px solid #007bff; padding-bottom: 10px; font-size: 1.5em; text-align: center;">Отчет по добавкам: ${escapeHtml(currentCycle.name)}</h1>
+        <p class="pdf-date-range" style="font-size: 1em; margin-bottom: 30px; text-align: center;">Период: ${escapeHtml(startDateString)} — ${escapeHtml(endDateString)}</p>
     `;
 
     // БЛОК БАДОВ (КАЛЕНДАРЬ)
@@ -6820,7 +7041,8 @@ function generateCycleReportHtml(
         <html>
         <head>
             <meta charset="UTF-8">
-            <title>Отчет: ${currentCycle.name}</title>
+            <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: blob: https://firebasestorage.googleapis.com https://storage.googleapis.com https://res.cloudinary.com;">
+            <title>Отчет: ${escapeHtml(currentCycle.name)}</title>
             <style>
                 /* Стили для печати (взяты из наших предыдущих исправлений для мобильной адаптации) */
                 body {
@@ -6938,13 +7160,23 @@ function openSupplementsPdfOptionsModal(cycleId, planData) {
 
     // 2.2. СПИСОК ПРОГРАММ
     programsInCycle.forEach(program => {
-        const checkboxId = `program-checkbox-${program.id}`;
-        const programItem = createElement('div', null, `
-            <label style="display: flex; align-items: center; margin-left: 20px; margin-bottom: 5px;">
-                <input type="checkbox" class="program-select-checkbox" data-program-id="${program.id}" checked style="width: 16px; height: 16px; margin-right: 10px;">
-                ${program.name}
-            </label>
-        `);
+        const programItem = createElement('div');
+        const label = createElement('label');
+        label.style.display = 'flex';
+        label.style.alignItems = 'center';
+        label.style.marginLeft = '20px';
+        label.style.marginBottom = '5px';
+
+        const checkbox = createElement('input', 'program-select-checkbox');
+        checkbox.type = 'checkbox';
+        checkbox.checked = true;
+        checkbox.dataset.programId = String(program.id || '');
+        checkbox.style.width = '16px';
+        checkbox.style.height = '16px';
+        checkbox.style.marginRight = '10px';
+
+        label.append(checkbox, document.createTextNode(String(program.name || 'Без названия')));
+        programItem.append(label);
         programsSelectionContainer.appendChild(programItem);
     });
 
@@ -7072,7 +7304,6 @@ export function renderCycleReportPage(htmlContent) {
     root.append(contentContainer);
 
     // Важно: Отключаем навигацию, пока находимся на странице печати
-    document.querySelector('.navigation').style.display = 'none';
 }
 
 // =================================================================
@@ -7171,7 +7402,7 @@ function createJournalSummaryHtml(journalData, startDateString, endDateString) {
         html += `
             <div class="journal-record-block" style="margin-top: 20px; padding: 10px; border: 1px solid #ddd; border-radius: 5px; background-color: #f9f9f9;">
                 <h4 style="color: #007bff; margin: 0 0 10px 0; font-size: 1.1em;">
-                    Дата: ${record.date} ${record.dayOfWeek ? `(${record.dayOfWeek})` : ''} — ${record.programName || 'Без программы'}
+                    Дата: ${escapeHtml(record.date)} ${record.dayOfWeek ? `(${escapeHtml(record.dayOfWeek)})` : ''} — ${escapeHtml(record.programName || 'Без программы')}
                 </h4>
         `;
 
@@ -7189,12 +7420,12 @@ function createJournalSummaryHtml(journalData, startDateString, endDateString) {
             `;
             record.exercises.forEach((exercise, index) => {
                 const setsHtml = (exercise.sets || [])
-                    .map(set => `${set.weight || '—'}x${set.reps || '—'}`)
+                    .map(set => `${escapeHtml(set.weight || '—')}x${escapeHtml(set.reps || '—')}`)
                     .join(' / ');
 
                 html += `
                     <tr>
-                        <td style="padding: 5px; border: 1px solid #ccc; text-align: left;">${index + 1}. ${exercise.name}</td>
+                        <td style="padding: 5px; border: 1px solid #ccc; text-align: left;">${index + 1}. ${escapeHtml(exercise.name)}</td>
                         <td style="padding: 5px; border: 1px solid #ccc; text-align: center;">${setsHtml}</td>
                     </tr>
                 `;
@@ -7204,7 +7435,7 @@ function createJournalSummaryHtml(journalData, startDateString, endDateString) {
                     html += `
                         <tr>
                             <td colspan="2" style="padding: 2px 5px 5px 25px; border: 1px solid #ccc; text-align: left; background-color: #f1f1f1; font-style: italic; font-size: 0.9em;">
-                                * Комментарий: ${exercise.note}
+                                * Комментарий: ${escapeHtml(exercise.note)}
                             </td>
                         </tr>
                     `;
@@ -7221,7 +7452,7 @@ function createJournalSummaryHtml(journalData, startDateString, endDateString) {
         // Комментарий к тренировке
         if (record.comment && record.comment.trim() !== '') {
             html += `<p style="margin: 5px 0 0 0; font-weight: bold; font-size: 0.9em;">Общий комментарий:</p>`;
-            html += `<p style="margin: 0 0 5px 0; font-style: italic; color: #444; background-color: #fff; padding: 5px; border-radius: 3px;">${record.comment}</p>`;
+            html += `<p style="margin: 0 0 5px 0; font-style: italic; color: #444; background-color: #fff; padding: 5px; border-radius: 3px;">${escapeHtml(record.comment)}</p>`;
         }
 
 
@@ -7266,7 +7497,7 @@ function createSupplementsCalendarHtml(planData, filteredSupplementsData) {
 
         // Генерация заголовков для текущего чанка
         const headerHtml = chunkedNames.map(supName =>
-            `<th style="min-width: 40px; font-size: 0.9em; text-align: center;">${supName}</th>`
+            `<th style="min-width: 40px; font-size: 0.9em; text-align: center;">${escapeHtml(supName)}</th>`
         ).join('');
 
         finalHtml += `
@@ -7287,13 +7518,13 @@ function createSupplementsCalendarHtml(planData, filteredSupplementsData) {
         filteredSupplementsData.forEach(dayRecord => {
             finalHtml += `
                 <tr>
-                    <td style="font-weight: bold; background-color: #f8f8f8;">${formatDayAndMonth(dayRecord.date)}</td>
-                    <td>${dayRecord.dayOfWeek || '—'}</td>
+                    <td style="font-weight: bold; background-color: #f8f8f8;">${escapeHtml(formatDayAndMonth(dayRecord.date))}</td>
+                    <td>${escapeHtml(dayRecord.dayOfWeek || '—')}</td>
 
                     ${chunkedNames.map(supName => {
                 const rawDose = dayRecord.doses?.[supName] ?? '';
                 const doseText = formatSupplementDoseSummary(rawDose);
-                return `<td style="font-size: 0.9em;">${doseText || '—'}</td>`;
+                return `<td style="font-size: 0.9em;">${escapeHtml(doseText || '—')}</td>`;
             }).join('')}
                 </tr>
             `;
@@ -7337,8 +7568,8 @@ function createProgramsHtml(programsInCycle) {
 
         html += `
             <div class="program-block" style="margin-top: 20px; padding: 10px; border: 1px solid #ddd; border-radius: 5px; background-color: #f9f9f9; page-break-inside: avoid;">
-                <h4 style="color: #007bff; margin: 0 0 10px 0; font-size: 1.1em;">${program.name}</h4>
-                <p style="margin: 0 0 5px 0;">Комментарий: ${program.comment || '—'}</p>
+                <h4 style="color: #007bff; margin: 0 0 10px 0; font-size: 1.1em;">${escapeHtml(program.name)}</h4>
+                <p style="margin: 0 0 5px 0;">Комментарий: ${escapeHtml(program.comment || '—')}</p>
 
                 ${hasExercises ? `
                     <table class="report-program-table" style="width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 0.85em;">
@@ -7351,8 +7582,8 @@ function createProgramsHtml(programsInCycle) {
                         <tbody>
                             ${program.exercises.map(ex => `
                                 <tr>
-                                    <td style="padding: 5px; border: 1px solid #ccc; text-align: left;">${ex.name}</td>
-                                    <td style="padding: 5px; border: 1px solid #ccc; text-align: center;">${ex.sets || '—'}x${ex.reps || '—'}</td>
+                                    <td style="padding: 5px; border: 1px solid #ccc; text-align: left;">${escapeHtml(ex.name)}</td>
+                                    <td style="padding: 5px; border: 1px solid #ccc; text-align: center;">${escapeHtml(ex.sets || '—')}x${escapeHtml(ex.reps || '—')}</td>
                                 </tr>
                             `).join('')}
                         </tbody>
@@ -7381,19 +7612,36 @@ function normalizeSupplementSlot(slot) {
   return Number.isInteger(numericSlot) && numericSlot >= 0 ? numericSlot : null;
 }
 
-function createSupplementMeta(name, shortName = '', archived = false, slot = null) {
+function createSupplementMeta(
+  name,
+  shortName = '',
+  archived = false,
+  slot = null,
+  id = '',
+  aliases = []
+) {
   const cleanName = String(name || '').trim();
   const normalizedSlot = normalizeSupplementSlot(slot);
   return {
+    id: String(id || createSupplementEntityId(cleanName)),
     name: cleanName,
     shortName: normalizeSupplementShortName(shortName, cleanName),
     archived: Boolean(archived),
+    aliases: Array.from(new Set(
+      (Array.isArray(aliases) ? aliases : [])
+        .map(alias => String(alias || '').trim())
+        .filter(alias => alias && alias !== cleanName)
+    )),
     ...(normalizedSlot !== null ? { slot: normalizedSlot } : {})
   };
 }
 
 function collectSupplementEntries(planData) {
   if (!planData || !Array.isArray(planData.supplements)) return [];
+
+  const normalizedPlan = ensureSupplementStructureV3Ids(planData);
+  planData.supplements = normalizedPlan.supplements;
+  planData.doseMerges = normalizedPlan.doseMerges;
 
   const reservedSlots = new Set();
   planData.supplements.forEach(item => {
@@ -7419,9 +7667,11 @@ function collectSupplementEntries(planData) {
         const name = String(item.name || '').trim();
         if (!name) return null;
         return {
+          id: String(item.id || ''),
           name,
           shortName: normalizeSupplementShortName(item.shortName, name),
           archived: Boolean(item.archived),
+          aliases: Array.isArray(item.aliases) ? item.aliases.slice() : [],
           slot: normalizeSupplementSlot(item.slot) ?? takeNextAutoSlot(),
           planIndex
         };
@@ -7430,6 +7680,7 @@ function collectSupplementEntries(planData) {
       const name = String(item || '').trim();
       if (!name) return null;
       return {
+        id: createSupplementEntityId(),
         name,
         shortName: normalizeSupplementShortName('', name),
         archived: false,
@@ -7445,7 +7696,14 @@ function ensureSupplementEntrySlots(planData) {
   const entries = collectSupplementEntries(planData);
   planData.supplements = entries
     .sort((left, right) => left.planIndex - right.planIndex)
-    .map(entry => createSupplementMeta(entry.name, entry.shortName, entry.archived, entry.slot));
+    .map(entry => createSupplementMeta(
+      entry.name,
+      entry.shortName,
+      entry.archived,
+      entry.slot,
+      entry.id,
+      entry.aliases
+    ));
   return entries;
 }
 
@@ -7464,6 +7722,7 @@ function getSupplementNames(planData, options = {}) {
 
 function getSupplementEntryByName(planData, supplementName) {
   return getSupplementEntries(planData, { includeArchived: true }).find(entry => entry.name === supplementName) || {
+    id: '',
     name: supplementName,
     shortName: normalizeSupplementShortName('', supplementName),
     archived: false,
@@ -7630,7 +7889,14 @@ async function renameSupplement(oldName, newName) {
   const currentEntry = entries.find(entry => entry.name === oldName);
   if (!currentEntry) return;
 
-  plan.supplements[currentEntry.planIndex] = createSupplementMeta(newName, currentEntry.shortName, currentEntry.archived, currentEntry.slot);
+  plan.supplements[currentEntry.planIndex] = createSupplementMeta(
+    newName,
+    currentEntry.shortName,
+    currentEntry.archived,
+    currentEntry.slot,
+    currentEntry.id,
+    [...(currentEntry.aliases || []), oldName]
+  );
 
   (plan.data || []).forEach(day => {
     if (!day.doses) day.doses = {};
@@ -7673,7 +7939,14 @@ async function reorderSupplementColumns(dragFrom, dragTo) {
 
   plan.supplements = (Array.isArray(plan.supplements) ? plan.supplements : []).map(item => {
     const meta = item && typeof item === 'object' && !Array.isArray(item)
-      ? createSupplementMeta(item.name, item.shortName, item.archived, item.slot)
+      ? createSupplementMeta(
+          item.name,
+          item.shortName,
+          item.archived,
+          item.slot,
+          item.id,
+          item.aliases
+        )
       : createSupplementMeta(item);
 
     if (slotRemap.has(meta.slot)) {
@@ -8582,7 +8855,14 @@ function openSupplementEditModal(planIndexOrOptions, currentName = '') {
       return;
     }
 
-    plan.supplements[currentEntry.planIndex] = createSupplementMeta(nextFullName, nextShortName, false, currentEntry.slot);
+    plan.supplements[currentEntry.planIndex] = createSupplementMeta(
+      nextFullName,
+      nextShortName,
+      false,
+      currentEntry.slot,
+      currentEntry.id,
+      [...(currentEntry.aliases || []), currentEntry.name]
+    );
 
     if (nextFullName !== currentEntry.name) {
       (plan.data || []).forEach(day => {
@@ -8613,7 +8893,14 @@ async function archiveSupplementKeepHistory(planIndex, entry) {
   ensureSupplementEntrySlots(plan);
   if (!Array.isArray(plan.supplements) || !plan.supplements[planIndex]) return;
 
-  plan.supplements[planIndex] = createSupplementMeta(entry.name, entry.shortName, true, entry.slot);
+  plan.supplements[planIndex] = createSupplementMeta(
+    entry.name,
+    entry.shortName,
+    true,
+    entry.slot,
+    entry.id,
+    entry.aliases
+  );
   await updateSupplementPlanInFirestore(plan);
   showToast('Препарат убран из шапки. История сохранена.');
 }

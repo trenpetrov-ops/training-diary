@@ -69,10 +69,12 @@ function normalizeEntry(entry = {}, previous = null) {
         title: String(entry.title ?? previous?.title ?? 'Синхронизация').trim() || 'Синхронизация',
         detail: String(entry.detail ?? previous?.detail ?? '').trim(),
         error: String(entry.error ?? previous?.error ?? '').trim(),
+        retryable: Boolean(entry.retryable ?? previous?.retryable ?? false),
+        nextRetryAt: Math.max(0, Number(entry.nextRetryAt ?? previous?.nextRetryAt ?? 0) || 0),
         attempts: Math.max(0, Number(entry.attempts ?? previous?.attempts ?? 0) || 0),
         createdAt: Number(previous?.createdAt || entry.createdAt || now) || now,
         updatedAt: Number(entry.updatedAt || now) || now,
-        finishedAt: ['success', 'error', 'cancelled', 'queued'].includes(status)
+        finishedAt: ['success', 'error', 'cancelled', 'queued', 'quarantined'].includes(status)
             ? Number(entry.finishedAt || now) || now
             : 0
     };

@@ -1,0 +1,149 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+    beginSessionWriteCheck,
+    clearSessionWriteGate,
+    evaluateSessionBoundRecord,
+    getSessionWriteRecordContext,
+    isLegacySessionClaimPayload,
+    isSessionWriteSyncAllowed,
+    isVerifiedSessionApiPayload,
+    markSessionWriteGateRevoked,
+    markSessionWriteGateVerified
+} from '../../offline/session-write-gate.js';
+
+afterEach(() => {
+    clearSessionWriteGate({ removeLease: false });
+});
+
+describe('exclusive session write gate', () => {
+    it('distinguishes current verification payloads from the legacy claim response', () => {
+        expect(isVerifiedSessionApiPayload({
+            ok: true,
+            version: 5,
+            deviceHash: 'hash-phone'
+        })).toBe(true);
+        expect(isVerifiedSessionApiPayload({
+            ok: true,
+            version: 5,
+            deviceId: 'phone'
+        })).toBe(false);
+        expect(isLegacySessionClaimPayload({
+            ok: true,
+            version: 5,
+            deviceId: 'phone'
+        }, 'phone')).toBe(true);
+        expect(isLegacySessionClaimPayload({
+            ok: true,
+            version: 5,
+            deviceId: 'other-phone'
+        }, 'phone')).toBe(false);
+    });
+
+    it('holds records until the current device is verified', () => {
+        beginSessionWriteCheck({
+            ownerUid: 'owner',
+            deviceId: 'phone',
+            online: true
+        });
+
+        expect(isSessionWriteSyncAllowed('owner')).toBe(false);
+        expect(evaluateSessionBoundRecord({
+            ownerUid: 'owner',
+            originDeviceHash: 'hash-phone',
+            sessionVersion: 1
+        })).toMatchObject({
+            allowed: false,
+            action: 'hold'
+        });
+    });
+
+    it('allows only records from the verified session version and device', () => {
+        markSessionWriteGateVerified({
+            ownerUid: 'owner',
+            deviceId: 'phone',
+            deviceHash: 'hash-phone',
+            sessionVersion: 4
+        });
+        const context = getSessionWriteRecordContext('owner');
+
+        expect(evaluateSessionBoundRecord({
+            ownerUid: 'owner',
+            originDeviceHash: context.originDeviceHash,
+            sessionVersion: context.sessionVersion
+        })).toMatchObject({
+            allowed: true,
+            action: 'send'
+        });
+        expect(evaluateSessionBoundRecord({
+            ownerUid: 'owner',
+            originDeviceHash: 'hash-old-phone',
+            sessionVersion: 3
+        })).toMatchObject({
+            allowed: false,
+            action: 'quarantine'
+        });
+    });
+
+    it('quarantines records created before a device session was verified', () => {
+        markSessionWriteGateVerified({
+            ownerUid: 'owner',
+            deviceId: 'phone',
+            deviceHash: 'hash-phone',
+            sessionVersion: 4
+        });
+
+        expect(evaluateSessionBoundRecord({
+            key: 'owner::session:v0:browser::meal',
+            ownerUid: 'owner',
+            originDeviceId: 'browser',
+            originSessionStatus: 'checking',
+            originDeviceHash: '',
+            sessionVersion: 0
+        })).toMatchObject({
+            allowed: false,
+            action: 'quarantine',
+            reason: 'unverified-session-metadata'
+        });
+    });
+
+    it('keeps genuinely old queue records eligible for explicit migration', () => {
+        markSessionWriteGateVerified({
+            ownerUid: 'owner',
+            deviceId: 'phone',
+            deviceHash: 'hash-phone',
+            sessionVersion: 4
+        });
+
+        expect(evaluateSessionBoundRecord({
+            key: 'owner::meal',
+            ownerUid: 'owner'
+        })).toMatchObject({
+            allowed: false,
+            action: 'legacy',
+            reason: 'legacy-session-metadata'
+        });
+    });
+
+    it('quarantines all records after the session is revoked', () => {
+        markSessionWriteGateVerified({
+            ownerUid: 'owner',
+            deviceId: 'phone',
+            deviceHash: 'hash-phone',
+            sessionVersion: 4
+        });
+        markSessionWriteGateRevoked({
+            ownerUid: 'owner',
+            deviceId: 'phone',
+            reason: 'stale-session'
+        });
+
+        expect(evaluateSessionBoundRecord({
+            ownerUid: 'owner',
+            originDeviceHash: 'hash-phone',
+            sessionVersion: 4
+        })).toMatchObject({
+            allowed: false,
+            action: 'quarantine'
+        });
+    });
+});

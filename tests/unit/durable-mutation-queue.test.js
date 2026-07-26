@@ -154,7 +154,10 @@ describe('durable mutation queue', () => {
 
         expect(firstFlush.failed).toBe(1);
         expect(failedItems).toHaveLength(1);
-        expect(failedItems[0].status).toBe('error');
+        expect(failedItems[0].status).toBe('retry-wait');
+        expect(failedItems[0].retryable).toBe(true);
+        expect(failedItems[0].retryAttempt).toBe(1);
+        expect(failedItems[0].nextRetryAt).toBeGreaterThan(Date.now());
         expect(failedItems[0].lastError).toContain('network unavailable');
 
         const retry = await queue.retryDurableFirestoreMutation(queued.key);
@@ -162,5 +165,185 @@ describe('durable mutation queue', () => {
 
         expect(retry.ok).toBe(true);
         expect(pendingItems).toHaveLength(0);
+    });
+
+    it('uses the requested retry ladder and caps it at fifteen minutes', () => {
+        expect(queue.getDurableMutationRetryDelayMs(1, () => 0.5)).toBe(5_000);
+        expect(queue.getDurableMutationRetryDelayMs(2, () => 0.5)).toBe(15_000);
+        expect(queue.getDurableMutationRetryDelayMs(3, () => 0.5)).toBe(30_000);
+        expect(queue.getDurableMutationRetryDelayMs(4, () => 0.5)).toBe(60_000);
+        expect(queue.getDurableMutationRetryDelayMs(5, () => 0.5)).toBe(300_000);
+        expect(queue.getDurableMutationRetryDelayMs(6, () => 0.5)).toBe(900_000);
+        expect(queue.getDurableMutationRetryDelayMs(20, () => 0.5)).toBe(900_000);
+    });
+
+    it('does not automatically retry a permanent Firestore error', async () => {
+        const firestore = { id: 'test-db' };
+        const ownerUid = `owner-permanent-${Date.now()}`;
+        const error = new Error('Missing or insufficient permissions');
+        error.code = 'permission-denied';
+        firestoreMocks.updateDoc.mockRejectedValueOnce(error);
+
+        await queue.scheduleDurableFirestoreMutation({
+            key: 'reports:permanent',
+            firestore,
+            ownerUid,
+            operation: 'update',
+            path: `artifacts/app/users/${ownerUid}/reports/report-1`,
+            data: { weight: 101 },
+            delayMs: 60_000
+        });
+        await queue.flushDurableFirestoreMutations({ firestore, ownerUid });
+
+        const failedItems = await queue.listPendingDurableFirestoreMutations({ ownerUid });
+        const replay = await queue.replayDurableFirestoreMutations({
+            firestore,
+            ownerUid,
+            retryNow: true
+        });
+
+        expect(failedItems).toHaveLength(1);
+        expect(failedItems[0]).toMatchObject({
+            status: 'error',
+            retryable: false,
+            nextRetryAt: 0,
+            lastErrorCode: 'permission-denied'
+        });
+        expect(replay.blocked).toBe(1);
+        expect(firestoreMocks.updateDoc).toHaveBeenCalledOnce();
+    });
+
+    it('retries a temporary failure when the queue is woken after reconnect', async () => {
+        const firestore = { id: 'test-db' };
+        const ownerUid = `owner-auto-retry-${Date.now()}`;
+        firestoreMocks.updateDoc.mockRejectedValueOnce(new Error('network unavailable'));
+
+        await queue.scheduleDurableFirestoreMutation({
+            key: 'reports:auto-retry',
+            firestore,
+            ownerUid,
+            operation: 'update',
+            path: `artifacts/app/users/${ownerUid}/reports/report-1`,
+            data: { weight: 102 },
+            delayMs: 60_000
+        });
+        await queue.flushDurableFirestoreMutations({ firestore, ownerUid });
+
+        const replay = await queue.replayDurableFirestoreMutations({
+            firestore,
+            ownerUid,
+            retryNow: true
+        });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        const pendingItems = await queue.listPendingDurableFirestoreMutations({ ownerUid });
+        expect(replay.immediate).toBe(1);
+        expect(firestoreMocks.updateDoc).toHaveBeenCalledTimes(2);
+        expect(pendingItems).toHaveLength(0);
+    });
+
+    it('resets retry backoff when the user saves a newer revision', async () => {
+        const firestore = { id: 'test-db' };
+        const ownerUid = `owner-new-revision-${Date.now()}`;
+        const path = `artifacts/app/users/${ownerUid}/reports/report-1`;
+        firestoreMocks.updateDoc.mockRejectedValueOnce(new Error('network unavailable'));
+
+        await queue.scheduleDurableFirestoreMutation({
+            key: 'reports:new-revision',
+            firestore,
+            ownerUid,
+            operation: 'update',
+            path,
+            data: { weight: 100 },
+            delayMs: 60_000
+        });
+        await queue.flushDurableFirestoreMutations({ firestore, ownerUid });
+
+        await queue.scheduleDurableFirestoreMutation({
+            key: 'reports:new-revision',
+            firestore,
+            ownerUid,
+            operation: 'update',
+            path,
+            data: { weight: 103 },
+            delayMs: 60_000
+        });
+        const pendingItems = await queue.listPendingDurableFirestoreMutations({ ownerUid });
+
+        expect(pendingItems).toHaveLength(1);
+        expect(pendingItems[0]).toMatchObject({
+            status: 'pending',
+            retryAttempt: 0,
+            nextRetryAt: 0,
+            lastError: ''
+        });
+
+        await queue.flushDurableFirestoreMutations({ firestore, ownerUid });
+        expect(firestoreMocks.updateDoc.mock.calls.at(-1)[1]).toMatchObject({ weight: 103 });
+    });
+
+    it('runs the first automatic retry without a restart or manual action', async () => {
+        vi.useFakeTimers({
+            toFake: ['setTimeout', 'clearTimeout', 'Date']
+        });
+        try {
+            const firestore = { id: 'test-db' };
+            const ownerUid = 'owner-timer-retry';
+            firestoreMocks.updateDoc.mockRejectedValueOnce(new Error('network unavailable'));
+
+            await queue.scheduleDurableFirestoreMutation({
+                key: 'reports:timer-retry',
+                firestore,
+                ownerUid,
+                operation: 'update',
+                path: `artifacts/app/users/${ownerUid}/reports/report-1`,
+                data: { weight: 104 },
+                delayMs: 60_000
+            });
+            await queue.flushDurableFirestoreMutations({ firestore, ownerUid });
+            expect(firestoreMocks.updateDoc).toHaveBeenCalledOnce();
+
+            await vi.advanceTimersByTimeAsync(6_000);
+            for (let index = 0; index < 5; index += 1) {
+                await new Promise((resolve) => setImmediate(resolve));
+            }
+
+            const pendingItems = await queue.listPendingDurableFirestoreMutations({ ownerUid });
+            expect(firestoreMocks.updateDoc).toHaveBeenCalledTimes(2);
+            expect(pendingItems).toHaveLength(0);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('exposes a document dependency until its durable write is committed', async () => {
+        const firestore = { id: 'test-db' };
+        const ownerUid = `owner-dependency-${Date.now()}`;
+        const path = `artifacts/app/users/${ownerUid}/reports/report-1`;
+
+        await queue.scheduleDurableFirestoreMutation({
+            key: 'reports:dependency',
+            firestore,
+            ownerUid,
+            operation: 'set',
+            path,
+            data: { photos: ['local-media://photo-1'] },
+            delayMs: 60_000
+        });
+
+        const dependency = await queue.getDurableMutationDependencyForPath(path, { ownerUid });
+        const pendingState = await queue.getDurableMutationDependencyState(dependency, {
+            path,
+            ownerUid
+        });
+        expect(dependency).toMatchObject({ path });
+        expect(pendingState.state).toBe('pending');
+
+        await queue.flushDurableFirestoreMutations({ firestore, ownerUid });
+        const settledState = await queue.getDurableMutationDependencyState(dependency, {
+            path,
+            ownerUid
+        });
+        expect(settledState.state).toBe('settled');
     });
 });
