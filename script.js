@@ -24,6 +24,10 @@ import {
     sanitizeNavigationUrl,
     toCssUrl
 } from './utils/security.js';
+import {
+    configureProfilePage,
+    renderProfilePage as renderProfilePageContent
+} from './pages/profile.js';
 
 let mealPageModule = null;
 let mealPageModulePromise = null;
@@ -31,7 +35,6 @@ let reportsPageModule = null;
 let reportsPageModulePromise = null;
 let supplementPageModule = null;
 let supplementPageModulePromise = null;
-let profilePageModulePromise = null;
 let syncHistoryPageModulePromise = null;
 let supportPageModulePromise = null;
 let accountSecurityPageModulePromise = null;
@@ -191,10 +194,31 @@ function closeSupplementDayDetailsPage() {
 }
 
 function renderProfilePage() {
-    if (!profilePageModulePromise) {
-        profilePageModulePromise = import('./pages/profile.js');
-    }
-    return renderLazyPage(() => profilePageModulePromise, 'renderProfilePage', 'profile');
+    configureProfilePage({
+        createElement,
+        showToast,
+        render,
+        openConfirmModal,
+        isOfflineModeActive,
+        createAppleHealthImportToken,
+        getAppleHealthImportSettings,
+        saveCabinetUserProfile,
+        refreshUserProfileFromServer,
+        buildPublicCodeVisualElement,
+        copyTextToClipboard,
+        fetchPendingTrainerInvites,
+        acceptTrainerInviteClient,
+        rejectTrainerInviteClient,
+        fetchLinkedTrainersForClient,
+        disconnectLinkedTrainerClient,
+        fetchOwnCyclesForClientAccess,
+        saveLinkedTrainerCycleAccess
+    });
+    return renderLazyPage(
+        () => Promise.resolve({ renderProfilePage: renderProfilePageContent }),
+        'renderProfilePage',
+        'profile'
+    );
 }
 
 function renderSyncHistoryPage() {

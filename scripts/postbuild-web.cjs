@@ -29,6 +29,17 @@ function walkFiles(dirPath, bucket = []) {
   return bucket;
 }
 
+const standaloneProfileChunks = walkFiles(path.join(outDir, 'assets'))
+  .filter((filePath) => /^profile-[^/\\]+\.js$/i.test(path.basename(filePath)));
+
+if (standaloneProfileChunks.length) {
+  throw new Error(
+    `Standalone profile chunk is not allowed: ${standaloneProfileChunks
+      .map((filePath) => path.basename(filePath))
+      .join(', ')}`
+  );
+}
+
 for (const dirName of copyDirs) {
   const src = path.join(root, dirName);
   const dest = path.join(outDir, dirName);

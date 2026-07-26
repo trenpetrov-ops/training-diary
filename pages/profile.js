@@ -1,23 +1,44 @@
-import {
-    createElement,
-    showToast,
-    render,
-    openConfirmModal,
-    isOfflineModeActive,
-    createAppleHealthImportToken,
-    getAppleHealthImportSettings,
-    saveCabinetUserProfile,
-    refreshUserProfileFromServer,
-    buildPublicCodeVisualElement,
-    copyTextToClipboard,
-    fetchPendingTrainerInvites,
-    acceptTrainerInviteClient,
-    rejectTrainerInviteClient,
-    fetchLinkedTrainersForClient,
-    disconnectLinkedTrainerClient,
-    fetchOwnCyclesForClientAccess,
-    saveLinkedTrainerCycleAccess
-} from '../script.js';
+let createElement;
+let showToast;
+let render;
+let openConfirmModal;
+let isOfflineModeActive;
+let createAppleHealthImportToken;
+let getAppleHealthImportSettings;
+let saveCabinetUserProfile;
+let refreshUserProfileFromServer;
+let buildPublicCodeVisualElement;
+let copyTextToClipboard;
+let fetchPendingTrainerInvites;
+let acceptTrainerInviteClient;
+let rejectTrainerInviteClient;
+let fetchLinkedTrainersForClient;
+let disconnectLinkedTrainerClient;
+let fetchOwnCyclesForClientAccess;
+let saveLinkedTrainerCycleAccess;
+
+export function configureProfilePage(api = {}) {
+    ({
+        createElement,
+        showToast,
+        render,
+        openConfirmModal,
+        isOfflineModeActive,
+        createAppleHealthImportToken,
+        getAppleHealthImportSettings,
+        saveCabinetUserProfile,
+        refreshUserProfileFromServer,
+        buildPublicCodeVisualElement,
+        copyTextToClipboard,
+        fetchPendingTrainerInvites,
+        acceptTrainerInviteClient,
+        rejectTrainerInviteClient,
+        fetchLinkedTrainersForClient,
+        disconnectLinkedTrainerClient,
+        fetchOwnCyclesForClientAccess,
+        saveLinkedTrainerCycleAccess
+    } = api);
+}
 
 const APPLE_HEALTH_ONLINE_ONLY_MESSAGE = 'Apple Health доступен только онлайн. Подключитесь к интернету и повторите.';
 const TRAINER_LINK_ONLINE_ONLY_MESSAGE = 'Связь клиент-тренер доступна только онлайн. Подключитесь к интернету и повторите.';
@@ -239,6 +260,10 @@ async function openTrainerAccessModal(trainer) {
 }
 
 export function renderProfilePage() {
+    if (typeof createElement !== 'function' || typeof render !== 'function') {
+        throw new Error('Profile page API is not configured');
+    }
+
     const state = window.state;
     const root = document.getElementById('root');
     const wrap = createElement('div', 'profile-cabinet-page');
