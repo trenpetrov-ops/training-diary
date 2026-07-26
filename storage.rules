@@ -80,7 +80,9 @@ service firebase.storage {
     match /users/{userId}/{allPaths=**} {
       allow read: if isOwner(userId) || trainerCanReadStoredMedia(userId);
 
-      allow create: if hasActiveWriteSession()
+      allow write: if resource == null
+        && request.resource != null
+        && hasActiveWriteSession()
         && (isOwner(userId) || trainerCanWriteRequestedMedia(userId))
         && request.resource.size <= 31457280
         && (
@@ -88,8 +90,8 @@ service firebase.storage {
           || request.resource.contentType.matches('video/.*')
         );
 
-      // Media objects are immutable. Clients remove document references only;
-      // the Admin SDK cleanup job is the sole physical delete authority.
+      // Clients may create a unique object once. Only the Admin SDK cleanup
+      // service can replace or physically remove an existing object.
       allow update, delete: if false;
     }
 
