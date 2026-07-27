@@ -17,9 +17,6 @@ jobs:
         with:
           node-version: 20
           cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            functions/package-lock.json
 
       - name: Setup Java 21 for Firebase Emulator
         uses: actions/setup-java@v4
@@ -34,26 +31,15 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-firebase-emulators-${{ hashFiles('package-lock.json') }}
 
       - name: Install dependencies
-        run: |
-          npm ci
-          npm ci --prefix functions
+        run: npm ci
 
       - name: Run unit and Firestore Rules tests
         run: |
           npm run test:unit
           npm run test:rules
 
-      - name: Cache Playwright WebKit
-        uses: actions/cache@v4
-        with:
-          path: ~/Library/Caches/ms-playwright
-          key: ${{ runner.os }}-${{ runner.arch }}-playwright-webkit-${{ hashFiles('package-lock.json') }}
-
-      - name: Install Playwright WebKit
-        run: npx playwright install webkit
-
-      - name: Run 39 critical mobile scenarios
-        run: npm run test:e2e
+      - name: Build web app
+        run: npm run build
 
       - name: Add iOS platform if missing
         run: |
