@@ -100,7 +100,10 @@ function scheduleBottomNavStatusRotation(messageCount) {
     }, BOTTOM_NAV_STATUS_INTERVAL_MS);
 }
 
-function renderBottomNavStatusLine({ restartRotation = false } = {}) {
+function renderBottomNavStatusLine({
+    restartRotation = false,
+    animateChange = true
+} = {}) {
     const note = ensureBottomNavTrialCountdownNote();
     if (!note) return;
 
@@ -122,9 +125,11 @@ function renderBottomNavStatusLine({ restartRotation = false } = {}) {
     if (nextText !== bottomNavRenderedText) {
         bottomNavRenderedText = nextText;
         note.classList.remove('navigation-status-line--changed');
-        void note.offsetWidth;
         note.textContent = nextText;
-        note.classList.add('navigation-status-line--changed');
+        if (animateChange) {
+            void note.offsetWidth;
+            note.classList.add('navigation-status-line--changed');
+        }
     }
     note.hidden = !nextText || !isBottomNavigationVisible();
 
@@ -135,7 +140,10 @@ function renderBottomNavStatusLine({ restartRotation = false } = {}) {
 
 export function syncBottomNavTrialCountdown(text = '') {
     bottomNavTrialText = String(text || '').trim();
-    renderBottomNavStatusLine({ restartRotation: !bottomNavStatusTimer });
+    renderBottomNavStatusLine({
+        restartRotation: !bottomNavStatusTimer,
+        animateChange: false
+    });
 }
 
 export function syncBottomNavSyncDiagnostics(snapshot = null) {

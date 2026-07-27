@@ -212,6 +212,14 @@ function getMutationChangeSummary(record = {}) {
         path: record.path,
         operation: record.operation,
         data: record.data == null ? null : decodeFirestoreValue(record.data),
+        actions: Array.isArray(record.actions)
+            ? record.actions.map((action) => ({
+                operation: action?.operation,
+                path: action?.path,
+                data: action?.data == null ? null : decodeFirestoreValue(action.data),
+                merge: action?.merge === true
+            }))
+            : [],
         changeContext: record.changeContext || null,
         baseSnapshot: {
             captured: record.baseSnapshot?.captured === true,
@@ -1109,6 +1117,7 @@ export async function scheduleDurableFirestoreBatch(options = {}) {
         operation: 'batch',
         path: actions[0].path,
         actions,
+        changeContext: normalizeMutationChangeContext(options.changeContext),
         createdAt: Date.now(),
         mutationAt: getSessionAdjustedNow(),
         clockTrusted: sessionContext.clockTrusted === true,

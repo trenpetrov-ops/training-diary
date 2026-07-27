@@ -21138,6 +21138,7 @@ html.program-reorder-lock #root {
     width: 100%;
 }
 .meal-monthly-summary-footer {
+    position: relative;
     background: #fff;
     border: 0.5px solid #d8dde6;
     border-radius: 10px;
@@ -21147,10 +21148,199 @@ html.program-reorder-lock #root {
     flex-direction: column;
     gap: 15px;
 }
+.meal-monthly-summary-footer.is-filter-open {
+    z-index: 24;
+}
+.meal-monthly-summary-footer-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+}
 .meal-monthly-summary-footer-title {
-    font-size: 16px;
-    font-weight: 700;
-    color: #111827;
+    min-width: 0;
+    min-height: 38px;
+    padding: 0 10px 0 8px;
+    border: 1px solid #e2e7ed;
+    border-radius: 12px;
+    background: #f4f6f8;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 7px;
+    font: inherit;
+    font-size: 14px;
+    line-height: 1;
+    font-weight: 650;
+    color: #303944;
+    white-space: nowrap;
+    transition: transform 0.12s ease, background-color 0.12s ease, border-color 0.12s ease;
+    position: relative;
+    z-index: 27;
+}
+.meal-monthly-summary-footer-title:active,
+.meal-monthly-summary-footer-range-btn:active,
+.meal-monthly-summary-footer-filter-option:active,
+.meal-summary-range-picker-nav-btn:active,
+.meal-summary-range-picker-close:active,
+.meal-summary-range-picker-day:active {
+    transform: scale(0.97);
+}
+.meal-monthly-summary-footer.is-filter-open .meal-monthly-summary-footer-title {
+    background: #e9f3fe;
+    border-color: #b9d8f7;
+}
+.meal-monthly-summary-footer-title-icon,
+.meal-monthly-summary-footer-filter-option-icon {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #3e8ce1;
+}
+.meal-monthly-summary-footer-title-icon {
+    width: 25px;
+    height: 25px;
+    border-radius: 8px;
+    background: #e4f1ff;
+}
+.meal-monthly-summary-footer-title-icon svg,
+.meal-monthly-summary-footer-filter-option-icon svg {
+    display: block;
+}
+.meal-monthly-summary-footer-title-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.meal-monthly-summary-footer-title-chevron {
+    flex: 0 0 auto;
+    color: #7b8794;
+    transition: transform 0.16s ease;
+}
+.meal-monthly-summary-footer.is-filter-open .meal-monthly-summary-footer-title-chevron {
+    transform: rotate(180deg);
+}
+.meal-monthly-summary-footer-range-btn {
+    min-width: 0;
+    min-height: 38px;
+    padding: 0 9px 0 11px;
+    border: 1px solid #d8e5f2;
+    border-radius: 12px;
+    background: #f7fbff;
+    color: #3e8ce1;
+    display: none;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 7px;
+    font: inherit;
+    font-size: 12px;
+    line-height: 1;
+    font-weight: 600;
+    white-space: nowrap;
+    transition: transform 0.12s ease, background-color 0.12s ease;
+}
+.meal-monthly-summary-footer-range-btn.is-visible {
+    display: inline-flex;
+}
+.meal-monthly-summary-footer-range-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.meal-monthly-summary-footer-filter-backdrop {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 25;
+    padding: 0;
+    border: none;
+    background: transparent;
+}
+.meal-monthly-summary-footer.is-filter-open .meal-monthly-summary-footer-filter-backdrop {
+    display: block;
+}
+.meal-monthly-summary-footer-filter-menu {
+    position: absolute;
+    left: 14px;
+    top: 60px;
+    z-index: 28;
+    width: min(214px, calc(100% - 28px));
+    padding: 5px;
+    border: 1px solid #dce3eb;
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.98);
+    box-shadow: 0 14px 34px rgba(23, 42, 62, 0.16);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transform: translateY(-5px) scale(0.98);
+    transform-origin: top left;
+    transition: opacity 0.14s ease, transform 0.14s ease, visibility 0.14s ease;
+}
+.meal-monthly-summary-footer.is-filter-open .meal-monthly-summary-footer-filter-menu {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: translateY(0) scale(1);
+}
+.meal-monthly-summary-footer-filter-option {
+    width: 100%;
+    min-height: 42px;
+    padding: 0 9px;
+    border: none;
+    border-radius: 10px;
+    background: transparent;
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr) 18px;
+    align-items: center;
+    gap: 7px;
+    color: #3f4853;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 550;
+    text-align: left;
+    transition: transform 0.11s ease, background-color 0.11s ease;
+}
+.meal-monthly-summary-footer-filter-option.is-selected {
+    background: #edf5fe;
+    color: #236faf;
+    font-weight: 650;
+}
+.meal-monthly-summary-footer-filter-option-check {
+    color: #3e8ce1;
+    opacity: 0;
+}
+.meal-monthly-summary-footer-filter-option.is-selected .meal-monthly-summary-footer-filter-option-check {
+    opacity: 1;
+}
+.meal-monthly-summary-footer-stats {
+    display: flex;
+    flex-direction: column;
+    gap: 15px;
+    transition: opacity 0.15s ease;
+}
+.meal-monthly-summary-footer.is-loading .meal-monthly-summary-footer-stats {
+    opacity: 0.48;
+}
+.meal-monthly-summary-footer-range-prompt {
+    min-height: 86px;
+    border: 1px dashed #d6dee8;
+    border-radius: 12px;
+    background: #f8fafc;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 14px;
+    color: #7b8794;
+    font-size: 13px;
+    line-height: 1.35;
+    text-align: center;
+}
+.meal-monthly-summary-footer-range-prompt--error {
+    color: #a54b45;
+    background: #fff8f7;
+    border-color: #ead1ce;
 }
 .meal-monthly-summary-footer-head, .meal-monthly-summary-footer-row {
     display: grid;
@@ -21186,6 +21376,167 @@ html.program-reorder-lock #root {
     font-size: 11px;
     line-height: 1.1;
     color: #7b8794;
+}
+.meal-summary-range-picker-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 1004;
+    padding: max(18px, env(safe-area-inset-top)) 14px max(18px, env(safe-area-inset-bottom));
+    background: rgba(18, 27, 39, 0.28);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    transition: opacity 0.18s ease;
+}
+.meal-summary-range-picker-overlay.open {
+    opacity: 1;
+}
+.meal-summary-range-picker {
+    width: min(100%, 382px);
+    padding: 16px 14px 14px;
+    border: 1px solid rgba(214, 222, 232, 0.96);
+    border-radius: 20px;
+    background: #fff;
+    box-shadow: 0 20px 46px rgba(13, 29, 46, 0.2);
+    transform: translateY(10px) scale(0.985);
+    transition: transform 0.18s cubic-bezier(.22, 1, .36, 1);
+}
+.meal-summary-range-picker-overlay.open .meal-summary-range-picker {
+    transform: translateY(0) scale(1);
+}
+.meal-summary-range-picker-head {
+    min-height: 44px;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+}
+.meal-summary-range-picker-heading {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.meal-summary-range-picker-heading strong {
+    color: #17202b;
+    font-size: 17px;
+    line-height: 1.15;
+}
+.meal-summary-range-picker-heading span {
+    color: #7b8794;
+    font-size: 12px;
+    line-height: 1.3;
+}
+.meal-summary-range-picker-close,
+.meal-summary-range-picker-nav-btn {
+    flex: 0 0 auto;
+    border: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #4f5965;
+    transition: transform 0.11s ease, background-color 0.11s ease;
+}
+.meal-summary-range-picker-close {
+    width: 34px;
+    height: 34px;
+    border-radius: 11px;
+    background: #f1f3f6;
+}
+.meal-summary-range-picker-month-nav {
+    min-height: 44px;
+    margin-top: 9px;
+    display: grid;
+    grid-template-columns: 38px minmax(0, 1fr) 38px;
+    align-items: center;
+    gap: 8px;
+}
+.meal-summary-range-picker-nav-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 12px;
+    background: #f4f7fa;
+}
+.meal-summary-range-picker-month-label {
+    color: #1f2a36;
+    font-size: 15px;
+    font-weight: 700;
+    text-align: center;
+}
+.meal-summary-range-picker-weekdays,
+.meal-summary-range-picker-grid {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+}
+.meal-summary-range-picker-weekdays {
+    margin-top: 5px;
+    padding: 0 2px;
+}
+.meal-summary-range-picker-weekdays span {
+    min-height: 28px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #9aa3ae;
+    font-size: 11px;
+    font-weight: 650;
+}
+.meal-summary-range-picker-grid {
+    row-gap: 4px;
+    padding: 0 2px;
+}
+.meal-summary-range-picker-day-spacer,
+.meal-summary-range-picker-day {
+    min-width: 0;
+    height: 38px;
+}
+.meal-summary-range-picker-day {
+    position: relative;
+    border: none;
+    border-radius: 12px;
+    background: transparent;
+    color: #303944;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 550;
+    font-variant-numeric: tabular-nums;
+    transition: transform 0.1s ease, background-color 0.12s ease, color 0.12s ease;
+}
+.meal-summary-range-picker-day.is-today {
+    box-shadow: inset 0 0 0 1px #8cbbea;
+    color: #2879c2;
+    font-weight: 700;
+}
+.meal-summary-range-picker-day.is-in-range {
+    border-radius: 6px;
+    background: #e9f3fe;
+    color: #286ea9;
+}
+.meal-summary-range-picker-day.is-start,
+.meal-summary-range-picker-day.is-end {
+    border-radius: 12px;
+    background: #3e8ce1;
+    color: #fff;
+    box-shadow: none;
+    font-weight: 700;
+}
+@media (max-width: 370px) {
+    .meal-monthly-summary-footer-toolbar {
+        align-items: stretch;
+        flex-direction: column;
+    }
+    .meal-monthly-summary-footer-title,
+    .meal-monthly-summary-footer-range-btn {
+        width: 100%;
+        justify-content: flex-start;
+    }
+    .meal-monthly-summary-footer-range-btn {
+        justify-content: space-between;
+    }
+    .meal-monthly-summary-footer-filter-menu {
+        top: 60px;
+    }
 }
 .meal-monthly-summary-loading {
     display: flex;

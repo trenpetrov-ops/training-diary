@@ -158,7 +158,11 @@ function buildMealSummary({ path, operation, data, baseSnapshot }) {
     const beforeSnapshot = beforeKnown && baseSnapshot.exists === true && isObject(baseSnapshot.data)
         ? baseSnapshot.data
         : {};
-    const afterSnapshot = operation === 'delete' ? {} : (isObject(data) ? data : {});
+    const afterSnapshot = operation === 'delete'
+        ? {}
+        : operation === 'update'
+            ? applySummaryPatch(beforeSnapshot, data)
+            : (isObject(data) ? data : {});
     const beforeItems = collectMealItems(beforeSnapshot);
     const afterItems = collectMealItems(afterSnapshot);
     const lines = [];
@@ -214,14 +218,53 @@ function buildMealSummary({ path, operation, data, baseSnapshot }) {
         appendLine(visibleLines, `И ещё ${totalChanges - visibleLines.length} изменений`);
     }
 
+    const firstLine = visibleLines[0] || null;
     return {
         category: 'meal',
+        sectionTitle: 'Питание',
+        compactTitle: totalChanges === 1
+            ? normalizeText(firstLine?.title, 'Изменение питания')
+            : `Изменения питания: ${totalChanges}`,
+        compactDetail: totalChanges === 1
+            ? [normalizeText(firstLine?.detail), formatMealDate(date)].filter(Boolean).join(' · ')
+            : [normalizeText(firstLine?.title), formatMealDate(date)].filter(Boolean).join(' · '),
         date,
         dateLabel: formatMealDate(date),
         exact: beforeKnown,
         totalChanges,
         lines: visibleLines
     };
+}
+
+function isDeleteTransform(value) {
+    return isObject(value) && String(value._methodName || '').toLowerCase().includes('deletefield');
+}
+
+function applySummaryPatch(base = {}, patch = {}) {
+    const result = isObject(base) ? { ...base } : {};
+    if (!isObject(patch)) return result;
+    Object.entries(patch).forEach(([key, value]) => {
+        if (isDeleteTransform(value)) {
+            delete result[key];
+            return;
+        }
+        if (!key.includes('.')) {
+            result[key] = value;
+            return;
+        }
+        const parts = key.split('.').filter(Boolean);
+        let cursor = result;
+        parts.forEach((part, index) => {
+            if (index === parts.length - 1) {
+                if (isDeleteTransform(value)) delete cursor[part];
+                else cursor[part] = value;
+                return;
+            }
+            cursor[part] = isObject(cursor[part]) ? { ...cursor[part] } : {};
+            cursor = cursor[part];
+        });
+    });
+    return result;
 }
 
 function getSupplementDoseText(value) {
@@ -445,7 +488,10 @@ function buildSupplementSummary({ path, data, changeContext, baseSnapshot }) {
     if (!lines.length && data?.kind === 'dose-day-v2') {
         appendLine(lines, 'Обновлены дозировки БАДов', formatSupplementDate(data.dateStr));
     }
-    if (!lines.length && isObject(data?.supplementPlan)) {
+    const isStandalonePlanChange = isObject(data?.supplementPlan)
+        && !normalizeText(data?.name)
+        && !Object.prototype.hasOwnProperty.call(data, 'startDate');
+    if (!lines.length && isStandalonePlanChange) {
         appendLine(lines, 'Обновлён план БАДов');
     }
     if (!lines.length && SUPPLEMENT_PATH_PATTERN.test(String(path || ''))) {
@@ -479,6 +525,537 @@ function buildSupplementSummary({ path, data, changeContext, baseSnapshot }) {
     };
 }
 
+function formatAnyDate(value) {
+    const normalized = normalizeText(value);
+    if (!normalized) return '';
+    if (/^\d{2}\.\d{2}\.\d{4}$/.test(normalized)) return normalized;
+    const isoDate = formatMealDate(normalized.slice(0, 10));
+    if (isoDate) return isoDate;
+    const timestamp = Number(value);
+    if (Number.isFinite(timestamp) && timestamp > 0) {
+        return new Date(timestamp).toLocaleDateString('ru-RU');
+    }
+    return normalized;
+}
+
+function getBaseData(baseSnapshot = {}) {
+    return baseSnapshot?.captured === true
+        && baseSnapshot?.exists === true
+        && isObject(baseSnapshot.data)
+        ? baseSnapshot.data
+        : {};
+}
+
+function quote(value, fallback) {
+    return `«${normalizeText(value, fallback)}»`;
+}
+
+function limitSummaryLines(lines) {
+    const totalChanges = lines.length;
+    const visibleLines = lines.slice(0, MAX_SUMMARY_LINES);
+    if (totalChanges > visibleLines.length) {
+        appendLine(visibleLines, `И ещё ${totalChanges - visibleLines.length} изменений`);
+    }
+    return { totalChanges, visibleLines };
+}
+
+function createActionSummary({
+    category,
+    sectionTitle,
+    lines,
+    date = '',
+    exact = true
+}) {
+    if (!Array.isArray(lines) || !lines.length) return null;
+    const { totalChanges, visibleLines } = limitSummaryLines(lines);
+    const firstLine = visibleLines[0] || {};
+    return {
+        category,
+        sectionTitle,
+        compactTitle: totalChanges === 1
+            ? normalizeText(firstLine.title, sectionTitle)
+            : `${sectionTitle}: ${totalChanges} изменений`,
+        compactDetail: totalChanges === 1
+            ? normalizeText(firstLine.detail)
+            : normalizeText(firstLine.title),
+        date: normalizeText(date),
+        dateLabel: formatAnyDate(date),
+        exact,
+        totalChanges,
+        lines: visibleLines
+    };
+}
+
+function getRecordDataAfter(record) {
+    if (record.operation === 'delete') return {};
+    if (record.operation === 'update') {
+        return applySummaryPatch(getBaseData(record.baseSnapshot), record.data);
+    }
+    return isObject(record.data) ? record.data : {};
+}
+
+function getTrainingName(data = {}) {
+    return normalizeText(data.programName || data.name, 'Тренировка');
+}
+
+function buildJournalSummary(record = {}) {
+    const path = String(record.path || '');
+    const actions = Array.isArray(record.actions) ? record.actions : [];
+    if (record.operation === 'batch' && actions.length) {
+        const journalActions = actions.filter((action) => /(?:^|\/)journal(?:\/|$)/.test(String(action.path || '')));
+        if (!journalActions.length) return null;
+        const completedAction = journalActions.find((action) => (
+            action.operation === 'set'
+            && isObject(action.data)
+            && action.data.isPlanned !== true
+        ));
+        if (completedAction) {
+            const data = completedAction.data;
+            const date = formatAnyDate(data.date);
+            const detail = [
+                date ? `Дата: ${date}` : '',
+                normalizeText(data.cycleName) ? `Цикл: ${normalizeText(data.cycleName)}` : ''
+            ].filter(Boolean).join(' · ');
+            return createActionSummary({
+                category: 'journal',
+                sectionTitle: 'Журнал',
+                date: data.date,
+                lines: [{
+                    title: `Завершена тренировка ${quote(getTrainingName(data), 'Тренировка')}`,
+                    detail
+                }]
+            });
+        }
+        const deletedCount = journalActions.filter((action) => action.operation === 'delete').length;
+        if (deletedCount) {
+            return createActionSummary({
+                category: 'journal',
+                sectionTitle: 'Журнал',
+                exact: false,
+                lines: [{
+                    title: deletedCount === 1
+                        ? 'Удалена тренировка'
+                        : `Удалены тренировки: ${deletedCount}`,
+                    detail: 'Удаление из календаря'
+                }]
+            });
+        }
+    }
+
+    if (!/(?:^|\/)journal(?:\/|$)/.test(path)) return null;
+    const before = getBaseData(record.baseSnapshot);
+    const after = getRecordDataAfter(record);
+    const source = record.operation === 'delete' ? before : after;
+    const name = getTrainingName(source);
+    const date = formatAnyDate(source.date);
+    const isPlanned = source.isPlanned === true;
+    const detail = [
+        date ? `Дата: ${date}` : '',
+        normalizeText(source.cycleName) ? `Цикл: ${normalizeText(source.cycleName)}` : ''
+    ].filter(Boolean).join(' · ');
+    let title = '';
+
+    if (record.operation === 'delete') {
+        title = `Удалена ${isPlanned ? 'запланированная' : 'завершённая'} тренировка ${quote(name, 'Тренировка')}`;
+    } else if (
+        record.operation === 'update'
+        && normalizeText(before.date)
+        && normalizeText(before.date) !== normalizeText(after.date)
+    ) {
+        title = `Перенесена тренировка ${quote(name, 'Тренировка')}`;
+        return createActionSummary({
+            category: 'journal',
+            sectionTitle: 'Журнал',
+            date: after.date,
+            exact: record.baseSnapshot?.captured === true,
+            lines: [{
+                title,
+                detail: `${formatAnyDate(before.date)} → ${formatAnyDate(after.date)}`
+            }]
+        });
+    } else if (isPlanned) {
+        title = `Запланирована тренировка ${quote(name, 'Тренировка')}`;
+    } else {
+        title = `Завершена тренировка ${quote(name, 'Тренировка')}`;
+    }
+
+    return createActionSummary({
+        category: 'journal',
+        sectionTitle: 'Журнал',
+        date: source.date,
+        exact: record.operation !== 'delete' || record.baseSnapshot?.captured === true,
+        lines: [{ title, detail }]
+    });
+}
+
+function getExerciseKey(exercise = {}, index = 0) {
+    return normalizeText(exercise.id || exercise.name || exercise.title, `exercise-${index}`);
+}
+
+function getExerciseName(exercise = {}) {
+    return normalizeText(exercise.name || exercise.title, 'Упражнение');
+}
+
+function appendExerciseChanges(lines, beforeExercises = [], afterExercises = []) {
+    const beforeMap = new Map(
+        (Array.isArray(beforeExercises) ? beforeExercises : [])
+            .map((exercise, index) => [getExerciseKey(exercise, index), exercise])
+    );
+    const afterMap = new Map(
+        (Array.isArray(afterExercises) ? afterExercises : [])
+            .map((exercise, index) => [getExerciseKey(exercise, index), exercise])
+    );
+    beforeMap.forEach((exercise, key) => {
+        if (!afterMap.has(key)) {
+            appendLine(lines, `Удалено упражнение ${quote(getExerciseName(exercise), 'Упражнение')}`);
+            return;
+        }
+        const nextExercise = afterMap.get(key);
+        if (JSON.stringify(exercise) !== JSON.stringify(nextExercise)) {
+            const details = [];
+            if (getExerciseName(exercise) !== getExerciseName(nextExercise)) {
+                details.push(`Было: ${quote(getExerciseName(exercise), 'Упражнение')}`);
+            }
+            if (Array.isArray(exercise.sets) || Array.isArray(nextExercise.sets)) {
+                const beforeSets = Array.isArray(exercise.sets) ? exercise.sets.length : 0;
+                const afterSets = Array.isArray(nextExercise.sets) ? nextExercise.sets.length : 0;
+                if (beforeSets !== afterSets) details.push(`Подходы: ${beforeSets} → ${afterSets}`);
+            }
+            if (normalizeText(exercise.note) !== normalizeText(nextExercise.note)) {
+                details.push(normalizeText(nextExercise.note) ? 'изменён комментарий' : 'удалён комментарий');
+            }
+            if (JSON.stringify(exercise.media || []) !== JSON.stringify(nextExercise.media || [])) {
+                details.push(`фото комментария: ${(nextExercise.media || []).length}`);
+            }
+            if (JSON.stringify(exercise.photo || null) !== JSON.stringify(nextExercise.photo || null)) {
+                details.push(normalizeText(nextExercise.photo?.url || nextExercise.photo)
+                    ? 'изменено фото упражнения'
+                    : 'удалено фото упражнения');
+            }
+            appendLine(
+                lines,
+                `Изменено упражнение ${quote(getExerciseName(nextExercise), 'Упражнение')}`,
+                details.join(' · ')
+            );
+        }
+    });
+    afterMap.forEach((exercise, key) => {
+        if (!beforeMap.has(key)) {
+            appendLine(lines, `Добавлено упражнение ${quote(getExerciseName(exercise), 'Упражнение')}`);
+        }
+    });
+}
+
+function buildProgramSummary(record = {}) {
+    if (!/(?:^|\/)programs(?:\/|$)/.test(String(record.path || ''))) return null;
+    const before = getBaseData(record.baseSnapshot);
+    const after = getRecordDataAfter(record);
+    const source = record.operation === 'delete' ? before : after;
+    const name = normalizeText(source.name || before.name, 'Программа');
+    const lines = [];
+
+    if (record.operation === 'set' && record.baseSnapshot?.exists !== true) {
+        appendLine(lines, `Создана программа ${quote(name, 'Программа')}`, `Упражнений: ${Array.isArray(after.exercises) ? after.exercises.length : 0}`);
+    } else if (record.operation === 'delete') {
+        appendLine(lines, `Удалена программа ${quote(name, 'Программа')}`);
+    } else {
+        if (normalizeText(before.name) && normalizeText(before.name) !== normalizeText(after.name)) {
+            appendLine(lines, `Переименована программа ${quote(after.name, 'Программа')}`, `Было: ${quote(before.name, 'Программа')}`);
+        }
+        if (Array.isArray(record.data?.exercises)) {
+            appendExerciseChanges(lines, before.exercises, after.exercises);
+        }
+        if ('trainingNote' in (record.data || {}) && normalizeText(before.trainingNote) !== normalizeText(after.trainingNote)) {
+            appendLine(lines, normalizeText(after.trainingNote)
+                ? `Изменён комментарий к программе ${quote(name, 'Программа')}`
+                : `Удалён комментарий к программе ${quote(name, 'Программа')}`);
+        }
+        if ('trainingMedia' in (record.data || {}) && JSON.stringify(before.trainingMedia || []) !== JSON.stringify(after.trainingMedia || [])) {
+            appendLine(lines, `Изменены фото комментария к программе ${quote(name, 'Программа')}`, `Фото: ${(after.trainingMedia || []).length}`);
+        }
+        if ('order' in (record.data || {})) {
+            appendLine(lines, `Изменён порядок программы ${quote(name, 'Программа')}`);
+        }
+    }
+
+    if (!lines.length) appendLine(lines, `Обновлена программа ${quote(name, 'Программа')}`);
+    return createActionSummary({
+        category: 'program',
+        sectionTitle: 'Тренировки',
+        exact: record.operation !== 'delete' || record.baseSnapshot?.captured === true,
+        lines
+    });
+}
+
+function getReportMetricMap(report = {}) {
+    return new Map(
+        (Array.isArray(report.metrics) ? report.metrics : [])
+            .map((metric) => [normalizeText(metric?.name), normalizeText(metric?.value)])
+            .filter(([name]) => name)
+    );
+}
+
+function buildReportSummary(record = {}) {
+    if (!/(?:^|\/)reports(?:\/|$)/.test(String(record.path || ''))) return null;
+    const before = getBaseData(record.baseSnapshot);
+    const after = getRecordDataAfter(record);
+    const source = record.operation === 'delete' ? before : after;
+    const reportDate = formatAnyDate(source.date);
+    const reportLabel = reportDate ? ` за ${reportDate}` : '';
+    const lines = [];
+
+    if (record.operation === 'set' && record.baseSnapshot?.exists !== true) {
+        const metrics = getReportMetricMap(after);
+        appendLine(
+            lines,
+            `Создан отчёт${reportLabel}`,
+            [metrics.get('Вес') ? `Вес: ${metrics.get('Вес')} кг` : '', (after.photos || []).length ? `Фото: ${after.photos.length}` : '']
+                .filter(Boolean)
+                .join(' · ')
+        );
+    } else if (record.operation === 'delete') {
+        appendLine(lines, `Удалён отчёт${reportLabel}`);
+    } else {
+        if (normalizeText(before.date) !== normalizeText(after.date)) {
+            appendLine(lines, 'Изменена дата отчёта', `${formatAnyDate(before.date)} → ${formatAnyDate(after.date)}`);
+        }
+        const beforeMetrics = getReportMetricMap(before);
+        const afterMetrics = getReportMetricMap(after);
+        new Set([...beforeMetrics.keys(), ...afterMetrics.keys()]).forEach((metricName) => {
+            const previousValue = beforeMetrics.get(metricName) || '';
+            const nextValue = afterMetrics.get(metricName) || '';
+            if (previousValue === nextValue) return;
+            appendLine(
+                lines,
+                `${nextValue ? 'Изменён' : 'Удалён'} показатель «${metricName}»`,
+                nextValue ? `${previousValue || 'не указан'} → ${nextValue}` : `Было: ${previousValue}`
+            );
+        });
+        if (normalizeText(before.comment) !== normalizeText(after.comment)) {
+            appendLine(lines, normalizeText(after.comment) ? 'Изменён комментарий к отчёту' : 'Удалён комментарий из отчёта');
+        }
+        if (JSON.stringify(before.photos || []) !== JSON.stringify(after.photos || [])) {
+            appendLine(lines, 'Изменены фотографии отчёта', `Фото: ${(before.photos || []).length} → ${(after.photos || []).length}`);
+        }
+    }
+
+    if (!lines.length) appendLine(lines, `Обновлён отчёт${reportLabel}`);
+    return createActionSummary({
+        category: 'report',
+        sectionTitle: 'Отчёты',
+        date: source.date,
+        exact: record.operation !== 'delete' || record.baseSnapshot?.captured === true,
+        lines
+    });
+}
+
+function buildLibrarySummary(record = {}) {
+    const path = String(record.path || '');
+    const isFood = /(?:^|\/)mealLibraryFoods(?:\/|$)/.test(path);
+    const isRecipe = /(?:^|\/)mealLibraryRecipes(?:\/|$)/.test(path);
+    if (!isFood && !isRecipe) return null;
+    const before = getBaseData(record.baseSnapshot);
+    const after = getRecordDataAfter(record);
+    const source = record.operation === 'delete' ? before : after;
+    const entity = isFood ? 'продукт' : 'рецепт';
+    const name = normalizeText(source.name || source.title || before.name || before.title, isFood ? 'Продукт' : 'Рецепт');
+    const lines = [];
+    if (record.operation === 'set' && record.baseSnapshot?.exists !== true) {
+        appendLine(lines, `Создан ${entity} ${quote(name, isFood ? 'Продукт' : 'Рецепт')}`, isFood && normalizeText(after.brand) ? `Бренд: ${normalizeText(after.brand)}` : '');
+    } else if (record.operation === 'delete') {
+        appendLine(lines, `Удалён ${entity} ${quote(name, isFood ? 'Продукт' : 'Рецепт')}`);
+    } else if (
+        normalizeText(before.name || before.title)
+        && normalizeText(before.name || before.title) !== normalizeText(after.name || after.title)
+    ) {
+        appendLine(lines, `Переименован ${entity} ${quote(name, isFood ? 'Продукт' : 'Рецепт')}`, `Было: ${quote(before.name || before.title, isFood ? 'Продукт' : 'Рецепт')}`);
+    } else {
+        const changed = Object.keys(record.data || {})
+            .filter((key) => !['updatedAt', 'searchTokens', 'searchText'].includes(key));
+        const fieldLabels = {
+            name: 'название',
+            title: 'название',
+            brand: 'бренд',
+            barcode: 'штрихкод',
+            calories: 'калорийность',
+            protein: 'белки',
+            fat: 'жиры',
+            carbs: 'углеводы',
+            baseAmount: 'порция',
+            baseUnit: 'единица измерения',
+            ingredients: 'ингредиенты',
+            comment: 'комментарий',
+            photos: 'фотографии'
+        };
+        const changedLabels = changed
+            .map((key) => fieldLabels[key] || '')
+            .filter(Boolean);
+        appendLine(
+            lines,
+            `Изменён ${entity} ${quote(name, isFood ? 'Продукт' : 'Рецепт')}`,
+            changedLabels.length ? `Изменено: ${Array.from(new Set(changedLabels)).join(', ')}` : ''
+        );
+    }
+    return createActionSummary({
+        category: isFood ? 'food' : 'recipe',
+        sectionTitle: 'Питание',
+        exact: record.operation !== 'delete' || record.baseSnapshot?.captured === true,
+        lines
+    });
+}
+
+function buildClientSummary(record = {}) {
+    if (!/(?:^|\/)clients(?:\/|$)/.test(String(record.path || ''))) return null;
+    const before = getBaseData(record.baseSnapshot);
+    const after = getRecordDataAfter(record);
+    const source = record.operation === 'delete' ? before : after;
+    const name = normalizeText(source.name || before.name, 'Клиент');
+    let line;
+    if (record.operation === 'set' && record.baseSnapshot?.exists !== true) {
+        line = { title: `Добавлен клиент ${quote(name, 'Клиент')}`, detail: '' };
+    } else if (record.operation === 'delete') {
+        line = { title: `Удалён клиент ${quote(name, 'Клиент')}`, detail: '' };
+    } else if (normalizeText(before.name) !== normalizeText(after.name)) {
+        line = { title: `Переименован клиент ${quote(name, 'Клиент')}`, detail: `Было: ${quote(before.name, 'Клиент')}` };
+    } else {
+        line = { title: `Обновлён доступ клиента ${quote(name, 'Клиент')}`, detail: '' };
+    }
+    return createActionSummary({
+        category: 'client',
+        sectionTitle: 'Клиенты',
+        exact: record.operation !== 'delete' || record.baseSnapshot?.captured === true,
+        lines: [line]
+    });
+}
+
+function buildSupportSummary(record = {}) {
+    if (!/(?:^|\/)supportTickets(?:\/|$)/.test(String(record.path || ''))) return null;
+    const data = isObject(record.data) ? record.data : {};
+    return createActionSummary({
+        category: 'support',
+        sectionTitle: 'Поддержка',
+        lines: [{
+            title: `Отправлено обращение ${quote(data.subject, 'Без темы')}`,
+            detail: normalizeText(data.categoryLabel) ? `Категория: ${normalizeText(data.categoryLabel)}` : ''
+        }]
+    });
+}
+
+function buildProfileSummary(record = {}) {
+    if (!/(?:^|\/)account\/settings$/.test(String(record.path || ''))) return null;
+    const labels = {
+        firstName: 'имя',
+        lastName: 'фамилия',
+        patronymic: 'отчество',
+        birthDate: 'дата рождения'
+    };
+    const fields = Object.keys(record.data || {})
+        .filter((key) => labels[key])
+        .map((key) => labels[key]);
+    return createActionSummary({
+        category: 'profile',
+        sectionTitle: 'Личный кабинет',
+        lines: [{
+            title: 'Обновлён профиль',
+            detail: fields.length ? `Изменено: ${fields.join(', ')}` : ''
+        }]
+    });
+}
+
+function getMealGoalDetail(config = {}) {
+    if (!isObject(config)) return '';
+    const parts = [];
+    const baseCalories = formatNumber(config.baseGoal?.calories);
+    if (baseCalories) parts.push(`Рацион: ${baseCalories} ккал`);
+    const activeKcal = formatNumber(config.activityTargets?.activeKcal);
+    const steps = formatNumber(config.activityTargets?.steps);
+    if (activeKcal) parts.push(`Активные ккал: ${activeKcal}`);
+    if (steps) parts.push(`Шаги: ${steps}`);
+    if (Array.isArray(config.weekdayPresets)) {
+        parts.push(`Целей по дням: ${config.weekdayPresets.length}`);
+    }
+    if (config.intervalPreset) parts.push('Настроено чередование');
+    return parts.join(' · ');
+}
+
+function buildCycleSummary(record = {}) {
+    const path = String(record.path || '');
+    if (!/(?:^|\/)cycles\/[^/]+$/.test(path)) return null;
+    const data = isObject(record.data) ? record.data : {};
+    const before = getBaseData(record.baseSnapshot);
+    const after = getRecordDataAfter(record);
+    if ('mealGoalConfig' in data) {
+        const removed = isDeleteTransform(data.mealGoalConfig);
+        const goalPatch = isObject(data.mealGoalConfig) ? data.mealGoalConfig : {};
+        const title = removed
+            ? 'Удалены цели питания и активности'
+            : Object.prototype.hasOwnProperty.call(goalPatch, 'activityTargets')
+                ? 'Изменена цель активности'
+                : Object.prototype.hasOwnProperty.call(goalPatch, 'baseGoal')
+                    ? 'Изменена ежедневная цель питания'
+                    : Object.prototype.hasOwnProperty.call(goalPatch, 'weekdayPresets')
+                        ? 'Изменены цели питания по дням'
+                        : Object.prototype.hasOwnProperty.call(goalPatch, 'intervalPreset')
+                            ? 'Изменено чередование целей питания'
+                            : 'Изменены цели питания';
+        return createActionSummary({
+            category: 'meal-goal',
+            sectionTitle: 'Цели',
+            lines: [{
+                title,
+                detail: removed ? '' : getMealGoalDetail(after.mealGoalConfig)
+            }]
+        });
+    }
+    const source = record.operation === 'delete' ? before : after;
+    const name = normalizeText(source.name || before.name, 'Цикл');
+    let line;
+    if (record.operation === 'set' && record.baseSnapshot?.exists !== true) {
+        line = {
+            title: `Создан цикл ${quote(name, 'Цикл')}`,
+            detail: formatAnyDate(source.startDateString || source.startDate)
+                ? `Начало: ${formatAnyDate(source.startDateString || source.startDate)}`
+                : ''
+        };
+    } else if (record.operation === 'delete') {
+        line = { title: `Удалён цикл ${quote(name, 'Цикл')}`, detail: '' };
+    } else if (normalizeText(before.name) !== normalizeText(after.name)) {
+        line = { title: `Переименован цикл ${quote(name, 'Цикл')}`, detail: `Было: ${quote(before.name, 'Цикл')}` };
+    } else {
+        const changedFields = Object.keys(data).filter((key) => !['updatedAt', 'supplementIntake'].includes(key));
+        line = {
+            title: `Обновлён цикл ${quote(name, 'Цикл')}`,
+            detail: changedFields.length ? `Изменено полей: ${changedFields.length}` : ''
+        };
+    }
+    return createActionSummary({
+        category: 'cycle',
+        sectionTitle: 'Тренировки',
+        exact: record.operation !== 'delete' || record.baseSnapshot?.captured === true,
+        lines: [line]
+    });
+}
+
+function buildGenericSummary(record = {}) {
+    const operation = String(record.operation || 'set');
+    const changedFields = Object.keys(isObject(record.data) ? record.data : {})
+        .filter((key) => !['updatedAt', 'createdAt'].includes(key));
+    const action = operation === 'delete'
+        ? 'Удалены данные'
+        : operation === 'batch'
+            ? 'Сохранены связанные изменения'
+            : 'Сохранены изменения';
+    return createActionSummary({
+        category: 'data',
+        sectionTitle: 'Данные',
+        exact: false,
+        lines: [{
+            title: action,
+            detail: changedFields.length ? `Изменено полей: ${changedFields.length}` : ''
+        }]
+    });
+}
+
 export function buildDurableMutationChangeSummary(record = {}) {
     const path = String(record.path || '');
     if (MEAL_PATH_PATTERN.test(path)) {
@@ -496,5 +1073,13 @@ export function buildDurableMutationChangeSummary(record = {}) {
         baseSnapshot: record.baseSnapshot
     });
     if (supplementSummary) return supplementSummary;
-    return null;
+    return buildJournalSummary(record)
+        || buildReportSummary(record)
+        || buildProgramSummary(record)
+        || buildLibrarySummary(record)
+        || buildSupportSummary(record)
+        || buildClientSummary(record)
+        || buildProfileSummary(record)
+        || buildCycleSummary(record)
+        || buildGenericSummary(record);
 }

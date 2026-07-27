@@ -222,4 +222,189 @@ describe('sync change summary', () => {
         expect(result.compactTitle).toBe('Принят «Магний»');
         expect(result.lines[0].detail).toBe('Дата: 27.07.2026');
     });
+
+    it('describes a planned training with its name and date', () => {
+        const result = buildDurableMutationChangeSummary({
+            path: 'artifacts/app/users/user/journal/record-1',
+            operation: 'set',
+            data: {
+                date: '28.07.2026',
+                cycleName: 'Массонабор',
+                programName: 'Ноги',
+                isPlanned: true
+            },
+            baseSnapshot: { captured: true, exists: false, data: null }
+        });
+
+        expect(result).toMatchObject({
+            category: 'journal',
+            sectionTitle: 'Журнал',
+            compactTitle: 'Запланирована тренировка «Ноги»',
+            compactDetail: 'Дата: 28.07.2026 · Цикл: Массонабор',
+            dateLabel: '28.07.2026'
+        });
+    });
+
+    it('describes a completed training stored as a batch', () => {
+        const result = buildDurableMutationChangeSummary({
+            path: 'artifacts/app/users/user/journal/planned-1',
+            operation: 'batch',
+            actions: [{
+                operation: 'delete',
+                path: 'artifacts/app/users/user/journal/planned-1'
+            }, {
+                operation: 'set',
+                path: 'artifacts/app/users/user/journal/completed-1',
+                data: {
+                    date: '29.07.2026',
+                    cycleName: 'Силовой цикл',
+                    programName: 'Спина',
+                    isPlanned: false
+                }
+            }]
+        });
+
+        expect(result.compactTitle).toBe('Завершена тренировка «Спина»');
+        expect(result.lines[0].detail).toBe('Дата: 29.07.2026 · Цикл: Силовой цикл');
+    });
+
+    it('shows the previous and new date when a training is moved', () => {
+        const result = buildDurableMutationChangeSummary({
+            path: 'artifacts/app/users/user/journal/record-2',
+            operation: 'update',
+            data: { date: '30.07.2026' },
+            baseSnapshot: {
+                captured: true,
+                exists: true,
+                data: {
+                    date: '29.07.2026',
+                    programName: 'Грудь',
+                    isPlanned: true
+                }
+            }
+        });
+
+        expect(result.compactTitle).toBe('Перенесена тренировка «Грудь»');
+        expect(result.compactDetail).toBe('29.07.2026 → 30.07.2026');
+    });
+
+    it('describes the exact deleted journal training', () => {
+        const result = buildDurableMutationChangeSummary({
+            path: 'artifacts/app/users/user/journal/record-3',
+            operation: 'delete',
+            baseSnapshot: {
+                captured: true,
+                exists: true,
+                data: {
+                    date: '31.07.2026',
+                    programName: 'Плечи',
+                    isPlanned: false
+                }
+            }
+        });
+
+        expect(result.compactTitle).toBe('Удалена завершённая тренировка «Плечи»');
+        expect(result.compactDetail).toBe('Дата: 31.07.2026');
+    });
+
+    it('lists exact exercises added to a program', () => {
+        const result = buildDurableMutationChangeSummary({
+            path: 'artifacts/app/users/user/cycles/cycle/programs/program-1',
+            operation: 'update',
+            data: {
+                exercises: [{
+                    id: 'bench',
+                    name: 'Жим лёжа'
+                }]
+            },
+            baseSnapshot: {
+                captured: true,
+                exists: true,
+                data: {
+                    name: 'Грудь',
+                    exercises: []
+                }
+            }
+        });
+
+        expect(result.compactTitle).toBe('Добавлено упражнение «Жим лёжа»');
+    });
+
+    it('describes a report with date, weight and photo count', () => {
+        const result = buildDurableMutationChangeSummary({
+            path: 'artifacts/app/users/user/cycles/cycle/reports/report-1',
+            operation: 'set',
+            data: {
+                date: '2026-07-27',
+                metrics: [{ name: 'Вес', value: '106' }],
+                photos: [{ url: 'https://example.com/1.jpg' }]
+            },
+            baseSnapshot: { captured: true, exists: false, data: null }
+        });
+
+        expect(result.compactTitle).toBe('Создан отчёт за 27.07.2026');
+        expect(result.compactDetail).toBe('Вес: 106 кг · Фото: 1');
+    });
+
+    it('describes cycle creation instead of treating its empty supplement plan as a supplement action', () => {
+        const result = buildDurableMutationChangeSummary({
+            path: 'artifacts/app/users/user/cycles/cycle-1',
+            operation: 'set',
+            data: {
+                name: 'Новый цикл',
+                startDateString: '27.07.2026',
+                supplementPlan: { supplements: [], data: [] }
+            },
+            baseSnapshot: { captured: true, exists: false, data: null }
+        });
+
+        expect(result).toMatchObject({
+            category: 'cycle',
+            compactTitle: 'Создан цикл «Новый цикл»',
+            compactDetail: 'Начало: 27.07.2026'
+        });
+    });
+
+    it('describes private food creation by name and brand', () => {
+        const result = buildDurableMutationChangeSummary({
+            path: 'artifacts/app/users/user/mealLibraryFoods/food-1',
+            operation: 'set',
+            data: {
+                name: 'Казеин',
+                brand: 'Scitec Nutrition'
+            },
+            baseSnapshot: { captured: true, exists: false, data: null }
+        });
+
+        expect(result.compactTitle).toBe('Создан продукт «Казеин»');
+        expect(result.compactDetail).toBe('Бренд: Scitec Nutrition');
+    });
+
+    it('describes a support request by its subject and category', () => {
+        const result = buildDurableMutationChangeSummary({
+            path: 'artifacts/app/users/user/supportTickets/ticket-1',
+            operation: 'set',
+            data: {
+                subject: 'Не загружается фото',
+                categoryLabel: 'Ошибка приложения'
+            }
+        });
+
+        expect(result.compactTitle).toBe('Отправлено обращение «Не загружается фото»');
+        expect(result.compactDetail).toBe('Категория: Ошибка приложения');
+    });
+
+    it('describes profile fields without exposing their values', () => {
+        const result = buildDurableMutationChangeSummary({
+            path: 'artifacts/app/users/user/account/settings',
+            operation: 'update',
+            data: {
+                firstName: 'Иван',
+                birthDate: '1990-01-01'
+            }
+        });
+
+        expect(result.compactTitle).toBe('Обновлён профиль');
+        expect(result.compactDetail).toBe('Изменено: имя, дата рождения');
+    });
 });

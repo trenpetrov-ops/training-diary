@@ -143,6 +143,14 @@ import {
     parseMealSummaryMonthKey
 } from './meal/summary-date.js';
 import {
+    MEAL_SUMMARY_RANGE_FILTERS,
+    formatMealSummaryRangeLabel,
+    getMealSummaryFooterRange,
+    getMealSummaryRangeAnchor,
+    getMealSummaryRangeDates,
+    getMealSummaryRangeMonthKeys
+} from './meal/summary-range.js';
+import {
     getMealSearchSortOptions,
     sortMealSearchFoods,
     sortMealSearchRecipes
@@ -7479,6 +7487,11 @@ function renderMealMonthlySummaryPage() {
     let cleanupSticky = null;
     let monthIndexRefreshTimer = 0;
     let renderedMonthContentSignature = '';
+    let footerRangeFilter = MEAL_SUMMARY_RANGE_FILTERS.MONTH;
+    let footerCustomRange = { start: '', end: '' };
+    let rangePickerOverlay = null;
+    let activeSummaryFooter = null;
+    let activeVisibleMonthSummary = null;
 
     const todayStr = formatLocalDate(new Date());
     if (!state.mealSummarySelectedDate) {
@@ -7754,10 +7767,37 @@ function renderMealMonthlySummaryPage() {
         return row;
     }
 
-    function buildMonthFooter(monthStats) {
-        const footer = createElement('div', 'meal-monthly-summary-footer');
-        footer.innerHTML = `
-            <div class="meal-monthly-summary-footer-title">Сводка за месяц</div>
+    const footerFilterOptions = [
+        {
+            value: MEAL_SUMMARY_RANGE_FILTERS.MONTH,
+            label: 'За месяц',
+            icon: '<path fill="currentColor" d="M6.75 2a.75.75 0 0 1 .75.75V4h9V2.75a.75.75 0 0 1 1.5 0V4h.25A2.75 2.75 0 0 1 21 6.75v11.5A2.75 2.75 0 0 1 18.25 21H5.75A2.75 2.75 0 0 1 3 18.25V6.75A2.75 2.75 0 0 1 5.75 4H6V2.75A.75.75 0 0 1 6.75 2M4.5 9v9.25c0 .69.56 1.25 1.25 1.25h12.5c.69 0 1.25-.56 1.25-1.25V9z"/>'
+        },
+        {
+            value: MEAL_SUMMARY_RANGE_FILTERS.SEVEN_DAYS,
+            label: 'За 7 дней',
+            icon: '<path fill="currentColor" d="M12 2a10 10 0 1 0 10 10A10.01 10.01 0 0 0 12 2m.75 10.31l3.1 1.79a.75.75 0 1 1-.75 1.3l-3.48-2.01a.75.75 0 0 1-.37-.65V7a.75.75 0 0 1 1.5 0z"/>'
+        },
+        {
+            value: MEAL_SUMMARY_RANGE_FILTERS.FOURTEEN_DAYS,
+            label: 'За 14 дней',
+            icon: '<path fill="currentColor" d="M7 2a.75.75 0 0 1 .75.75V4h8.5V2.75a.75.75 0 0 1 1.5 0V4h.5A2.75 2.75 0 0 1 21 6.75v11.5A2.75 2.75 0 0 1 18.25 21H5.75A2.75 2.75 0 0 1 3 18.25V6.75A2.75 2.75 0 0 1 5.75 4h.5V2.75A.75.75 0 0 1 7 2m12.5 7H4.5v9.25c0 .69.56 1.25 1.25 1.25h12.5c.69 0 1.25-.56 1.25-1.25zM8.25 11.5a.75.75 0 0 1 .75.75v3.5a.75.75 0 0 1-1.5 0v-2.5h-.25a.75.75 0 0 1 0-1.5zm3.5.25h1.5a1.75 1.75 0 0 1 1.75 1.75c0 .53-.24 1.03-.64 1.36l-.79.64h.93a.75.75 0 0 1 0 1.5h-3a.75.75 0 0 1-.47-1.33l2.38-1.95a.28.28 0 0 0 .09-.22.25.25 0 0 0-.25-.25h-1.5a.75.75 0 0 1 0-1.5"/>'
+        },
+        {
+            value: MEAL_SUMMARY_RANGE_FILTERS.CUSTOM,
+            label: 'Свой период',
+            icon: '<path fill="currentColor" d="M6.75 2a.75.75 0 0 1 .75.75V4h9V2.75a.75.75 0 0 1 1.5 0V4h.25A2.75 2.75 0 0 1 21 6.75v4.5a.75.75 0 0 1-1.5 0V9h-15v9.25c0 .69.56 1.25 1.25 1.25h5.5a.75.75 0 0 1 0 1.5h-5.5A2.75 2.75 0 0 1 3 18.25V6.75A2.75 2.75 0 0 1 5.75 4H6V2.75A.75.75 0 0 1 6.75 2m11 10.5a.75.75 0 0 1 .75.75V16h2.75a.75.75 0 0 1 0 1.5H18.5v2.75a.75.75 0 0 1-1.5 0V17.5h-2.75a.75.75 0 0 1 0-1.5H17v-2.75a.75.75 0 0 1 .75-.75"/>'
+        }
+    ];
+
+    function getFooterFilterOption(filter = footerRangeFilter) {
+        return footerFilterOptions.find(option => option.value === filter) || footerFilterOptions[0];
+    }
+
+    function renderFooterStats(footer, monthStats) {
+        const stats = footer.querySelector('.meal-monthly-summary-footer-stats');
+        if (!stats) return;
+        stats.innerHTML = `
             <div class="meal-monthly-summary-footer-head">
                 <span></span>
                 <span>Съедено</span>
@@ -7786,6 +7826,309 @@ function renderMealMonthlySummaryPage() {
                 </div>
             </div>
         `;
+    }
+
+    function renderFooterRangePrompt(footer) {
+        const stats = footer.querySelector('.meal-monthly-summary-footer-stats');
+        if (!stats) return;
+        stats.innerHTML = `
+            <div class="meal-monthly-summary-footer-range-prompt">
+                Выберите начало и конец периода
+            </div>
+        `;
+    }
+
+    function getCurrentFooterRange() {
+        const anchorDate = getMealSummaryRangeAnchor(
+            visibleMonth,
+            state.mealSummarySelectedDate,
+            todayStr
+        );
+        return getMealSummaryFooterRange({
+            filter: footerRangeFilter,
+            visibleMonth,
+            anchorDate,
+            customStart: footerCustomRange.start,
+            customEnd: footerCustomRange.end
+        });
+    }
+
+    async function refreshFooterStats(footer, visibleMonthSummary) {
+        const range = getCurrentFooterRange();
+        const requestToken = Number(footer.dataset.rangeRequestToken || 0) + 1;
+        footer.dataset.rangeRequestToken = String(requestToken);
+        if (!range) {
+            footer.classList.remove('is-loading');
+            renderFooterRangePrompt(footer);
+            return;
+        }
+
+        footer.classList.add('is-loading');
+        const visibleMonthKey = getMealSummaryMonthKey(visibleMonth);
+        try {
+            const monthSummaries = await Promise.all(
+                getMealSummaryRangeMonthKeys(range.start, range.end).map(async (monthKey) => {
+                    if (monthKey === visibleMonthKey) return visibleMonthSummary;
+                    const monthDate = parseMealSummaryMonthKey(monthKey);
+                    return monthDate ? getMonthMealsDailySummary(monthDate) : {};
+                })
+            );
+            if (
+                !footer.isConnected
+                || Number(footer.dataset.rangeRequestToken || 0) !== requestToken
+            ) {
+                return;
+            }
+
+            const combinedSummary = Object.assign({}, ...monthSummaries);
+            const stats = calculateMealMonthStats(
+                getMealSummaryRangeDates(range.start, range.end),
+                combinedSummary
+            );
+            renderFooterStats(footer, stats);
+        } catch (error) {
+            console.warn('meal summary footer range load failed', error?.code || error);
+            if (
+                footer.isConnected
+                && Number(footer.dataset.rangeRequestToken || 0) === requestToken
+            ) {
+                const stats = footer.querySelector('.meal-monthly-summary-footer-stats');
+                if (stats) {
+                    stats.innerHTML = '<div class="meal-monthly-summary-footer-range-prompt meal-monthly-summary-footer-range-prompt--error">Не удалось загрузить выбранный период</div>';
+                }
+            }
+        } finally {
+            if (
+                footer.isConnected
+                && Number(footer.dataset.rangeRequestToken || 0) === requestToken
+            ) {
+                footer.classList.remove('is-loading');
+            }
+        }
+    }
+
+    function closeRangePicker() {
+        if (!rangePickerOverlay) return;
+        const overlay = rangePickerOverlay;
+        rangePickerOverlay = null;
+        overlay.classList.remove('open');
+        window.setTimeout(() => overlay.remove(), 180);
+    }
+
+    function openFooterRangePicker(onComplete) {
+        closeMonthPicker();
+        closeRangePicker();
+
+        let calendarMonth = getMonthStart(parseLocalDate(
+            footerCustomRange.end
+            || footerCustomRange.start
+            || getMealSummaryRangeAnchor(visibleMonth, state.mealSummarySelectedDate, todayStr)
+        ));
+        let draftStart = '';
+        let draftEnd = '';
+
+        const overlay = createElement('div', 'meal-summary-range-picker-overlay');
+        overlay.setAttribute('role', 'dialog');
+        overlay.setAttribute('aria-modal', 'true');
+        overlay.setAttribute('aria-label', 'Выбор периода');
+        const panel = createElement('div', 'meal-summary-range-picker');
+        const panelHead = createElement('div', 'meal-summary-range-picker-head');
+        const titleWrap = createElement('div', 'meal-summary-range-picker-heading');
+        const title = createElement('strong', '', 'Выберите период');
+        const instruction = createElement('span', '', 'Сначала выберите дату начала');
+        titleWrap.append(title, instruction);
+        const closeBtn = createElement('button', 'meal-summary-range-picker-close');
+        closeBtn.type = 'button';
+        closeBtn.setAttribute('aria-label', 'Закрыть');
+        closeBtn.innerHTML = `
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+                <path fill="currentColor" d="M6.7 5.64a.75.75 0 0 0-1.06 1.06L10.94 12l-5.3 5.3a.75.75 0 1 0 1.06 1.06l5.3-5.3l5.3 5.3a.75.75 0 1 0 1.06-1.06l-5.3-5.3l5.3-5.3a.75.75 0 1 0-1.06-1.06l-5.3 5.3z"/>
+            </svg>
+        `;
+        panelHead.append(titleWrap, closeBtn);
+
+        const monthNav = createElement('div', 'meal-summary-range-picker-month-nav');
+        const previousMonthBtn = createElement('button', 'meal-summary-range-picker-nav-btn');
+        previousMonthBtn.type = 'button';
+        previousMonthBtn.setAttribute('aria-label', 'Предыдущий месяц');
+        previousMonthBtn.innerHTML = '<svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><path fill="currentColor" d="M14.7 5.7a1 1 0 0 1 0 1.4L9.8 12l4.9 4.9a1 1 0 1 1-1.4 1.4l-5.6-5.6a1 1 0 0 1 0-1.4l5.6-5.6a1 1 0 0 1 1.4 0"/></svg>';
+        const monthLabel = createElement('strong', 'meal-summary-range-picker-month-label');
+        const nextMonthBtn = createElement('button', 'meal-summary-range-picker-nav-btn');
+        nextMonthBtn.type = 'button';
+        nextMonthBtn.setAttribute('aria-label', 'Следующий месяц');
+        nextMonthBtn.innerHTML = '<svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><path fill="currentColor" d="M9.3 18.3a1 1 0 0 1 0-1.4l4.9-4.9l-4.9-4.9a1 1 0 1 1 1.4-1.4l5.6 5.6a1 1 0 0 1 0 1.4l-5.6 5.6a1 1 0 0 1-1.4 0"/></svg>';
+        monthNav.append(previousMonthBtn, monthLabel, nextMonthBtn);
+
+        const weekdays = createElement('div', 'meal-summary-range-picker-weekdays');
+        ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'].forEach(day => {
+            weekdays.append(createElement('span', '', day));
+        });
+        const calendarGrid = createElement('div', 'meal-summary-range-picker-grid');
+        panel.append(panelHead, monthNav, weekdays, calendarGrid);
+        overlay.append(panel);
+        screen.append(overlay);
+        rangePickerOverlay = overlay;
+
+        const renderCalendar = () => {
+            monthLabel.textContent = formatMealSummaryMonthLabel(calendarMonth);
+            calendarGrid.innerHTML = '';
+            const firstDayOffset = (new Date(
+                calendarMonth.getFullYear(),
+                calendarMonth.getMonth(),
+                1
+            ).getDay() + 6) % 7;
+            for (let index = 0; index < firstDayOffset; index += 1) {
+                calendarGrid.append(createElement('span', 'meal-summary-range-picker-day-spacer'));
+            }
+
+            getMealSummaryMonthDays(calendarMonth).forEach(dateStr => {
+                const date = parseLocalDate(dateStr);
+                const dayBtn = createElement('button', 'meal-summary-range-picker-day', String(date.getDate()));
+                dayBtn.type = 'button';
+                dayBtn.setAttribute('aria-label', dateStr);
+                if (dateStr === todayStr) dayBtn.classList.add('is-today');
+                if (dateStr === draftStart) dayBtn.classList.add('is-start');
+                if (dateStr === draftEnd) dayBtn.classList.add('is-end');
+                if (draftStart && draftEnd && dateStr > draftStart && dateStr < draftEnd) {
+                    dayBtn.classList.add('is-in-range');
+                }
+                dayBtn.onclick = () => {
+                    if (!draftStart || draftEnd) {
+                        draftStart = dateStr;
+                        draftEnd = '';
+                        instruction.textContent = 'Теперь выберите дату окончания';
+                        renderCalendar();
+                        return;
+                    }
+
+                    const normalizedRange = getMealSummaryFooterRange({
+                        filter: MEAL_SUMMARY_RANGE_FILTERS.CUSTOM,
+                        visibleMonth,
+                        customStart: draftStart,
+                        customEnd: dateStr
+                    });
+                    draftStart = normalizedRange.start;
+                    draftEnd = normalizedRange.end;
+                    footerCustomRange = { start: draftStart, end: draftEnd };
+                    instruction.textContent = formatMealSummaryRangeLabel(draftStart, draftEnd);
+                    renderCalendar();
+                    window.setTimeout(() => {
+                        closeRangePicker();
+                        onComplete();
+                    }, 140);
+                };
+                calendarGrid.append(dayBtn);
+            });
+        };
+
+        closeBtn.onclick = closeRangePicker;
+        overlay.onclick = (event) => {
+            if (event.target === overlay) closeRangePicker();
+        };
+        previousMonthBtn.onclick = () => {
+            calendarMonth = addMonths(calendarMonth, -1);
+            renderCalendar();
+        };
+        nextMonthBtn.onclick = () => {
+            calendarMonth = addMonths(calendarMonth, 1);
+            renderCalendar();
+        };
+        renderCalendar();
+        requestAnimationFrame(() => overlay.classList.add('open'));
+    }
+
+    function buildMonthFooter(dailySummary) {
+        const monthStats = getMonthMealsDailySummaryStats(visibleMonth, dailySummary);
+        const footer = createElement('div', 'meal-monthly-summary-footer');
+        activeSummaryFooter = footer;
+        activeVisibleMonthSummary = dailySummary;
+        footer.innerHTML = `
+            <div class="meal-monthly-summary-footer-toolbar">
+                <button class="meal-monthly-summary-footer-title" type="button" aria-haspopup="listbox" aria-expanded="false">
+                    <span class="meal-monthly-summary-footer-title-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" width="17" height="17">${getFooterFilterOption().icon}</svg>
+                    </span>
+                    <span class="meal-monthly-summary-footer-title-label">${getFooterFilterOption().label}</span>
+                    <svg class="meal-monthly-summary-footer-title-chevron" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+                        <path fill="currentColor" d="m7.4 8.6l4.6 4.6l4.6-4.6L18 10l-6 6l-6-6z"/>
+                    </svg>
+                </button>
+                <button class="meal-monthly-summary-footer-range-btn" type="button">
+                    <span class="meal-monthly-summary-footer-range-label">${formatMealSummaryRangeLabel(footerCustomRange.start, footerCustomRange.end)}</span>
+                    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                        <path fill="currentColor" d="M6.75 2a.75.75 0 0 1 .75.75V4h9V2.75a.75.75 0 0 1 1.5 0V4h.25A2.75 2.75 0 0 1 21 6.75v11.5A2.75 2.75 0 0 1 18.25 21H5.75A2.75 2.75 0 0 1 3 18.25V6.75A2.75 2.75 0 0 1 5.75 4H6V2.75A.75.75 0 0 1 6.75 2M4.5 9v9.25c0 .69.56 1.25 1.25 1.25h12.5c.69 0 1.25-.56 1.25-1.25V9z"/>
+                    </svg>
+                </button>
+            </div>
+            <button class="meal-monthly-summary-footer-filter-backdrop" type="button" aria-label="Закрыть фильтр"></button>
+            <div class="meal-monthly-summary-footer-filter-menu" role="listbox">
+                ${footerFilterOptions.map(option => `
+                    <button class="meal-monthly-summary-footer-filter-option${option.value === footerRangeFilter ? ' is-selected' : ''}" type="button" role="option" aria-selected="${option.value === footerRangeFilter}" data-filter="${option.value}">
+                        <span class="meal-monthly-summary-footer-filter-option-icon" aria-hidden="true">
+                            <svg viewBox="0 0 24 24" width="18" height="18">${option.icon}</svg>
+                        </span>
+                        <span>${option.label}</span>
+                        <svg class="meal-monthly-summary-footer-filter-option-check" viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+                            <path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="m5 12l4 4L19 6"/>
+                        </svg>
+                    </button>
+                `).join('')}
+            </div>
+            <div class="meal-monthly-summary-footer-stats"></div>
+        `;
+
+        const filterBtn = footer.querySelector('.meal-monthly-summary-footer-title');
+        const filterMenu = footer.querySelector('.meal-monthly-summary-footer-filter-menu');
+        const filterBackdrop = footer.querySelector('.meal-monthly-summary-footer-filter-backdrop');
+        const rangeBtn = footer.querySelector('.meal-monthly-summary-footer-range-btn');
+
+        const closeFilterMenu = () => {
+            footer.classList.remove('is-filter-open');
+            filterBtn.setAttribute('aria-expanded', 'false');
+        };
+        const syncFooterControls = () => {
+            const selectedOption = getFooterFilterOption();
+            footer.querySelector('.meal-monthly-summary-footer-title-icon svg').innerHTML = selectedOption.icon;
+            footer.querySelector('.meal-monthly-summary-footer-title-label').textContent = selectedOption.label;
+            rangeBtn.classList.toggle('is-visible', footerRangeFilter === MEAL_SUMMARY_RANGE_FILTERS.CUSTOM);
+            footer.querySelector('.meal-monthly-summary-footer-range-label').textContent = formatMealSummaryRangeLabel(
+                footerCustomRange.start,
+                footerCustomRange.end
+            );
+            filterMenu.querySelectorAll('.meal-monthly-summary-footer-filter-option').forEach(optionBtn => {
+                const isSelected = optionBtn.dataset.filter === footerRangeFilter;
+                optionBtn.classList.toggle('is-selected', isSelected);
+                optionBtn.setAttribute('aria-selected', String(isSelected));
+            });
+        };
+
+        filterBtn.onclick = () => {
+            const shouldOpen = !footer.classList.contains('is-filter-open');
+            closeMonthPicker();
+            footer.classList.toggle('is-filter-open', shouldOpen);
+            filterBtn.setAttribute('aria-expanded', String(shouldOpen));
+        };
+        filterBackdrop.onclick = closeFilterMenu;
+        filterMenu.querySelectorAll('.meal-monthly-summary-footer-filter-option').forEach(optionBtn => {
+            optionBtn.onclick = () => {
+                footerRangeFilter = optionBtn.dataset.filter;
+                closeFilterMenu();
+                syncFooterControls();
+                void refreshFooterStats(footer, dailySummary);
+            };
+        });
+        rangeBtn.onclick = () => {
+            openFooterRangePicker(() => {
+                syncFooterControls();
+                void refreshFooterStats(footer, dailySummary);
+            });
+        };
+
+        syncFooterControls();
+        renderFooterStats(footer, monthStats);
+        if (footerRangeFilter !== MEAL_SUMMARY_RANGE_FILTERS.MONTH) {
+            void refreshFooterStats(footer, dailySummary);
+        }
         return footer;
     }
 
@@ -7825,8 +8168,7 @@ function renderMealMonthlySummaryPage() {
             list.append(buildMonthRow(dateStr, dailySummary));
         });
 
-        const monthStats = getMonthMealsDailySummaryStats(visibleMonth, dailySummary);
-        body.append(list, buildMonthFooter(monthStats));
+        body.append(list, buildMonthFooter(dailySummary));
         scrollSummaryViewportToTodayCentered();
     }
 
@@ -7902,6 +8244,7 @@ function renderMealMonthlySummaryPage() {
         visibleMonth = addMonths(visibleMonth, delta);
         setMealSummaryVisibleMonth(visibleMonth);
         screen.scrollTop = 0;
+        closeRangePicker();
         closeMonthPicker();
         syncMonthButtonLabel();
         void loadAndRenderMonth();
@@ -7929,13 +8272,25 @@ function renderMealMonthlySummaryPage() {
     function handleMealMonthIndexUpdated(event) {
         const detail = event?.detail || {};
         if (String(detail.cycleId || '') !== String(state.selectedCycleId || '')) return;
-        if (String(detail.monthKey || '') !== getMealSummaryMonthKey(visibleMonth)) return;
+        const detailMonthKey = String(detail.monthKey || '');
+        const visibleMonthKey = getMealSummaryMonthKey(visibleMonth);
+        const activeRange = getCurrentFooterRange();
+        const rangeMonthKeys = activeRange
+            ? getMealSummaryRangeMonthKeys(activeRange.start, activeRange.end)
+            : [];
+        if (detailMonthKey !== visibleMonthKey && !rangeMonthKeys.includes(detailMonthKey)) return;
         if (monthIndexRefreshTimer) {
             window.clearTimeout(monthIndexRefreshTimer);
         }
         monthIndexRefreshTimer = window.setTimeout(() => {
             monthIndexRefreshTimer = 0;
-            void loadAndRenderMonth({ showLoading: false });
+            if (detailMonthKey === visibleMonthKey) {
+                void loadAndRenderMonth({ showLoading: false });
+                return;
+            }
+            if (activeSummaryFooter?.isConnected && activeVisibleMonthSummary) {
+                void refreshFooterStats(activeSummaryFooter, activeVisibleMonthSummary);
+            }
         }, 80);
     }
 
@@ -7948,6 +8303,7 @@ function renderMealMonthlySummaryPage() {
             window.clearTimeout(monthIndexRefreshTimer);
             monthIndexRefreshTimer = 0;
         }
+        closeRangePicker();
         closeMonthPicker();
         cleanupSticky?.();
     };
