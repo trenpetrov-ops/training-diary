@@ -6,6 +6,18 @@ const firestoreMocks = vi.hoisted(() => ({
     setDoc: vi.fn(async () => {}),
     updateDoc: vi.fn(async () => {}),
     deleteDoc: vi.fn(async () => {}),
+    getDocFromCache: vi.fn(async () => {
+        throw new Error('cache-miss');
+    }),
+    runTransaction: vi.fn(async (_firestore, callback) => callback({
+        get: vi.fn(async () => ({
+            exists: () => false,
+            data: () => ({})
+        })),
+        set: vi.fn(),
+        update: vi.fn(),
+        delete: vi.fn()
+    })),
     batchCommit: vi.fn(async () => {}),
     batchSet: vi.fn(),
     batchUpdate: vi.fn(),
@@ -28,6 +40,8 @@ vi.mock('firebase/firestore', () => ({
     setDoc: firestoreMocks.setDoc,
     updateDoc: firestoreMocks.updateDoc,
     deleteDoc: firestoreMocks.deleteDoc,
+    getDocFromCache: firestoreMocks.getDocFromCache,
+    runTransaction: firestoreMocks.runTransaction,
     writeBatch: vi.fn(() => ({
         set: firestoreMocks.batchSet,
         update: firestoreMocks.batchUpdate,
@@ -126,10 +140,12 @@ describe('durable mutation queue', () => {
             ownerUid: 'owner-1'
         });
 
-        expect(firestoreMocks.updateDoc.mock.calls[0][1]).toEqual({
+        expect(firestoreMocks.updateDoc.mock.calls[0][1]).toMatchObject({
             updatedAt: { _methodName: 'serverTimestamp' },
             removed: { _methodName: 'deleteField' }
         });
+        expect(firestoreMocks.updateDoc.mock.calls[0][1].__tdSync)
+            .toMatchObject({ schemaVersion: 1 });
     });
 
     it('keeps a failed mutation and retries the same queue item', async () => {
@@ -234,12 +250,14 @@ describe('durable mutation queue', () => {
             ownerUid,
             retryNow: true
         });
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        let pendingItems = [];
+        await vi.waitFor(async () => {
+            pendingItems = await queue.listPendingDurableFirestoreMutations({ ownerUid });
+            expect(pendingItems).toHaveLength(0);
+        }, { timeout: 1_000, interval: 5 });
 
-        const pendingItems = await queue.listPendingDurableFirestoreMutations({ ownerUid });
         expect(replay.immediate).toBe(1);
         expect(firestoreMocks.updateDoc).toHaveBeenCalledTimes(2);
-        expect(pendingItems).toHaveLength(0);
     });
 
     it('resets retry backoff when the user saves a newer revision', async () => {

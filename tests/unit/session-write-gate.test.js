@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
     beginSessionWriteCheck,
     clearSessionWriteGate,
     evaluateSessionBoundRecord,
+    getSessionAdjustedNow,
     getSessionWriteRecordContext,
     isLegacySessionClaimPayload,
     isSessionWriteSyncAllowed,
@@ -82,6 +83,28 @@ describe('exclusive session write gate', () => {
             allowed: false,
             action: 'quarantine'
         });
+    });
+
+    it('uses the server clock offset for offline mutation ordering', () => {
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(10_000);
+            markSessionWriteGateVerified({
+                ownerUid: 'owner',
+                deviceId: 'phone',
+                deviceHash: 'hash-phone',
+                sessionVersion: 4,
+                serverNowMs: 15_000
+            });
+            vi.setSystemTime(12_000);
+
+            const context = getSessionWriteRecordContext('owner');
+            expect(context.clockTrusted).toBe(true);
+            expect(context.serverClockOffsetMs).toBe(5_000);
+            expect(getSessionAdjustedNow()).toBe(17_000);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it('quarantines records created before a device session was verified', () => {

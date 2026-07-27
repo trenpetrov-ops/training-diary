@@ -1,13 +1,14 @@
 import { doc } from '../firestore-ops.js';
 import { scheduleDurableFirestoreMutation } from '../durable-mutation-queue.js';
 
-function scheduleReportMutation(reference, operation, data = null) {
+function scheduleReportMutation(reference, operation, data = null, options = {}) {
     return scheduleDurableFirestoreMutation({
         key: `firestore:${reference.path}`,
         firestore: reference.firestore,
         operation,
         path: reference.path,
         data,
+        reconcileMode: options.reconcileMode,
         onError: (error) => {
             console.error(`[report-${operation}] failed:`, error);
         }
@@ -18,7 +19,9 @@ export function createReport(reportsCollection, data) {
     if (!reportsCollection) return Promise.reject(new Error('reports_collection_missing'));
 
     const reportRef = doc(reportsCollection);
-    return scheduleReportMutation(reportRef, 'set', { ...data })
+    return scheduleReportMutation(reportRef, 'set', { ...data }, {
+        reconcileMode: 'create-if-absent'
+    })
         .then(() => reportRef);
 }
 

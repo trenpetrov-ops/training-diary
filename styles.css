@@ -25499,6 +25499,39 @@ body.report-photo-reorder-lock {
     color: #8a909a;
 }
 
+.sync-history-item__conflict-actions {
+    margin-top: 9px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+}
+
+.sync-history-item__conflict-btn {
+    min-height: 30px;
+    padding: 0 10px;
+    border: 1px solid #e1e3e7;
+    border-radius: 9px;
+    color: #555b65;
+    background: #f3f4f6;
+    font-size: 11px;
+    line-height: 1;
+    font-weight: 650;
+}
+
+.sync-history-item__conflict-btn--primary {
+    color: #fff;
+    border-color: #398bd6;
+    background: #4394df;
+}
+
+.sync-history-item__conflict-btn:active {
+    transform: scale(0.97);
+}
+
+.sync-history-item__conflict-btn:disabled {
+    opacity: 0.55;
+}
+
 .sync-history-item__retry {
     width: 34px;
     height: 34px;

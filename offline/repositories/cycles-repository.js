@@ -7,13 +7,14 @@ import {
 } from '../firestore-ops.js';
 import { scheduleDurableFirestoreMutation } from '../durable-mutation-queue.js';
 
-function scheduleCycleMutation(reference, operation, data = null) {
+function scheduleCycleMutation(reference, operation, data = null, options = {}) {
     return scheduleDurableFirestoreMutation({
         key: `firestore:${reference.path}`,
         firestore: reference.firestore,
         operation,
         path: reference.path,
         data,
+        reconcileMode: options.reconcileMode,
         onError: (error) => {
             console.error(`[cycle-${operation}] failed:`, error);
         }
@@ -42,7 +43,9 @@ export async function createCycle(firestoreDb, cyclesCollection, cycleData, opti
     }
 
     const cycleRef = doc(cyclesCollection);
-    await scheduleCycleMutation(cycleRef, 'set', { ...cycleData });
+    await scheduleCycleMutation(cycleRef, 'set', { ...cycleData }, {
+        reconcileMode: 'create-if-absent'
+    });
     return cycleRef;
 }
 

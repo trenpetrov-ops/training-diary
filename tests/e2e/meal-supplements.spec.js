@@ -1,0 +1,67 @@
+import { test, expect } from '@playwright/test';
+import {
+    enterOwnMode,
+    openBottomNavPage,
+    provisionE2eAccount
+} from './support/emulator-fixture.js';
+
+test.beforeEach(async ({ page }, testInfo) => {
+    const account = await provisionE2eAccount(testInfo);
+    await enterOwnMode(page, account);
+});
+
+test('meal page renders week, macros and base meal cards', async ({ page }) => {
+    await openBottomNavPage(page, 'meal-btn', '.meal-page');
+
+    await expect(page.locator('.week-row .week-day-item')).toHaveCount(7);
+    await expect(page.locator('#meal-macros-row')).toBeVisible();
+    await expect(page.locator('.meal-card')).toHaveCount(3);
+    await expect(page.locator('.navigation')).toBeVisible();
+});
+
+test('meal add control opens product search and back restores meal page', async ({ page }) => {
+    await openBottomNavPage(page, 'meal-btn', '.meal-page');
+    await page.locator('.meal-add-icon').first().click();
+
+    await expect(page.locator('.meal-search-screen')).toBeVisible();
+    await expect(page.locator('.navigation')).toBeHidden();
+    await page.locator('.meal-search-back-btn').click();
+    await expect(page.locator('.meal-page')).toBeVisible();
+    await expect(page.locator('.navigation')).toBeVisible();
+});
+
+test('meal goal page can be opened and returned without stale scroll lock', async ({ page }) => {
+    await openBottomNavPage(page, 'meal-btn', '.meal-page');
+    await page.locator('#meal-target-btn').click();
+    await expect(page.locator('.meal-goal-page')).toBeVisible();
+    await page.locator('.meal-search-back-btn').click();
+
+    await expect(page.locator('.meal-page')).toBeVisible();
+    await expect.poll(() => page.evaluate(() => document.body.style.overflow)).not.toBe('hidden');
+});
+
+test('supplements calendar renders seeded plan and keeps navigation visible', async ({ page }) => {
+    await openBottomNavPage(page, 'supplements-btn', '.supplements-page');
+
+    await expect(page.locator('.supplement-calendar-day')).not.toHaveCount(0);
+    await expect(page.locator('.navigation')).toBeVisible();
+    await expect(page.locator('#supplements-btn')).toHaveClass(/active/);
+});
+
+test('supplements table switch renders dose cells', async ({ page }) => {
+    await openBottomNavPage(page, 'supplements-btn', '.supplements-page');
+    await page.locator('.supplements-topbar-table-btn').click();
+
+    await expect(page.locator('#supplement-table-wrapper')).toBeVisible();
+    await expect(page.locator('.supplement-plan-table')).toBeVisible();
+    await expect(page.locator('.supplement-dose-cell-btn')).not.toHaveCount(0);
+});
+
+test('returning from supplements restores programs and bottom navigation', async ({ page }) => {
+    await openBottomNavPage(page, 'supplements-btn', '.supplements-page');
+    await page.locator('#programs-btn').click();
+
+    await expect(page.locator('#cycles-content')).toBeVisible();
+    await expect(page.locator('.navigation')).toBeVisible();
+    await expect(page.locator('#programs-btn')).toHaveClass(/active/);
+});

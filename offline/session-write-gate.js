@@ -9,6 +9,8 @@ let gateState = {
     deviceId: '',
     deviceHash: '',
     sessionVersion: 0,
+    serverClockOffsetMs: 0,
+    clockTrusted: false,
     verifiedAt: 0,
     reason: ''
 };
@@ -65,6 +67,8 @@ function readLease(ownerUid) {
             deviceId,
             deviceHash,
             sessionVersion,
+            serverClockOffsetMs: Number(parsed?.serverClockOffsetMs) || 0,
+            clockTrusted: parsed?.clockTrusted === true,
             verifiedAt: Math.max(0, Number(parsed?.verifiedAt) || 0)
         };
     } catch (_) {
@@ -146,6 +150,8 @@ export function beginSessionWriteCheck(options = {}) {
         deviceId,
         deviceHash: trustedLease?.deviceHash || '',
         sessionVersion: trustedLease?.sessionVersion || 0,
+        serverClockOffsetMs: trustedLease?.serverClockOffsetMs || 0,
+        clockTrusted: trustedLease?.clockTrusted === true,
         verifiedAt: trustedLease?.verifiedAt || 0,
         reason: offline ? 'offline' : 'session-check'
     });
@@ -163,6 +169,10 @@ export function markSessionWriteGateOffline(options = {}) {
         deviceId,
         deviceHash: trustedLease?.deviceHash || gateState.deviceHash || '',
         sessionVersion: trustedLease?.sessionVersion || gateState.sessionVersion || 0,
+        serverClockOffsetMs: trustedLease?.serverClockOffsetMs
+            ?? gateState.serverClockOffsetMs
+            ?? 0,
+        clockTrusted: trustedLease?.clockTrusted === true || gateState.clockTrusted === true,
         verifiedAt: trustedLease?.verifiedAt || gateState.verifiedAt || 0,
         reason: 'offline'
     });
@@ -173,6 +183,9 @@ export function markSessionWriteGateVerified(options = {}) {
     const deviceId = normalizeString(options.deviceId || gateState.deviceId);
     const deviceHash = normalizeString(options.deviceHash);
     const sessionVersion = normalizeVersion(options.sessionVersion);
+    const serverNowMs = Number(options.serverNowMs);
+    const clockTrusted = Number.isFinite(serverNowMs) && serverNowMs > 0;
+    const serverClockOffsetMs = clockTrusted ? serverNowMs - Date.now() : 0;
     if (!ownerUid || !deviceId || !deviceHash || !sessionVersion) {
         throw new Error('session_write_gate_verification_incomplete');
     }
@@ -182,6 +195,8 @@ export function markSessionWriteGateVerified(options = {}) {
         deviceId,
         deviceHash,
         sessionVersion,
+        serverClockOffsetMs,
+        clockTrusted,
         verifiedAt: Date.now()
     };
     writeLease(lease);
@@ -216,6 +231,8 @@ export function clearSessionWriteGate(options = {}) {
         deviceId: '',
         deviceHash: '',
         sessionVersion: 0,
+        serverClockOffsetMs: 0,
+        clockTrusted: false,
         verifiedAt: 0,
         reason: ''
     });
@@ -241,10 +258,19 @@ export function getSessionWriteRecordContext(ownerUid = '') {
         originDeviceId: gateState.deviceId || '',
         originDeviceHash: gateState.deviceHash || '',
         sessionVersion: gateState.sessionVersion || 0,
+        serverClockOffsetMs: Number(gateState.serverClockOffsetMs) || 0,
+        clockTrusted: gateState.clockTrusted === true,
         sessionStatus: status,
         shouldQuarantine: status === 'revoked',
         canSynchronize: isSessionWriteSyncAllowed(uid)
     };
+}
+
+export function getSessionAdjustedNow() {
+    const offset = gateState.clockTrusted === true
+        ? Number(gateState.serverClockOffsetMs) || 0
+        : 0;
+    return Date.now() + offset;
 }
 
 export function evaluateSessionBoundRecord(record = {}) {

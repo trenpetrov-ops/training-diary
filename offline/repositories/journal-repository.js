@@ -4,13 +4,14 @@ import {
     scheduleDurableFirestoreMutation
 } from '../durable-mutation-queue.js';
 
-function scheduleJournalMutation(reference, operation, data = null) {
+function scheduleJournalMutation(reference, operation, data = null, options = {}) {
     return scheduleDurableFirestoreMutation({
         key: `firestore:${reference.path}`,
         firestore: reference.firestore,
         operation,
         path: reference.path,
         data,
+        reconcileMode: options.reconcileMode,
         onError: (error) => {
             console.error(`[journal-${operation}] failed:`, error);
         }
@@ -21,7 +22,9 @@ export function createJournalRecord(journalCollection, data) {
     if (!journalCollection) return Promise.reject(new Error('journal_collection_missing'));
 
     const recordRef = doc(journalCollection);
-    return scheduleJournalMutation(recordRef, 'set', { ...data })
+    return scheduleJournalMutation(recordRef, 'set', { ...data }, {
+        reconcileMode: 'create-if-absent'
+    })
         .then(() => recordRef);
 }
 

@@ -1,13 +1,14 @@
 import { doc } from '../firestore-ops.js';
 import { scheduleDurableFirestoreMutation } from '../durable-mutation-queue.js';
 
-function scheduleClientMutation(reference, operation, data = null) {
+function scheduleClientMutation(reference, operation, data = null, options = {}) {
     return scheduleDurableFirestoreMutation({
         key: `firestore:${reference.path}`,
         firestore: reference.firestore,
         operation,
         path: reference.path,
         data,
+        reconcileMode: options.reconcileMode,
         onError: (error) => {
             console.error(`[client-${operation}] failed:`, error);
         }
@@ -18,7 +19,9 @@ export function createClient(clientsCollection, data) {
     if (!clientsCollection) return Promise.reject(new Error('clients_collection_missing'));
 
     const clientRef = doc(clientsCollection);
-    return scheduleClientMutation(clientRef, 'set', { ...data })
+    return scheduleClientMutation(clientRef, 'set', { ...data }, {
+        reconcileMode: 'create-if-absent'
+    })
         .then(() => clientRef);
 }
 

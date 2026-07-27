@@ -49,6 +49,7 @@ export function createProgram(programsCollection, data) {
         operation: 'set',
         path: programRef.path,
         data: { ...data },
+        reconcileMode: 'create-if-absent',
         onError: (error) => console.error('[program-create] failed:', error)
     }).then(() => programRef);
 }

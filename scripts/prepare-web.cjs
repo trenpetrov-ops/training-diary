@@ -4,6 +4,8 @@
  */
 const fs = require('fs');
 const path = require('path');
+const { injectBuildStampMeta } = require('./build-stamp.cjs');
+const { injectE2eCsp } = require('./e2e-build.cjs');
 
 const root = path.join(__dirname, '..');
 const www = path.join(root, 'www');
@@ -47,10 +49,10 @@ for (const f of files) {
 const builtIndexPath = path.join(www, 'index.html');
 if (fs.existsSync(builtIndexPath)) {
   const html = fs.readFileSync(builtIndexPath, 'utf8');
-  const buildStampScript = `    <script>window.__TD_BUILD_STAMP__ = ${JSON.stringify(buildStamp)};</script>\n`;
-  const patchedHtml = html.includes('</head>')
-    ? html.replace('</head>', `${buildStampScript}</head>`)
-    : `${buildStampScript}${html}`;
+  const stampedHtml = injectBuildStampMeta(html, buildStamp);
+  const patchedHtml = process.env.VITE_TD_E2E === '1'
+    ? injectE2eCsp(stampedHtml)
+    : stampedHtml;
   fs.writeFileSync(builtIndexPath, patchedHtml, 'utf8');
 }
 

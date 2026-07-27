@@ -177,7 +177,14 @@ describe('support and global catalog rules', () => {
             status: 'new',
             message: 'Подробное описание ошибки',
             attachments: [],
-            user: { uid: 'owner' }
+            user: { uid: 'owner' },
+            __tdSync: {
+                schemaVersion: 1,
+                operationId: 'ticket-op',
+                mutationAt: 1000,
+                sessionVersion: 1,
+                clockTrusted: true
+            }
         }));
         await assertFails(updateDoc(ticketRef, { status: 'closed' }));
     });
@@ -287,6 +294,13 @@ describe('supplement structure operation rules', () => {
                 entities: { upserts: [], deletes: [] },
                 days: { upserts: [], deletes: [] },
                 merges: { upserts: [], deletes: [] }
+            },
+            __tdSync: {
+                schemaVersion: 1,
+                operationId: 'structure-op',
+                mutationAt: 1000,
+                sessionVersion: 1,
+                clockTrusted: true
             }
         };
 

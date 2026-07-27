@@ -40,3 +40,14 @@ test('CSP blocks an inline event handler even if unsafe HTML is introduced later
     await page.waitForTimeout(250);
     expect(await page.evaluate(() => window.__cspProbeExecuted)).toBe(false);
 });
+
+test('production build exposes its stamp through CSP-safe metadata', async ({ page }) => {
+    await page.goto('/');
+
+    const buildStamp = await page
+        .locator('meta[name="td-build-stamp"]')
+        .getAttribute('content');
+
+    expect(buildStamp).toMatch(/^\d{10,}$/);
+    expect(await page.evaluate(() => window.__TD_BUILD_STAMP__)).toBeUndefined();
+});

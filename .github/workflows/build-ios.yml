@@ -39,7 +39,7 @@ jobs:
         run: npx playwright install webkit
 
       - name: Run critical mobile scenarios
-        run: npx playwright test --config playwright.config.mjs
+        run: npm run test:e2e
 
       - name: Add iOS platform if missing
         run: |

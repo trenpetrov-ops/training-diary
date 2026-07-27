@@ -269,6 +269,7 @@ function writeSupplementStructureOperation(cycleRef, previousPlan, nextPlan, opt
             updatedAt: serverTimestamp()
         },
         merge: false,
+        reconcileMode: 'create-if-absent',
         onError: (error) => {
             console.error('[supplement-structure-v3-save] failed:', error);
         }

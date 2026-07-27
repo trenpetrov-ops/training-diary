@@ -9,13 +9,14 @@ function rejectGlobalOffline() {
     return Promise.reject(error);
 }
 
-function schedulePrivateLibraryMutation(reference, operation, data = null) {
+function schedulePrivateLibraryMutation(reference, operation, data = null, options = {}) {
     return scheduleDurableFirestoreMutation({
         key: `firestore:${reference.path}`,
         firestore: reference.firestore,
         operation,
         path: reference.path,
         data,
+        reconcileMode: options.reconcileMode,
         onError: (error) => {
             console.error(`[meal-library-${operation}] failed:`, error);
         }
@@ -25,7 +26,9 @@ function schedulePrivateLibraryMutation(reference, operation, data = null) {
 export function createMealLibraryFood(foodsCollection, payload) {
     if (!foodsCollection) return Promise.reject(new Error('meal_library_foods_missing'));
     const foodRef = doc(foodsCollection);
-    return schedulePrivateLibraryMutation(foodRef, 'set', { ...payload })
+    return schedulePrivateLibraryMutation(foodRef, 'set', { ...payload }, {
+        reconcileMode: 'create-if-absent'
+    })
         .then(() => foodRef);
 }
 
@@ -44,7 +47,9 @@ export function deleteMealLibraryFood(foodRef) {
 export function createMealLibraryRecipe(recipesCollection, payload) {
     if (!recipesCollection) return Promise.reject(new Error('meal_library_recipes_missing'));
     const recipeRef = doc(recipesCollection);
-    return schedulePrivateLibraryMutation(recipeRef, 'set', { ...payload })
+    return schedulePrivateLibraryMutation(recipeRef, 'set', { ...payload }, {
+        reconcileMode: 'create-if-absent'
+    })
         .then(() => recipeRef);
 }
 

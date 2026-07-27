@@ -11,6 +11,7 @@ export function createSupportTicket(supportCollection, data) {
         operation: 'set',
         path: ticketRef.path,
         data: { ...data },
+        reconcileMode: 'create-if-absent',
         onError: (error) => {
             console.error('[support-ticket-create] failed:', error);
         }

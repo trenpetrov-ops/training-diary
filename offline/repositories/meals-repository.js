@@ -69,6 +69,7 @@ export function saveMealsDataDocument(cycleRef, dateStr, mealsData, options = {}
         operation: hasContent ? 'set' : 'delete',
         path: mealRef.path,
         data: hasContent ? snapshot : null,
+        reconcileMode: hasContent ? 'three-way' : 'merge-delete',
         onError: (error) => {
             console.error('[meal-save-document] failed:', error);
         }
@@ -91,6 +92,7 @@ export function queueMealsDataSave(cycleRef, dateStr, mealsData, options = {}) {
         operation: hasContent ? 'set' : 'delete',
         path: mealRef.path,
         data: hasContent ? snapshot : null,
+        reconcileMode: hasContent ? 'three-way' : 'merge-delete',
         delayMs
     }).catch((error) => {
         console.error('[meal-save] failed:', error);

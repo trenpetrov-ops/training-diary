@@ -1,4 +1,5 @@
 const admin = require('firebase-admin');
+const { FieldPath, FieldValue } = require('firebase-admin/firestore');
 const { onRequest } = require('firebase-functions/v2/https');
 const { onDocumentDeleted, onDocumentWritten } = require('firebase-functions/v2/firestore');
 const { onSchedule } = require('firebase-functions/v2/scheduler');
@@ -161,14 +162,14 @@ async function checkAndIncrementQuota(uid, cost = 1) {
       usedCalls: used + cost,
       dailyLimit: DAILY_LIMIT,
       day,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      updatedAt: FieldValue.serverTimestamp()
     }, { merge: true });
     tx.set(userRef, {
       uid,
       usedCalls: userUsed + cost,
       dailyLimit: PER_USER_DAILY_LIMIT,
       day,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      updatedAt: FieldValue.serverTimestamp()
     }, { merge: true });
 
     return {
@@ -494,7 +495,7 @@ exports.appleHealthImport = onRequest(
                 await tokenMapRef.set({
                   uid: resolvedUid,
                   source: 'server_repair',
-                  updatedAt: admin.firestore.FieldValue.serverTimestamp()
+                  updatedAt: FieldValue.serverTimestamp()
                 }, { merge: true });
               }
             }
@@ -547,7 +548,7 @@ exports.appleHealthImport = onRequest(
         standHours: toWholeMetric(metrics.standHours, { nullable: true }),
         source: 'apple_shortcuts',
         importSchemaVersion: 2,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        updatedAt: FieldValue.serverTimestamp()
       };
 
       const healthRef = db.doc(`artifacts/${APP_ARTIFACT_ID}/users/${uid}/healthDaily/${date}`);
@@ -656,15 +657,15 @@ exports.claimExclusiveSession = onRequest(
             ? Math.max(currentMinAuthTime, authTime)
             : authTime,
           version,
-          lastSeenAt: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp()
+          lastSeenAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp()
         };
         if (!sameDevice) {
-          payload.claimedAt = admin.firestore.FieldValue.serverTimestamp();
+          payload.claimedAt = FieldValue.serverTimestamp();
         }
 
         if (!snap.exists) {
-          payload.createdAt = admin.firestore.FieldValue.serverTimestamp();
+          payload.createdAt = FieldValue.serverTimestamp();
         }
         if (platform) {
           payload.platform = platform;
@@ -702,6 +703,7 @@ exports.claimExclusiveSession = onRequest(
         );
       }
       delete claimResult.requiresSessionToken;
+      claimResult.serverNowMs = Date.now();
 
       return jsonResponse(res, 200, claimResult);
     } catch (error) {
@@ -780,6 +782,7 @@ exports.validateExclusiveSession = onRequest(
         deviceHash,
         version,
         authTime,
+        serverNowMs: Date.now(),
         reauthCustomToken: requiresSessionToken
           ? await createExclusiveSessionCustomToken(uid, version, deviceHash)
           : null
@@ -787,8 +790,8 @@ exports.validateExclusiveSession = onRequest(
 
       await sessionRef.set({
         activeDeviceHash: deviceHash,
-        lastSeenAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        lastSeenAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp()
       }, { merge: true });
 
       return jsonResponse(res, 200, payload);
@@ -838,12 +841,12 @@ exports.releaseExclusiveSession = onRequest(
         }
 
         tx.set(sessionRef, {
-          activeDeviceId: admin.firestore.FieldValue.delete(),
-          activeDeviceHash: admin.firestore.FieldValue.delete(),
-          deviceLabel: admin.firestore.FieldValue.delete(),
-          platform: admin.firestore.FieldValue.delete(),
-          signedOutAt: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp()
+          activeDeviceId: FieldValue.delete(),
+          activeDeviceHash: FieldValue.delete(),
+          deviceLabel: FieldValue.delete(),
+          platform: FieldValue.delete(),
+          signedOutAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp()
         }, { merge: true });
         return { ok: true, released: true };
       });
@@ -1044,7 +1047,7 @@ async function runGlobalFoodSearchIndexMigration({
   try {
     for (let page = 0; page < safeMaxPages; page += 1) {
       let pageQuery = catalog
-        .orderBy(admin.firestore.FieldPath.documentId())
+        .orderBy(FieldPath.documentId())
         .limit(safeBatchSize);
       if (lastDocumentId) {
         pageQuery = pageQuery.startAfter(lastDocumentId);
@@ -1059,12 +1062,12 @@ async function runGlobalFoodSearchIndexMigration({
           scanned,
           updated,
           pagesProcessed,
-          completedAt: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-          lastError: admin.firestore.FieldValue.delete()
+          completedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+          lastError: FieldValue.delete()
         };
         if (!hasStartedAt) {
-          completedPatch.startedAt = admin.firestore.FieldValue.serverTimestamp();
+          completedPatch.startedAt = FieldValue.serverTimestamp();
         }
         await migrationRef.set(completedPatch, { merge: true });
         return { status: 'completed', scanned, updated, skipped: false };
@@ -1093,14 +1096,14 @@ async function runGlobalFoodSearchIndexMigration({
         updated: nextUpdated,
         pagesProcessed: nextPagesProcessed,
         lastDocumentId: nextLastDocumentId,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        lastError: admin.firestore.FieldValue.delete()
+        updatedAt: FieldValue.serverTimestamp(),
+        lastError: FieldValue.delete()
       };
       if (!hasStartedAt) {
-        progressPatch.startedAt = admin.firestore.FieldValue.serverTimestamp();
+        progressPatch.startedAt = FieldValue.serverTimestamp();
       }
       if (reachedEnd) {
-        progressPatch.completedAt = admin.firestore.FieldValue.serverTimestamp();
+        progressPatch.completedAt = FieldValue.serverTimestamp();
       }
       batch.set(migrationRef, progressPatch, { merge: true });
       await batch.commit();
@@ -1133,7 +1136,7 @@ async function runGlobalFoodSearchIndexMigration({
         pagesProcessed,
         lastDocumentId,
         lastError: String(error?.message || error || 'unknown_error').slice(0, 500),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        updatedAt: FieldValue.serverTimestamp()
       }, { merge: true });
     } catch (stateError) {
       console.error('global food search migration state write failed', stateError);
@@ -1276,7 +1279,7 @@ function storageFileData(file, ownerUid, nowTimestamp) {
     uploaderUid: String(metadata.metadata?.uploaderUid || ''),
     cycleId: String(metadata.metadata?.cycleId || ''),
     lastScannedAt: nowTimestamp,
-    updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    updatedAt: FieldValue.serverTimestamp()
   };
 }
 
@@ -1460,7 +1463,7 @@ async function reconcileOwnerMediaAssets({
       referencesTruncated: referenceCount > MEDIA_REFERENCE_PATH_LIMIT,
       lastScannedAt: nowTimestamp,
       deletedAt: existing.deletedAt || nowTimestamp,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      updatedAt: FieldValue.serverTimestamp()
     }, { merge: true });
     if (referenceCount > 0) stats.missing += 1;
   });
@@ -1588,7 +1591,7 @@ exports.registerUploadedMediaAsset = onObjectFinalized(
           ),
         deletedAt: null,
         lastError: null,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        updatedAt: FieldValue.serverTimestamp()
       }, { merge: true });
     });
   }
@@ -1632,7 +1635,7 @@ exports.markDeletedMediaAsset = onObjectDeleted(
         storagePath,
         status: referenceCount > 0 ? 'missing' : 'deleted',
         deletedAt: admin.firestore.Timestamp.now(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        updatedAt: FieldValue.serverTimestamp()
       }, { merge: true });
     });
   }
@@ -1766,7 +1769,7 @@ async function compactSupplementStructureOperations(documentRef) {
         collectionRef
           .where('kind', '==', 'structure-op-v3')
           .orderBy('updatedAt', 'asc')
-          .orderBy(admin.firestore.FieldPath.documentId(), 'asc')
+          .orderBy(FieldPath.documentId(), 'asc')
           .limit(SUPPLEMENT_STRUCTURE_COMPACTION_BATCH_SIZE + 1)
       ),
       tx.get(
@@ -1804,7 +1807,7 @@ async function compactSupplementStructureOperations(documentRef) {
     if (!selection) return;
 
     const nextGeneration = Number(currentBase?.generation || 0) + 1;
-    const serverTimestamp = admin.firestore.FieldValue.serverTimestamp();
+    const serverTimestamp = FieldValue.serverTimestamp();
     const compactedPlan = selection.checkpoint.plan;
     tx.set(baseRef, {
       kind: 'structure-base-v3',
@@ -1864,7 +1867,7 @@ async function syncSupplementStructureConflictDocuments(baseSnapshot) {
       ? baseData.replayState.conflicts.filter((conflict) => conflict?.key)
       : [];
     const activeDocumentIds = new Set();
-    const serverTimestamp = admin.firestore.FieldValue.serverTimestamp();
+    const serverTimestamp = FieldValue.serverTimestamp();
 
     conflicts.forEach((conflict) => {
       const conflictKey = String(conflict.key || '').trim();

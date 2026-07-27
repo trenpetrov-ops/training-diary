@@ -2,6 +2,7 @@ import {
     createElement,
     getCurrentAuthUid,
     refreshAppSyncDiagnostics,
+    resolveAppSynchronizationConflict,
     retryAppSynchronization,
     showToast
 } from '../script.js';
@@ -90,6 +91,66 @@ function createRetryIcon() {
     return button;
 }
 
+function createConflictActions(entry, list, generation) {
+    const actions = createElement('div', 'sync-history-item__conflict-actions');
+    const keepServer = createElement(
+        'button',
+        'sync-history-item__conflict-btn',
+        'Оставить сервер'
+    );
+    const restoreLocal = createElement(
+        'button',
+        'sync-history-item__conflict-btn sync-history-item__conflict-btn--primary',
+        'Восстановить'
+    );
+    keepServer.type = 'button';
+    restoreLocal.type = 'button';
+
+    const run = async (resolution, button, confirmationText) => {
+        if (!window.confirm(confirmationText)) return;
+        keepServer.disabled = true;
+        restoreLocal.disabled = true;
+        button.classList.add('is-loading');
+        try {
+            const result = await resolveAppSynchronizationConflict(
+                entry.queueKey,
+                resolution
+            );
+            if (result?.ok !== true) {
+                showToast('Не удалось разрешить конфликт.');
+                return;
+            }
+            showToast(
+                resolution === 'keep-server'
+                    ? 'Оставлена серверная версия.'
+                    : 'Локальная версия восстановлена.'
+            );
+            await refreshAppSyncDiagnostics();
+        } catch (error) {
+            console.error('[sync-history] conflict resolution failed:', error);
+            showToast('Не удалось разрешить конфликт.');
+        } finally {
+            button.classList.remove('is-loading');
+            keepServer.disabled = false;
+            restoreLocal.disabled = false;
+            void renderEntries(list, generation);
+        }
+    };
+
+    keepServer.onclick = () => run(
+        'keep-server',
+        keepServer,
+        'Удалить локальное изменение и оставить данные с сервера?'
+    );
+    restoreLocal.onclick = () => run(
+        'apply-local',
+        restoreLocal,
+        'Заменить конфликтующие данные локальной версией с этого устройства?'
+    );
+    actions.append(keepServer, restoreLocal);
+    return actions;
+}
+
 function createSummaryCard(diagnostics = {}) {
     const card = createElement('section', 'sync-history-summary');
     const pendingCount = Number(diagnostics.dataPendingCount || 0)
@@ -163,7 +224,7 @@ async function renderEntries(list, generation) {
             copy.append(createElement(
                 'p',
                 'sync-history-item__detail',
-                'Изменение оставлено на этом устройстве и не отправлено автоматически.'
+                'Автоматически объединить версии не удалось. Выберите нужный вариант.'
             ));
         } else if (entry.status === 'retrying') {
             copy.append(createElement(
@@ -178,6 +239,13 @@ async function renderEntries(list, generation) {
         }
 
         item.append(icon, copy);
+        if (
+            entry.status === 'quarantined'
+            && entry.kind === 'data'
+            && entry.queueKey
+        ) {
+            copy.append(createConflictActions(entry, list, generation));
+        }
         if (['error', 'retrying'].includes(entry.status) && entry.queueKey) {
             const retry = createRetryIcon();
             retry.onclick = async () => {

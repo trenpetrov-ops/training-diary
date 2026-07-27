@@ -302,6 +302,7 @@ import {
     indexedDBLocalPersistence,
     browserSessionPersistence,
     beforeAuthStateChanged,
+    connectAuthEmulator,
     onAuthStateChanged,
     createUserWithEmailAndPassword,
     EmailAuthProvider,
@@ -314,6 +315,7 @@ import {
 } from "firebase/auth";
 import {
     clearIndexedDbPersistence,
+    connectFirestoreEmulator,
     disableNetwork,
     enableNetwork,
     initializeFirestore,
@@ -346,6 +348,7 @@ import {
 
 // 🔥 ДОБАВЛЯЕМ ИМПОРТЫ ДЛЯ FIREBASE STORAGE
 import {
+    connectStorageEmulator,
     getStorage,
     ref,
     uploadBytesResumable,
@@ -404,6 +407,7 @@ import {
     listPendingDurableFirestoreMutations,
     quarantineDurableFirestoreMutations,
     replayDurableFirestoreMutations,
+    resolveQuarantinedDurableMutation,
     retryDurableFirestoreMutation,
     subscribeDurableMutationQueue
 } from './offline/durable-mutation-queue.js';
@@ -622,7 +626,16 @@ document.addEventListener('contextmenu', (e) => e.preventDefault(), { capture: t
 // =================================================================
 // ✅ ВАША РЕАЛЬНАЯ КОНФИГУРАЦИЯ FIREBASE
 // =================================================================
-const firebaseConfig = {
+const TD_E2E_MODE = import.meta.env.VITE_TD_E2E === '1';
+const TD_E2E_PROJECT_ID = 'demo-training-diary-e2e';
+const firebaseConfig = TD_E2E_MODE ? {
+    apiKey: 'demo-api-key',
+    authDomain: `${TD_E2E_PROJECT_ID}.firebaseapp.com`,
+    projectId: TD_E2E_PROJECT_ID,
+    storageBucket: `${TD_E2E_PROJECT_ID}.appspot.com`,
+    messagingSenderId: '000000000000',
+    appId: '1:000000000000:web:e2e000000000000000000'
+} : {
     // ВСТАВЛЕНЫ ВАШИ КЛЮЧИ:
     apiKey: "AIzaSyBRh4hOexYttvkts5AcOxi4bg3Yp7-2d90",
     authDomain: "training-diary-51f0f.firebaseapp.com",
@@ -717,6 +730,12 @@ const db = (() => {
         });
     }
 })();
+const tdE2eEmulatorHost = TD_E2E_MODE
+    ? (window.location.hostname || '127.0.0.1')
+    : '';
+if (TD_E2E_MODE) {
+    connectFirestoreEmulator(db, tdE2eEmulatorHost, 8080);
+}
 let firestoreNetworkGatePromise = disableNetwork(db).catch((error) => {
     console.warn('[session] initial Firestore network pause failed:', error);
 });
@@ -763,6 +782,16 @@ const auth = initializeAuth(app, {
     popupRedirectResolver: undefined
 });
 const storage = getStorage(app);
+if (TD_E2E_MODE) {
+    connectAuthEmulator(auth, `http://${tdE2eEmulatorHost}:9099`, {
+        disableWarnings: true
+    });
+    connectStorageEmulator(storage, tdE2eEmulatorHost, 9199);
+    window.__TD_E2E__ = {
+        enabled: true,
+        projectId: TD_E2E_PROJECT_ID
+    };
+}
 markStartup('firebase-init-end');
 setStartupLoadingStatus('Проверяем вход...');
 
@@ -1263,19 +1292,6 @@ if (state.calendarYear === undefined) {
 }
 
 // Запрещаем двойной тап увеличения
-let lastTouchEnd = 0;
-document.addEventListener('touchend', function (e) {
-    const now = Date.now();
-
-    if (now - lastTouchEnd <= 300) {
-        if (e.cancelable) {
-            e.preventDefault();
-        }
-    }
-
-    lastTouchEnd = now;
-}, { passive: false });
-
 // Запрещаем щипок (pinch zoom)
 document.addEventListener('gesturestart', function (e) {
     e.preventDefault();
@@ -1375,7 +1391,12 @@ function persistLocalBuildTrialBuildStamp(value) {
 
 function getCurrentLocalBuildTrialBuildStamp() {
     try {
-        return String(window.__TD_BUILD_STAMP__ || '').trim();
+        return String(
+            document
+                .querySelector('meta[name="td-build-stamp"]')
+                ?.getAttribute('content')
+            || ''
+        ).trim();
     } catch (_) {
         return '';
     }
@@ -1855,6 +1876,10 @@ export function resolveServerApiUrl(path = '') {
     const normalizedPath = String(path || '').startsWith('/')
         ? String(path || '')
         : `/${String(path || '')}`;
+
+    if (TD_E2E_MODE) {
+        return normalizedPath;
+    }
 
     if (!isCapacitorNativePlatform() && !isLocalDevelopmentHost()) {
         return normalizedPath;
@@ -2895,7 +2920,8 @@ async function finalizeVerifiedExclusiveSession(user, payload = {}) {
         ownerUid: activeUser.uid,
         deviceId,
         deviceHash,
-        sessionVersion
+        sessionVersion,
+        serverNowMs: Number(payload.serverNowMs) || 0
     });
     syncExclusiveSessionWriteGuard();
     const networkReady = await resumeFirestoreNetworkForVerifiedSession(activeUser.uid)
@@ -8307,6 +8333,24 @@ export async function retryAppSynchronization(queueKey = '') {
         && Number(dataResult?.failed || 0) === 0;
     const mediaOk = mediaResult?.ok !== false;
     return { ok: dataOk && mediaOk, dataResult, mediaResult };
+}
+
+export async function resolveAppSynchronizationConflict(queueKey, resolution) {
+    const normalizedResolution = String(resolution || '').trim();
+    if (
+        normalizedResolution !== 'keep-server'
+        && getAppNetworkStatus().online === false
+    ) {
+        showToast('Для проверки конфликта нужен интернет.');
+        return { ok: false, skipped: 'offline' };
+    }
+
+    const result = await resolveQuarantinedDurableMutation(
+        String(queueKey || '').trim(),
+        normalizedResolution
+    );
+    await refreshAppSyncDiagnostics();
+    return result;
 }
 
 export { refreshAppSyncDiagnostics };
@@ -16244,7 +16288,9 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
         const reportsRef = getReportsCollection();
         if (reportsRef) {
             reportsUnsubscribe = onSnapshot(reportsRef, (snapshot) => {
-                state.reports = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+                const nextReports = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+                const reportsChanged = JSON.stringify(state.reports || []) !== JSON.stringify(nextReports);
+                state.reports = nextReports;
                 const reportMediaUrls = collectReportMediaUrls(state.reports);
                 warmReportMediaFromLocalCache(state.reports, 'reports-listener');
                 if (reportMediaUrls.length > 0 && getAppNetworkStatus().online !== false) {
@@ -16257,7 +16303,7 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
                         console.warn('[reports] media cache preload failed:', error);
                     });
                 }
-                if (state.currentPage === 'reports') render();
+                if (state.currentPage === 'reports' && reportsChanged) render();
             });
         }
     }
@@ -16711,7 +16757,9 @@ export function renderTopBar() {
             </svg>
         `;
         editBtn.disabled = !selectedReport;
-        editBtn.onclick = () => window.editSelectedReportDetailsPage?.();
+        editBtn.addEventListener('click', () => {
+            window.editSelectedReportDetailsPage?.();
+        });
         topBar.appendChild(editBtn);
 
         root.prepend(topBar);
@@ -16979,7 +17027,7 @@ async function syncWebServiceWorkerRegistration() {
   if (isCapacitorNativePlatform()) return;
 
   try {
-    if (isViteDevServer) {
+    if (isViteDevServer || TD_E2E_MODE) {
       const registrations = await navigator.serviceWorker.getRegistrations();
       await Promise.all(registrations.map((registration) => registration.unregister()));
       try {
