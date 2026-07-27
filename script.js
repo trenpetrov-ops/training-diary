@@ -18439,10 +18439,17 @@ function openPasswordResetModal(initialEmail = '') {
 }
 
 async function submitEmailPasswordLogin(email, password) {
-    pendingExclusiveSessionLoginAttempt = {
+    let settleSessionReady = () => {};
+    const sessionReadyPromise = new Promise((resolve) => {
+        settleSessionReady = resolve;
+    });
+    const loginAttempt = {
         mode: 'email-password-login',
-        startedAt: Date.now()
+        startedAt: Date.now(),
+        sessionReadyPromise,
+        settleSessionReady
     };
+    pendingExclusiveSessionLoginAttempt = loginAttempt;
 
     try {
         const cred = await signInWithEmailAndPassword(auth, email, password);
@@ -18452,18 +18459,35 @@ async function submitEmailPasswordLogin(email, password) {
             ignoreOfflineGuard: true,
             adoptLegacy: true
         });
-        if (sessionClaim?.error === 'stale_session' || auth.currentUser?.uid !== cred.user.uid) {
+        const sessionReady = (
+            !sessionClaim?.error
+            && auth.currentUser?.uid === cred.user.uid
+            && isSessionWriteSyncAllowed(cred.user.uid)
+        );
+        loginAttempt.settleSessionReady({
+            ok: sessionReady,
+            uid: cred.user.uid,
+            error: sessionClaim?.error || ''
+        });
+        if (!sessionReady || sessionClaim?.error === 'stale_session') {
             return { ok: false, cancelled: true };
         }
         showToast('Вход выполнен успешно!');
         return { ok: true };
     } catch (error) {
+        loginAttempt.settleSessionReady({
+            ok: false,
+            error: error?.code || error?.message || String(error || 'unknown')
+        });
         if (error?.code === 'exclusive_session_takeover_cancelled' || error?.message === 'exclusive_session_takeover_cancelled') {
             return { ok: false, cancelled: true };
         }
         throw error;
     } finally {
-        pendingExclusiveSessionLoginAttempt = null;
+        loginAttempt.settleSessionReady({ ok: false, error: 'login-finished-without-session' });
+        if (pendingExclusiveSessionLoginAttempt === loginAttempt) {
+            pendingExclusiveSessionLoginAttempt = null;
+        }
     }
 }
 
@@ -18755,6 +18779,22 @@ onAuthStateChanged(auth, async (user) => {
             return null;
         });
         markStartup('session-meta-end', { runId: bootstrapRunId });
+
+        const pendingLoginAttempt = pendingExclusiveSessionLoginAttempt;
+        if (pendingLoginAttempt?.sessionReadyPromise) {
+            setStartupLoadingStatus('Подтверждаем сессию...');
+            const sessionReady = await pendingLoginAttempt.sessionReadyPromise;
+            if (
+                bootstrapRunId !== authBootstrapRunId
+                || auth.currentUser?.uid !== user.uid
+            ) {
+                return;
+            }
+            if (!sessionReady?.ok || !isSessionWriteSyncAllowed(user.uid)) {
+                throw new Error(sessionReady?.error || 'exclusive_session_login_not_ready');
+            }
+        }
+
         if (isSessionWriteSyncAllowed(user.uid)) {
             await resumeFirestoreNetworkForVerifiedSession(user.uid);
             attachExclusiveSessionListener(user);
