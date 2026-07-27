@@ -1,0 +1,225 @@
+import { describe, expect, it } from 'vitest';
+
+import { buildDurableMutationChangeSummary } from '../../offline/sync-change-summary.js';
+
+function mealRecord(data, baseData = {}, overrides = {}) {
+    return {
+        path: 'artifacts/app/users/user/cycles/cycle/meals/2026-07-27',
+        operation: 'set',
+        data,
+        baseSnapshot: {
+            captured: true,
+            exists: true,
+            data: baseData
+        },
+        ...overrides
+    };
+}
+
+describe('sync change summary', () => {
+    it('describes an added product with its meal, amount and date', () => {
+        const result = buildDurableMutationChangeSummary(mealRecord({
+            meal2: [{
+                id: 'chicken-1',
+                foodId: 'chicken',
+                name: 'Куриная грудка',
+                grams: 70,
+                baseUnit: 'г'
+            }]
+        }));
+
+        expect(result).toMatchObject({
+            category: 'meal',
+            dateLabel: '27.07.2026',
+            exact: true,
+            totalChanges: 1
+        });
+        expect(result.lines).toEqual([{
+            title: 'Добавлено «Куриная грудка»',
+            detail: 'Приём 2 · 70 г'
+        }]);
+    });
+
+    it('shows the previous and new product amount', () => {
+        const before = {
+            id: 'chicken-1',
+            foodId: 'chicken',
+            name: 'Куриная грудка',
+            grams: 50,
+            baseUnit: 'г'
+        };
+        const result = buildDurableMutationChangeSummary(mealRecord(
+            { meal1: [{ ...before, grams: 70 }] },
+            { meal1: [before] }
+        ));
+
+        expect(result.lines).toEqual([{
+            title: 'Изменено количество «Куриная грудка»',
+            detail: 'Приём 1 · 50 г → 70 г'
+        }]);
+    });
+
+    it('describes moving a product to another meal', () => {
+        const chicken = {
+            id: 'chicken-1',
+            foodId: 'chicken',
+            name: 'Куриная грудка',
+            grams: 70,
+            baseUnit: 'г'
+        };
+        const result = buildDurableMutationChangeSummary(mealRecord(
+            { meal2: [chicken] },
+            { meal1: [chicken] }
+        ));
+
+        expect(result.lines).toEqual([{
+            title: 'Перенесено «Куриная грудка»',
+            detail: 'Приём 1 → Приём 2 · 70 г'
+        }]);
+    });
+
+    it('does not claim an addition when the original snapshot is unavailable', () => {
+        const result = buildDurableMutationChangeSummary(mealRecord(
+            {
+                meal2: [{
+                    id: 'rice-1',
+                    name: 'Рис',
+                    grams: 50,
+                    baseUnit: 'г'
+                }]
+            },
+            {},
+            {
+                baseSnapshot: {
+                    captured: false,
+                    exists: false,
+                    data: null
+                }
+            }
+        ));
+
+        expect(result.exact).toBe(false);
+        expect(result.lines[0]).toEqual({
+            title: 'Сохранено «Рис»',
+            detail: 'Приём 2 · 50 г'
+        });
+    });
+
+    it('describes a supplement marked as taken without exposing the cycle document', () => {
+        const result = buildDurableMutationChangeSummary({
+            path: 'artifacts/app/users/user/cycles/cycle-1',
+            operation: 'update',
+            data: {
+                'supplementIntake.d_27072026.i_magnesium': {
+                    taken: true,
+                    updatedAt: 1000
+                }
+            },
+            changeContext: {
+                category: 'supplements',
+                events: [{
+                    key: 'intake:27.07.2026:magnesium',
+                    type: 'intake',
+                    dateStr: '27.07.2026',
+                    supplementName: 'Магний',
+                    supplementId: 'magnesium',
+                    taken: true
+                }]
+            }
+        });
+
+        expect(result).toMatchObject({
+            category: 'supplements',
+            sectionTitle: 'БАДы',
+            compactTitle: 'Принят «Магний»',
+            compactDetail: 'Дата: 27.07.2026',
+            dateLabel: '27.07.2026',
+            exact: true,
+            totalChanges: 1
+        });
+        expect(result.lines).toEqual([{
+            title: 'Принят «Магний»',
+            detail: 'Дата: 27.07.2026'
+        }]);
+    });
+
+    it('describes cancelling supplement intake', () => {
+        const result = buildDurableMutationChangeSummary({
+            path: 'artifacts/app/users/user/cycles/cycle-1',
+            operation: 'update',
+            data: {},
+            changeContext: {
+                category: 'supplements',
+                events: [{
+                    type: 'intake',
+                    dateStr: '2026-07-27',
+                    supplementName: 'Омега-3',
+                    taken: false
+                }]
+            }
+        });
+
+        expect(result.compactTitle).toBe('Отменён приём «Омега-3»');
+        expect(result.lines[0]).toEqual({
+            title: 'Отменён приём «Омега-3»',
+            detail: 'Дата: 27.07.2026'
+        });
+    });
+
+    it('lists exact supplement dose changes', () => {
+        const result = buildDurableMutationChangeSummary({
+            path: 'artifacts/app/users/user/cycles/cycle-1/supplements/d_27072026',
+            operation: 'set',
+            data: {
+                kind: 'dose-day-v2',
+                dateStr: '27.07.2026'
+            },
+            changeContext: {
+                category: 'supplements',
+                events: [{
+                    type: 'dose',
+                    dateStr: '27.07.2026',
+                    supplementName: 'Витамин D',
+                    value: '2000 МЕ'
+                }]
+            }
+        });
+
+        expect(result.compactTitle).toBe('Изменена дозировка «Витамин D»');
+        expect(result.lines[0]).toEqual({
+            title: 'Изменена дозировка «Витамин D»',
+            detail: '27.07.2026 · 2000 МЕ'
+        });
+    });
+
+    it('restores details for an older supplement intake queue record', () => {
+        const supplementIdHex = Array.from(new TextEncoder().encode('magnesium'))
+            .map((byte) => byte.toString(16).padStart(2, '0'))
+            .join('');
+        const result = buildDurableMutationChangeSummary({
+            path: 'artifacts/app/users/user/cycles/cycle-1',
+            operation: 'update',
+            data: {
+                [`supplementIntake.d_27072026.i_${supplementIdHex}`]: {
+                    taken: true,
+                    updatedAt: 1000
+                }
+            },
+            baseSnapshot: {
+                captured: true,
+                exists: true,
+                data: {
+                    supplementPlan: {
+                        supplements: [{
+                            id: 'magnesium',
+                            name: 'Магний'
+                        }]
+                    }
+                }
+            }
+        });
+
+        expect(result.compactTitle).toBe('Принят «Магний»');
+        expect(result.lines[0].detail).toBe('Дата: 27.07.2026');
+    });
+});

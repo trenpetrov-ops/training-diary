@@ -48,7 +48,10 @@ describe('sync diagnostics', () => {
             queueKey: 'test',
             kind: 'data',
             status: 'pending',
-            title: 'Сохранение отчёта'
+            title: 'Сохранение отчёта',
+            operation: 'update',
+            path: 'artifacts/app/users/user/reports/report-1',
+            changedFields: ['weight', 'comment']
         });
         await upsertSyncJournalEntry({
             id,
@@ -60,7 +63,10 @@ describe('sync diagnostics', () => {
         expect(entries[0]).toMatchObject({
             id,
             status: 'success',
-            title: 'Сохранение отчёта'
+            title: 'Сохранение отчёта',
+            operation: 'update',
+            path: 'artifacts/app/users/user/reports/report-1',
+            changedFields: ['weight', 'comment']
         });
     });
 
@@ -92,7 +98,7 @@ describe('sync diagnostics', () => {
         expect(settledSnapshot.dataPendingCount).toBe(0);
         expect(settledSnapshot.mediaPendingCount).toBe(0);
         expect(settledSnapshot.quarantinedCount).toBe(2);
-        expect(result.messages).toContain('Локально сохранено: 2');
+        expect(result.messages).toContain('Требует проверки: 2 изменения');
     });
 
     it('shows an automatic retry as queued work instead of a permanent error', () => {

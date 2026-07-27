@@ -99,6 +99,103 @@ function normalizeSupplementDoseUpdates(updates) {
         : [];
 }
 
+function createSupplementChangeContext(events = []) {
+    const normalizedEvents = (Array.isArray(events) ? events : [])
+        .filter((event) => event && typeof event === 'object' && event.type)
+        .map((event, index) => ({
+            ...event,
+            key: String(
+                event.key
+                || `${event.type}:${event.dateStr || ''}:${event.supplementId || event.supplementName || index}`
+            )
+        }));
+    return normalizedEvents.length
+        ? { category: 'supplements', events: normalizedEvents }
+        : null;
+}
+
+function buildSupplementIntakeChangeEvents(updates = []) {
+    return normalizeSupplementIntakeUpdates(updates).map((update) => ({
+        key: `intake:${update.dateStr}:${update.supplementId || update.supplementName}`,
+        type: 'intake',
+        dateStr: update.dateStr,
+        supplementName: update.supplementName,
+        supplementId: update.supplementId,
+        taken: update.taken
+    }));
+}
+
+function buildSupplementDoseChangeEvents(updates = []) {
+    return normalizeSupplementDoseUpdates(updates).map((update) => ({
+        key: `dose:${update.dateStr}:${update.supplementId || update.supplementName}`,
+        type: 'dose',
+        dateStr: update.dateStr,
+        supplementName: update.supplementName,
+        supplementId: update.supplementId,
+        value: cloneSupplementDoseValue(update.value)
+    }));
+}
+
+function buildSupplementStructureChangeEvents(previousPlan, nextPlan) {
+    if (!previousPlan || !nextPlan) return [];
+    const previous = cloneSupplementPlanSnapshot(previousPlan);
+    const next = cloneSupplementPlanSnapshot(nextPlan);
+    const previousById = new Map(previous.supplements.map((item) => [item.id, item]));
+    const nextById = new Map(next.supplements.map((item) => [item.id, item]));
+    const events = [];
+
+    previousById.forEach((before, id) => {
+        const after = nextById.get(id);
+        if (!after) {
+            events.push({
+                key: `structure:${id}`,
+                type: 'remove',
+                supplementId: id,
+                supplementName: before.name
+            });
+            return;
+        }
+        if (String(before.name || '').trim() !== String(after.name || '').trim()) {
+            events.push({
+                key: `structure:${id}:name`,
+                type: 'rename',
+                supplementId: id,
+                supplementName: after.name,
+                previousName: before.name
+            });
+        }
+        if (Boolean(before.archived) !== Boolean(after.archived)) {
+            events.push({
+                key: `structure:${id}:archive`,
+                type: 'archive',
+                supplementId: id,
+                supplementName: after.name,
+                archived: Boolean(after.archived)
+            });
+        }
+    });
+
+    nextById.forEach((after, id) => {
+        if (previousById.has(id)) return;
+        events.push({
+            key: `structure:${id}`,
+            type: 'add',
+            supplementId: id,
+            supplementName: after.name
+        });
+    });
+
+    const previousOrder = previous.supplements.map((item) => item.id).join('|');
+    const nextOrder = next.supplements.map((item) => item.id).join('|');
+    if (previousOrder !== nextOrder && !events.some((event) => ['add', 'remove'].includes(event.type))) {
+        events.push({
+            key: 'structure:order',
+            type: 'reorder'
+        });
+    }
+    return events;
+}
+
 function getSupplementIntakePathParts(dateStr, supplementName, supplementId = '') {
     const dateKey = `d_${String(dateStr || '').replace(/\D+/g, '')}`;
     const normalizedId = String(supplementId || '').trim();
@@ -237,6 +334,11 @@ function writeSupplementDoseUpdates(cycleRef, updates) {
                     dateStr: dayPayload.dateStr,
                     cells: dayPayload.cells
                 },
+                changeContext: createSupplementChangeContext(
+                    buildSupplementDoseChangeEvents(
+                        updates.filter((update) => update.dateStr === dayPayload.dateStr)
+                    )
+                ),
                 merge: true,
                 onError: (error) => {
                     console.error('[supplement-dose-save] failed:', error);
@@ -376,6 +478,12 @@ export function queueSupplementPlanSave(cycleRef, planData, options = {}) {
             intakeUpdates,
             shouldWriteFullPlan
         );
+        const cycleChangeContext = createSupplementChangeContext([
+            ...buildSupplementIntakeChangeEvents(intakeUpdates),
+            ...(shouldWriteFullPlan
+                ? buildSupplementStructureChangeEvents(previousPlan, snapshot)
+                : [])
+        ]);
         if (Object.keys(cyclePayload).length > 0) {
             if (shouldWriteFullPlan) {
                 writes.push(writeSupplementStructureOperation(
@@ -393,6 +501,7 @@ export function queueSupplementPlanSave(cycleRef, planData, options = {}) {
                     operation: 'update',
                     path: cycleRef.path,
                     data: cyclePayload,
+                    changeContext: cycleChangeContext,
                     delayMs: options.flushNow === true ? 0 : delayMs,
                     onError: (error) => {
                         handleSupplementWriteError(error, options, 'Не удалось сохранить план добавок');
@@ -405,6 +514,7 @@ export function queueSupplementPlanSave(cycleRef, planData, options = {}) {
                     operation: 'update',
                     path: cycleRef.path,
                     data: cyclePayload,
+                    changeContext: cycleChangeContext,
                     delayMs: options.flushNow === true ? 0 : delayMs,
                     onError: (error) => {
                         handleSupplementWriteError(error, options, 'Не удалось сохранить план добавок');
@@ -751,6 +861,14 @@ export function setSupplementDoseTakenState(
                 updatedAt: Date.now()
             }
         },
+        changeContext: createSupplementChangeContext([{
+            key: `intake:${dateStr}:${supplementId || supplementName}`,
+            type: 'intake',
+            dateStr,
+            supplementName,
+            supplementId,
+            taken: Boolean(taken)
+        }]),
         onError: (error) => {
             console.error('[supplement-intake-save] failed:', error);
         }

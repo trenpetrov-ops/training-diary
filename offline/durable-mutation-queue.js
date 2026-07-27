@@ -32,6 +32,7 @@ import {
     buildDurableSyncMetadata,
     reconcileDurableMutation
 } from './durable-mutation-reconciliation.js';
+import { buildDurableMutationChangeSummary } from './sync-change-summary.js';
 
 const DB_NAME = 'training-diary-durable-mutations-v1';
 const STORE_NAME = 'mutations';
@@ -206,8 +207,66 @@ function emitQueueChange(reason = 'changed', record = null) {
     });
 }
 
+function getMutationChangeSummary(record = {}) {
+    return buildDurableMutationChangeSummary({
+        path: record.path,
+        operation: record.operation,
+        data: record.data == null ? null : decodeFirestoreValue(record.data),
+        changeContext: record.changeContext || null,
+        baseSnapshot: {
+            captured: record.baseSnapshot?.captured === true,
+            exists: record.baseSnapshot?.exists === true,
+            data: record.baseSnapshot?.data == null
+                ? null
+                : decodeFirestoreValue(record.baseSnapshot.data)
+        }
+    });
+}
+
+function normalizeMutationChangeContext(value) {
+    if (!value || typeof value !== 'object') return null;
+    const category = String(value.category || '').trim();
+    const events = (Array.isArray(value.events) ? value.events : [])
+        .filter((event) => event && typeof event === 'object')
+        .map((event) => ({
+            ...event,
+            key: String(event.key || '').trim(),
+            type: String(event.type || '').trim()
+        }))
+        .filter((event) => event.type);
+    if (!category || !events.length) return null;
+    return { category, events };
+}
+
+function mergeMutationChangeContexts(previous, next) {
+    const previousContext = normalizeMutationChangeContext(previous);
+    const nextContext = normalizeMutationChangeContext(next);
+    if (!previousContext) return nextContext;
+    if (!nextContext) return previousContext;
+    if (previousContext.category !== nextContext.category) return nextContext;
+
+    const events = new Map();
+    [...previousContext.events, ...nextContext.events].forEach((event, index) => {
+        const key = event.key || `${event.type}:${index}`;
+        events.set(key, event);
+    });
+    return {
+        category: nextContext.category,
+        events: Array.from(events.values())
+    };
+}
+
 function syncMutationJournal(record, patch = {}) {
     if (!record?.journalId) return;
+    const nextStatus = String(patch.status || record.status || 'pending');
+    const quarantineReason = nextStatus === 'quarantined'
+        ? String(
+            patch.quarantineReason
+            || record.quarantineReason
+            || patch.error
+            || ''
+        )
+        : '';
     void upsertSyncJournalEntry({
         id: record.journalId,
         ownerUid: record.ownerUid,
@@ -215,6 +274,22 @@ function syncMutationJournal(record, patch = {}) {
         kind: 'data',
         title: getDataSyncTitle(record.path, record.operation),
         detail: record.operation === 'batch' ? 'Пакет изменений' : '',
+        operation: record.operation,
+        path: record.path,
+        quarantineReason,
+        conflictPaths: Array.isArray(record.conflictPaths) ? record.conflictPaths : [],
+        changeSummary: getMutationChangeSummary(record),
+        changedFields: record?.data && typeof record.data === 'object'
+            ? Object.keys(record.data).filter((field) => !field.startsWith('__'))
+            : Array.from(new Set(
+                (Array.isArray(record.actions) ? record.actions : [])
+                    .flatMap((action) => (
+                        action?.data && typeof action.data === 'object'
+                            ? Object.keys(action.data)
+                            : []
+                    ))
+                    .filter((field) => !String(field).startsWith('__'))
+            )),
         ...patch
     }).catch((error) => {
         console.warn('[durable-mutations] journal update failed:', error);
@@ -931,6 +1006,7 @@ export async function scheduleDurableFirestoreMutation(options = {}) {
             : 'set',
         path,
         data: options.data === undefined ? null : encodeFirestoreValue(options.data),
+        changeContext: normalizeMutationChangeContext(options.changeContext),
         merge: options.merge === true,
         createdAt: Date.now(),
         mutationAt: getSessionAdjustedNow(),
@@ -953,6 +1029,10 @@ export async function scheduleDurableFirestoreMutation(options = {}) {
             ? previousRecord.baseSnapshot
             : baseSnapshot,
         reconcileMode: previousRecord?.reconcileMode || nextRecord.reconcileMode,
+        changeContext: mergeMutationChangeContexts(
+            previousRecord?.changeContext,
+            nextRecord.changeContext
+        ),
         mutationAt: nextRecord.mutationAt,
         clockTrusted: nextRecord.clockTrusted
     };
@@ -1319,9 +1399,18 @@ export async function listPendingDurableFirestoreMutations(options = {}) {
             actions: Array.isArray(record.actions)
                 ? record.actions.map((action) => ({
                     operation: String(action?.operation || ''),
-                    path: String(action?.path || '')
+                    path: String(action?.path || ''),
+                    changedFields: action?.data && typeof action.data === 'object'
+                        ? Object.keys(action.data).filter((field) => !field.startsWith('__'))
+                        : []
                 }))
                 : [],
+            changedFields: record?.data && typeof record.data === 'object'
+                ? Object.keys(record.data).filter((field) => !field.startsWith('__'))
+                : [],
+            changeSummary: getMutationChangeSummary(record),
+            createdAt: Number(record.createdAt || 0),
+            mutationAt: Number(record.mutationAt || 0),
             updatedAt: Number(record.updatedAt || 0),
             status: String(record.status || 'pending'),
             sessionVersion: Number(record.sessionVersion || 0),

@@ -54,6 +54,36 @@ function emit() {
     });
 }
 
+function normalizeChangeSummary(value, fallback = null) {
+    const source = value && typeof value === 'object'
+        ? value
+        : fallback && typeof fallback === 'object'
+            ? fallback
+            : null;
+    if (!source) return null;
+
+    const lines = (Array.isArray(source.lines) ? source.lines : [])
+        .map((line) => ({
+            title: String(line?.title || '').trim(),
+            detail: String(line?.detail || '').trim()
+        }))
+        .filter((line) => line.title || line.detail)
+        .slice(0, 10);
+    if (!lines.length) return null;
+
+    return {
+        category: String(source.category || '').trim(),
+        sectionTitle: String(source.sectionTitle || '').trim(),
+        compactTitle: String(source.compactTitle || '').trim(),
+        compactDetail: String(source.compactDetail || '').trim(),
+        date: String(source.date || '').trim(),
+        dateLabel: String(source.dateLabel || '').trim(),
+        exact: source.exact === true,
+        totalChanges: Math.max(lines.length, Number(source.totalChanges || 0) || 0),
+        lines
+    };
+}
+
 function normalizeEntry(entry = {}, previous = null) {
     const now = Date.now();
     const id = String(entry.id || previous?.id || '').trim();
@@ -69,6 +99,24 @@ function normalizeEntry(entry = {}, previous = null) {
         title: String(entry.title ?? previous?.title ?? 'Синхронизация').trim() || 'Синхронизация',
         detail: String(entry.detail ?? previous?.detail ?? '').trim(),
         error: String(entry.error ?? previous?.error ?? '').trim(),
+        operation: String(entry.operation ?? previous?.operation ?? '').trim(),
+        path: String(entry.path ?? previous?.path ?? '').trim(),
+        quarantineReason: String(
+            entry.quarantineReason ?? previous?.quarantineReason ?? ''
+        ).trim(),
+        conflictPaths: Array.isArray(entry.conflictPaths)
+            ? entry.conflictPaths.map((path) => String(path || '').trim()).filter(Boolean)
+            : Array.isArray(previous?.conflictPaths)
+                ? previous.conflictPaths
+                : [],
+        changedFields: Array.isArray(entry.changedFields)
+            ? entry.changedFields.map((field) => String(field || '').trim()).filter(Boolean)
+            : Array.isArray(previous?.changedFields)
+                ? previous.changedFields
+                : [],
+        changeSummary: normalizeChangeSummary(entry.changeSummary, previous?.changeSummary),
+        fileName: String(entry.fileName ?? previous?.fileName ?? '').trim(),
+        fileSize: Math.max(0, Number(entry.fileSize ?? previous?.fileSize ?? 0) || 0),
         retryable: Boolean(entry.retryable ?? previous?.retryable ?? false),
         nextRetryAt: Math.max(0, Number(entry.nextRetryAt ?? previous?.nextRetryAt ?? 0) || 0),
         attempts: Math.max(0, Number(entry.attempts ?? previous?.attempts ?? 0) || 0),

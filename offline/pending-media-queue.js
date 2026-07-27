@@ -57,6 +57,13 @@ function syncMediaJournal(record, statusOverride = '') {
         status,
         title: getMediaSyncTitle(record.targets?.[0] || record.target, record.folder),
         detail: record.fileName || '',
+        operation: 'upload',
+        path: String(record.targets?.[0]?.docPath || record.target?.docPath || ''),
+        quarantineReason: status === 'quarantined'
+            ? String(record.quarantineReason || record.lastError || '')
+            : '',
+        fileName: record.fileName || '',
+        fileSize: Math.max(0, Number(record.size || 0) || 0),
         error: status === 'error' ? String(record.lastError || '') : '',
         attempts: Number(record.attempts || 0),
         retryable: record.retryable === true,

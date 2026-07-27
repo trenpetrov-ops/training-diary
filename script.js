@@ -1316,23 +1316,31 @@ document.addEventListener('gesturestart', function (e) {
       localStorage.setItem(TIMER_FLOAT_KEY, v ? '1' : '0');
     }
 let activeToastElement = null;
+let activeToastHideTimer = 0;
+let activeToastRemoveTimer = 0;
 
 export function showToast(message) {
-    if (activeToastElement?.isConnected) return;
+    const normalizedMessage = String(message || '').trim();
+    if (!normalizedMessage) return;
 
-    const toast = document.createElement('div');
-    toast.className = 'toast-message';
-    toast.textContent = message;
-    document.body.append(toast);
-    activeToastElement = toast;
+    let toast = activeToastElement;
+    if (!toast?.isConnected) {
+        toast = document.createElement('div');
+        toast.className = 'toast-message';
+        toast.setAttribute('role', 'status');
+        toast.setAttribute('aria-live', 'polite');
+        document.body.append(toast);
+        activeToastElement = toast;
+    }
 
-    setTimeout(() => {
-        toast.classList.add('show');
-    }, 100);
+    clearTimeout(activeToastHideTimer);
+    clearTimeout(activeToastRemoveTimer);
+    toast.textContent = normalizedMessage;
+    requestAnimationFrame(() => toast.classList.add('show'));
 
-    setTimeout(() => {
+    activeToastHideTimer = setTimeout(() => {
         toast.classList.remove('show');
-        setTimeout(() => {
+        activeToastRemoveTimer = setTimeout(() => {
             toast.remove();
             if (activeToastElement === toast) {
                 activeToastElement = null;

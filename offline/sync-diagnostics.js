@@ -101,7 +101,10 @@ export function buildBottomSyncMessages(snapshot = {}, trialText = '') {
     }
 
     if (Number(snapshot.quarantinedCount) > 0) {
-        messages.push(`Локально сохранено: ${Number(snapshot.quarantinedCount)}`);
+        const count = Number(snapshot.quarantinedCount);
+        messages.push(
+            `Требует проверки: ${count} ${pluralize(count, 'изменение', 'изменения', 'изменений')}`
+        );
     }
 
     const normalizedTrial = String(trialText || '').trim();

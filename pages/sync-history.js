@@ -10,10 +10,103 @@ import {
     listSyncJournalEntries,
     subscribeSyncJournal
 } from '../offline/sync-journal.js';
+import { listPendingDurableFirestoreMutations } from '../offline/durable-mutation-queue.js';
+import { listPendingMediaUploads } from '../offline/pending-media-queue.js';
 
 let journalUnsubscribe = () => {};
 let diagnosticsListener = null;
 let renderGeneration = 0;
+let activeDetailsOverlay = null;
+
+const FIELD_LABELS = {
+    activeCalories: 'активные калории',
+    amount: 'количество',
+    barcode: 'штрихкод',
+    calories: 'калории',
+    carbs: 'углеводы',
+    comment: 'комментарий',
+    comments: 'комментарии',
+    date: 'дата',
+    dosage: 'дозировка',
+    exercises: 'упражнения',
+    fat: 'жиры',
+    foods: 'продукты',
+    journal: 'журнал',
+    meals: 'приёмы пищи',
+    media: 'фотографии',
+    name: 'название',
+    note: 'уточнение',
+    photos: 'фотографии',
+    protein: 'белки',
+    repetitions: 'повторения',
+    reports: 'отчёты',
+    sets: 'подходы',
+    status: 'статус',
+    steps: 'шаги',
+    supplements: 'БАДы',
+    title: 'название',
+    trainingNote: 'комментарий к тренировке',
+    updatedAt: 'время изменения',
+    weight: 'вес'
+};
+
+function getEntryDetails(entry, liveRecord = null) {
+    const conflictPaths = Array.isArray(liveRecord?.conflictPaths)
+        ? liveRecord.conflictPaths
+        : Array.isArray(entry.conflictPaths)
+            ? entry.conflictPaths
+            : [];
+    const actionFields = Array.isArray(liveRecord?.actions)
+        ? liveRecord.actions.flatMap((action) => action.changedFields || [])
+        : [];
+    const changedFields = Array.from(new Set([
+        ...(Array.isArray(liveRecord?.changedFields) ? liveRecord.changedFields : []),
+        ...actionFields,
+        ...(Array.isArray(entry.changedFields) ? entry.changedFields : [])
+    ].map((field) => String(field || '').trim()).filter(Boolean)));
+
+    return {
+        operation: String(liveRecord?.operation || entry.operation || '').trim(),
+        path: String(liveRecord?.path || entry.path || '').trim(),
+        quarantineReason: String(
+            liveRecord?.quarantineReason
+            || entry.quarantineReason
+            || (entry.status === 'quarantined' ? entry.error : '')
+            || ''
+        ).trim(),
+        conflictPaths,
+        changedFields,
+        changeSummary: liveRecord?.changeSummary || entry.changeSummary || null,
+        attempts: Math.max(0, Number(liveRecord?.attempts ?? entry.attempts ?? 0) || 0),
+        createdAt: Number(liveRecord?.createdAt || entry.createdAt || 0),
+        fileName: String(liveRecord?.fileName || entry.fileName || entry.detail || '').trim(),
+        fileSize: Math.max(0, Number(liveRecord?.size ?? entry.fileSize ?? 0) || 0),
+        targetCount: Array.isArray(liveRecord?.targets) ? liveRecord.targets.length : 0,
+        lastError: String(liveRecord?.lastError || entry.error || '').trim()
+    };
+}
+
+function isContentConflict(details = {}) {
+    const reason = String(details.quarantineReason || '').toLowerCase();
+    return details.conflictPaths.length > 0
+        || reason.includes('conflict')
+        || reason.includes('diverged');
+}
+
+function getQuarantineCopy(details = {}) {
+    if (isContentConflict(details)) {
+        return {
+            label: 'Нужно выбрать версию',
+            short: 'На сервере и на этом устройстве есть разные изменения. Ничего не перезаписано.',
+            explanation: 'Серверная и локальная версии изменились независимо друг от друга. Приложение не стало выбирать одну из них автоматически, чтобы не потерять данные.'
+        };
+    }
+    return {
+        label: 'Нужно проверить изменение',
+        short: 'Изменение осталось только на этом устройстве и не было отправлено.',
+        explanation: 'Изменение было сделано до переноса входа на другое устройство. Оно сохранено локально, но не отправлено на сервер, чтобы случайно не перезаписать более новые данные.'
+    };
+}
 
 function formatDateTime(value) {
     const timestamp = Number(value || 0);
@@ -45,7 +138,7 @@ function formatRetryTime(value) {
     }
 }
 
-function getStatusMeta(entry) {
+function getStatusMeta(entry, details = {}) {
     switch (entry.status) {
         case 'success':
             return { label: 'Выгружено', className: 'is-success' };
@@ -70,12 +163,161 @@ function getStatusMeta(entry) {
             };
         case 'quarantined':
             return {
-                label: 'Не отправлено: сессия перенесена',
+                label: getQuarantineCopy(details).label,
                 className: 'is-cancelled'
             };
         default:
             return { label: 'В очереди', className: 'is-pending' };
     }
+}
+
+function formatFullDateTime(value) {
+    const timestamp = Number(value || 0);
+    if (!timestamp) return 'Не указано';
+    try {
+        return new Intl.DateTimeFormat('ru-RU', {
+            day: '2-digit',
+            month: '2-digit',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit'
+        }).format(new Date(timestamp));
+    } catch (_) {
+        return 'Не указано';
+    }
+}
+
+function formatFileSize(value) {
+    const bytes = Math.max(0, Number(value || 0) || 0);
+    if (!bytes) return '';
+    if (bytes < 1024) return `${bytes} Б`;
+    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} КБ`;
+    return `${(bytes / (1024 * 1024)).toFixed(1).replace('.', ',')} МБ`;
+}
+
+function getOperationLabel(entry, details = {}) {
+    if (entry.kind === 'media' || details.operation === 'upload') return 'Загрузка фотографии';
+    if (details.operation === 'delete') return 'Удаление данных';
+    if (details.operation === 'batch') return 'Несколько связанных изменений';
+    if (details.operation === 'update') return 'Изменение данных';
+    return 'Сохранение данных';
+}
+
+function getChangedFieldLabels(details = {}) {
+    const source = details.conflictPaths.length
+        ? details.conflictPaths
+        : details.changedFields;
+    const labels = source.map((path) => {
+        const parts = String(path || '').split(/[./]/).filter(Boolean);
+        const field = parts.at(-1) || '';
+        return FIELD_LABELS[field] || '';
+    }).filter(Boolean);
+    return Array.from(new Set(labels));
+}
+
+function createDetailsRow(label, value) {
+    const row = createElement('div', 'sync-history-details__row');
+    row.append(
+        createElement('span', 'sync-history-details__label', label),
+        createElement('strong', 'sync-history-details__value', value)
+    );
+    return row;
+}
+
+function closeDetailsModal() {
+    if (!activeDetailsOverlay) return;
+    activeDetailsOverlay.classList.remove('is-visible');
+    const overlay = activeDetailsOverlay;
+    activeDetailsOverlay = null;
+    setTimeout(() => overlay.remove(), 180);
+}
+
+function openDetailsModal(entry, details, status) {
+    closeDetailsModal();
+
+    const overlay = createElement('div', 'sync-history-details-overlay');
+    const modal = createElement('section', 'sync-history-details-modal');
+    const title = createElement('h3', 'sync-history-details__title', 'Подробности синхронизации');
+    const description = createElement('p', 'sync-history-details__description');
+    const changes = createElement('div', 'sync-history-details__changes');
+    const rows = createElement('div', 'sync-history-details__rows');
+    const closeButton = createElement('button', 'sync-history-details__close', 'Закрыть');
+    closeButton.type = 'button';
+
+    if (entry.status === 'quarantined') {
+        description.textContent = getQuarantineCopy(details).explanation;
+    } else if (entry.status === 'success') {
+        description.textContent = 'Изменение успешно отправлено и сохранено на сервере.';
+    } else if (entry.status === 'retrying') {
+        description.textContent = 'Изменение сохранено на устройстве. Приложение повторит отправку автоматически.';
+    } else if (entry.status === 'error') {
+        description.textContent = 'Отправка не завершилась. Локальная копия сохранена, поэтому данные не потеряны.';
+    } else {
+        description.textContent = entry.detail || 'Запись сохранена в истории синхронизации.';
+    }
+
+    rows.append(
+        createDetailsRow(
+            'Раздел',
+            details.changeSummary?.sectionTitle || entry.title || 'Данные приложения'
+        ),
+        createDetailsRow('Действие', getOperationLabel(entry, details)),
+        createDetailsRow('Состояние', status.label),
+        createDetailsRow('Время', formatFullDateTime(entry.updatedAt))
+    );
+
+    const changeSummary = details.changeSummary;
+    if (Array.isArray(changeSummary?.lines) && changeSummary.lines.length) {
+        changes.append(createElement(
+            'strong',
+            'sync-history-details__changes-title',
+            'Что именно изменилось'
+        ));
+        changeSummary.lines.forEach((line) => {
+            const item = createElement('div', 'sync-history-details__change');
+            item.append(createElement('strong', '', line.title));
+            if (line.detail) item.append(createElement('span', '', line.detail));
+            changes.append(item);
+        });
+    }
+    if (changeSummary?.dateLabel) {
+        rows.append(createDetailsRow('Дата записи', changeSummary.dateLabel));
+    }
+
+    const changedLabels = getChangedFieldLabels(details);
+    if (changedLabels.length) {
+        rows.append(createDetailsRow('Что изменено', changedLabels.join(', ')));
+    }
+    if (details.fileName && entry.kind === 'media') {
+        rows.append(createDetailsRow('Файл', details.fileName));
+    }
+    const fileSize = formatFileSize(details.fileSize);
+    if (fileSize && entry.kind === 'media') {
+        rows.append(createDetailsRow('Размер', fileSize));
+    }
+    if (details.targetCount > 1) {
+        rows.append(createDetailsRow('Используется', `${details.targetCount} места`));
+    }
+    if (details.attempts > 0) {
+        rows.append(createDetailsRow('Попыток отправки', String(details.attempts)));
+    }
+    if (entry.status === 'quarantined') {
+        rows.append(createDetailsRow('Серверные данные', 'Не изменены'));
+    }
+
+    closeButton.onclick = closeDetailsModal;
+    overlay.onclick = (event) => {
+        if (event.target === overlay) closeDetailsModal();
+    };
+    modal.onclick = (event) => event.stopPropagation();
+    modal.append(title, description);
+    if (changes.childElementCount) modal.append(changes);
+    modal.append(rows, closeButton);
+    overlay.append(modal);
+    document.body.append(overlay);
+    activeDetailsOverlay = overlay;
+    requestAnimationFrame(() => overlay.classList.add('is-visible'));
 }
 
 function createRetryIcon() {
@@ -96,12 +338,12 @@ function createConflictActions(entry, list, generation) {
     const keepServer = createElement(
         'button',
         'sync-history-item__conflict-btn',
-        'Оставить сервер'
+        'Оставить данные с сервера'
     );
     const restoreLocal = createElement(
         'button',
         'sync-history-item__conflict-btn sync-history-item__conflict-btn--primary',
-        'Восстановить'
+        'Восстановить с устройства'
     );
     keepServer.type = 'button';
     restoreLocal.type = 'button';
@@ -171,7 +413,7 @@ function createSummaryCard(diagnostics = {}) {
     card.append(
         createMetric('в очереди', pendingCount),
         createMetric('ошибки', errorCount, errorCount ? 'has-error' : ''),
-        createMetric('локально', quarantinedCount),
+        createMetric('проверить', quarantinedCount, quarantinedCount ? 'needs-review' : ''),
         createMetric('сеть', diagnostics.online === false ? 'нет' : 'есть')
     );
     return card;
@@ -179,7 +421,11 @@ function createSummaryCard(diagnostics = {}) {
 
 async function renderEntries(list, generation) {
     const ownerUid = getCurrentAuthUid();
-    const entries = await listSyncJournalEntries({ ownerUid, limit: 300 });
+    const [entries, dataRecords, mediaRecords] = await Promise.all([
+        listSyncJournalEntries({ ownerUid, limit: 300 }),
+        listPendingDurableFirestoreMutations({ ownerUid }).catch(() => []),
+        listPendingMediaUploads({ ownerUid }).catch(() => [])
+    ]);
     if (
         generation !== renderGeneration
         || window.state?.currentPage !== 'syncHistory'
@@ -203,9 +449,29 @@ async function renderEntries(list, generation) {
         return;
     }
 
+    const dataByKey = new Map(dataRecords.map((record) => [record.key, record]));
+    const mediaByKey = new Map(mediaRecords.map((record) => [record.pendingUrl, record]));
+
     entries.forEach((entry) => {
-        const status = getStatusMeta(entry);
-        const item = createElement('article', `sync-history-item ${status.className}`);
+        const liveRecord = entry.kind === 'media'
+            ? mediaByKey.get(entry.queueKey)
+            : dataByKey.get(entry.queueKey);
+        const details = getEntryDetails(entry, liveRecord);
+        const compactTitle = String(
+            details.changeSummary?.compactTitle
+            || entry.title
+            || 'Данные приложения'
+        ).trim();
+        const compactDetail = String(details.changeSummary?.compactDetail || '').trim();
+        const status = getStatusMeta(entry, details);
+        const reviewClass = entry.status === 'quarantined' ? ' needs-review' : '';
+        const item = createElement(
+            'article',
+            `sync-history-item ${status.className}${reviewClass}`
+        );
+        item.tabIndex = 0;
+        item.setAttribute('role', 'button');
+        item.setAttribute('aria-label', `${compactTitle}. ${status.label}. Открыть подробности`);
         const icon = createElement('span', 'sync-history-item__icon');
         icon.innerHTML = entry.kind === 'media'
             ? '<svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M5 21q-.825 0-1.412-.587T3 19V5q0-.825.588-1.412T5 3h14q.825 0 1.413.588T21 5v14q0 .825-.587 1.413T19 21zm1-4h12l-3.75-5l-3 4L9 13z"/></svg>'
@@ -214,7 +480,7 @@ async function renderEntries(list, generation) {
         const copy = createElement('div', 'sync-history-item__copy');
         const head = createElement('div', 'sync-history-item__head');
         head.append(
-            createElement('strong', 'sync-history-item__title', entry.title),
+            createElement('strong', 'sync-history-item__title', compactTitle),
             createElement('time', 'sync-history-item__time', formatDateTime(entry.updatedAt))
         );
         const statusLine = createElement('div', 'sync-history-item__status', status.label);
@@ -224,7 +490,7 @@ async function renderEntries(list, generation) {
             copy.append(createElement(
                 'p',
                 'sync-history-item__detail',
-                'Автоматически объединить версии не удалось. Выберите нужный вариант.'
+                getQuarantineCopy(details).short
             ));
         } else if (entry.status === 'retrying') {
             copy.append(createElement(
@@ -236,6 +502,8 @@ async function renderEntries(list, generation) {
             copy.append(createElement('p', 'sync-history-item__error', 'Не удалось выгрузить. Можно повторить.'));
         } else if (entry.detail && entry.kind === 'media') {
             copy.append(createElement('p', 'sync-history-item__detail', entry.detail));
+        } else if (compactDetail) {
+            copy.append(createElement('p', 'sync-history-item__detail', compactDetail));
         }
 
         item.append(icon, copy);
@@ -268,12 +536,25 @@ async function renderEntries(list, generation) {
                 }
             };
             item.append(retry);
+        } else {
+            item.append(createElement('span', 'sync-history-item__disclosure', '›'));
         }
+        const openDetails = (event) => {
+            if (event?.target instanceof Element && event.target.closest('button')) return;
+            openDetailsModal(entry, details, status);
+        };
+        item.addEventListener('click', openDetails);
+        item.addEventListener('keydown', (event) => {
+            if (!['Enter', ' '].includes(event.key)) return;
+            event.preventDefault();
+            openDetails(event);
+        });
         list.append(item);
     });
 }
 
 export function teardownSyncHistoryPage() {
+    closeDetailsModal();
     journalUnsubscribe();
     journalUnsubscribe = () => {};
     if (diagnosticsListener) {
