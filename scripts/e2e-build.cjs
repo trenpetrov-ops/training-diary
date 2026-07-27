@@ -4,10 +4,12 @@ const E2E_CSP_SOURCES = {
     'ws://127.0.0.1:8080',
     'http://127.0.0.1:9099',
     'http://127.0.0.1:9199',
+    'http://127.0.0.1:5001',
     'http://localhost:8080',
     'ws://localhost:8080',
     'http://localhost:9099',
-    'http://localhost:9199'
+    'http://localhost:9199',
+    'http://localhost:5001'
   ],
   media: [
     'http://127.0.0.1:9199',

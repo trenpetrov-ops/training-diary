@@ -628,6 +628,12 @@ document.addEventListener('contextmenu', (e) => e.preventDefault(), { capture: t
 // =================================================================
 const TD_E2E_MODE = import.meta.env.VITE_TD_E2E === '1';
 const TD_E2E_PROJECT_ID = 'demo-training-diary-e2e';
+const TD_E2E_FUNCTION_REGION = 'us-central1';
+const TD_E2E_SESSION_FUNCTIONS = Object.freeze({
+    '/api/session/claim': 'claimExclusiveSession',
+    '/api/session/validate': 'validateExclusiveSession',
+    '/api/session/release': 'releaseExclusiveSession'
+});
 const firebaseConfig = TD_E2E_MODE ? {
     apiKey: 'demo-api-key',
     authDomain: `${TD_E2E_PROJECT_ID}.firebaseapp.com`,
@@ -1878,6 +1884,13 @@ export function resolveServerApiUrl(path = '') {
         : `/${String(path || '')}`;
 
     if (TD_E2E_MODE) {
+        const functionName = TD_E2E_SESSION_FUNCTIONS[normalizedPath];
+        if (functionName) {
+            return (
+                `http://${tdE2eEmulatorHost}:5001/`
+                + `${TD_E2E_PROJECT_ID}/${TD_E2E_FUNCTION_REGION}/${functionName}`
+            );
+        }
         return normalizedPath;
     }
 

@@ -50,6 +50,7 @@ describe('E2E-only CSP', () => {
         expect(result).toContain('connect-src');
         expect(result).toContain('http://127.0.0.1:8080');
         expect(result).toContain('http://127.0.0.1:9099');
+        expect(result).toContain('http://127.0.0.1:5001');
         expect(result).toContain('img-src');
         expect(result).toContain('http://127.0.0.1:9199');
         expect(result).toContain('media-src');
