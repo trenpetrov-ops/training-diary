@@ -9,7 +9,8 @@ import {
     isSessionWriteSyncAllowed,
     isVerifiedSessionApiPayload,
     markSessionWriteGateRevoked,
-    markSessionWriteGateVerified
+    markSessionWriteGateVerified,
+    waitForSessionWriteAccess
 } from '../../offline/session-write-gate.js';
 
 afterEach(() => {
@@ -56,6 +57,45 @@ describe('exclusive session write gate', () => {
             allowed: false,
             action: 'hold'
         });
+    });
+
+    it('releases a pending user action as soon as the device is verified', async () => {
+        beginSessionWriteCheck({
+            ownerUid: 'owner',
+            deviceId: 'phone',
+            online: true
+        });
+        const accessPromise = waitForSessionWriteAccess('owner', {
+            timeoutMs: 1000
+        });
+
+        markSessionWriteGateVerified({
+            ownerUid: 'owner',
+            deviceId: 'phone',
+            deviceHash: 'hash-phone',
+            sessionVersion: 4
+        });
+
+        await expect(accessPromise).resolves.toBe(true);
+    });
+
+    it('cancels a pending user action when the device session is revoked', async () => {
+        beginSessionWriteCheck({
+            ownerUid: 'owner',
+            deviceId: 'phone',
+            online: true
+        });
+        const accessPromise = waitForSessionWriteAccess('owner', {
+            timeoutMs: 1000
+        });
+
+        markSessionWriteGateRevoked({
+            ownerUid: 'owner',
+            deviceId: 'phone',
+            reason: 'stale-session'
+        });
+
+        await expect(accessPromise).resolves.toBe(false);
     });
 
     it('allows only records from the verified session version and device', () => {

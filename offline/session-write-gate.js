@@ -130,6 +130,51 @@ export function subscribeSessionWriteGate(listener) {
     return () => listeners.delete(listener);
 }
 
+export function waitForSessionWriteAccess(ownerUid = '', options = {}) {
+    const expectedOwnerUid = normalizeString(ownerUid);
+    const timeoutMs = Math.max(0, Number(options.timeoutMs) || 0);
+    const resolveSnapshot = (snapshot) => {
+        const ownerMatches = (
+            !expectedOwnerUid
+            || !snapshot.ownerUid
+            || snapshot.ownerUid === expectedOwnerUid
+        );
+        if (
+            ownerMatches
+            && ['verified', 'unmanaged', 'offline-held'].includes(snapshot.status)
+        ) {
+            return true;
+        }
+        if (snapshot.status === 'revoked') {
+            return false;
+        }
+        return null;
+    };
+
+    const initialResult = resolveSnapshot(getSessionWriteGateSnapshot());
+    if (initialResult !== null || timeoutMs === 0) {
+        return Promise.resolve(initialResult === true);
+    }
+
+    return new Promise((resolve) => {
+        let settled = false;
+        let unsubscribe = null;
+        const finish = (allowed) => {
+            if (settled) return;
+            settled = true;
+            if (unsubscribe) unsubscribe();
+            globalThis.clearTimeout(timer);
+            resolve(Boolean(allowed));
+        };
+        const timer = globalThis.setTimeout(() => finish(false), timeoutMs);
+
+        unsubscribe = subscribeSessionWriteGate((snapshot) => {
+            const result = resolveSnapshot(snapshot);
+            if (result !== null) finish(result);
+        });
+    });
+}
+
 export function beginSessionWriteCheck(options = {}) {
     const ownerUid = normalizeString(options.ownerUid);
     const deviceId = normalizeString(options.deviceId);

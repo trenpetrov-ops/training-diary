@@ -30,11 +30,34 @@ test('invalid password keeps the user on the login screen', async ({ page }, tes
 test('authentication survives a page reload without exposing the login form', async ({ page }, testInfo) => {
     const account = await provisionE2eAccount(testInfo);
     await loginE2eUser(page, account);
-    await page.reload();
 
+    let releaseValidation;
+    let markValidationStarted;
+    const validationRelease = new Promise((resolve) => {
+        releaseValidation = resolve;
+    });
+    const validationStarted = new Promise((resolve) => {
+        markValidationStarted = resolve;
+    });
+    const validationRoute = '**/validateExclusiveSession';
+    await page.route(validationRoute, async (route) => {
+        markValidationStarted();
+        await validationRelease;
+        await route.continue();
+    });
+    await page.reload({ waitUntil: 'commit' });
+    await validationStarted;
+
+    try {
+        await page.waitForTimeout(250);
+        await expect(page.locator('#loading-screen')).not.toHaveClass(/hide/);
+    } finally {
+        releaseValidation();
+    }
     await expect(page.locator('#loading-screen')).toHaveClass(/hide/, { timeout: 20000 });
     await expect(page.locator('#mode-select-screen')).toBeVisible();
     await expect(page.locator('#auth-screen')).toBeHidden();
+    await page.unroute(validationRoute);
 });
 
 test('own mode loads the seeded cycle and enables the bottom navigation', async ({ page }, testInfo) => {

@@ -99,6 +99,7 @@ import {
     setMealIndexedCacheRecord
 } from '../offline/meal-indexed-cache.js';
 import { listPendingDurableFirestoreMutations } from '../offline/durable-mutation-queue.js';
+import { waitForSessionWriteAccess } from '../offline/session-write-gate.js';
 import {
     buildMealBarcodeSummaryMarkup,
     getGlobalBarcodeCatalogId,
@@ -2856,6 +2857,23 @@ function canAppendItemToSelectedMeal() {
     }
 }
 
+async function waitForMealWriteAccess() {
+    let guard = null;
+    try {
+        guard = window.__TRAINING_DIARY_WRITE_GUARD__?.() || null;
+    } catch (_) {}
+
+    if (!guard?.blocked || guard.reason === 'offline-held') return true;
+    if (guard.reason === 'checking' || guard.reason === 'session-check') {
+        const allowed = await waitForSessionWriteAccess(getCurrentAuthUid(), {
+            timeoutMs: 8000
+        });
+        if (allowed) return true;
+    }
+
+    return canAppendItemToSelectedMeal();
+}
+
 function appendItemToSelectedMeal(item, mealId = state.currentMealId, options = {}) {
     const cycleRef = getCycleDocRef();
     const dateStr = options.dateStr || state.selectedDate;
@@ -2932,6 +2950,7 @@ function buildMealFoodItemSnapshot(food = {}, options = {}) {
 }
 
 async function addFoodSnapshotToCurrentMeal(food, grams) {
+    if (!(await waitForMealWriteAccess())) return false;
     return appendItemToSelectedMeal(buildMealFoodItemSnapshot(food, {
         foodId: state.currentFoodId,
         grams
@@ -2950,6 +2969,7 @@ function parseMealDecimalInput(value, fallback = null) {
 
 async function addQuickFoodToCurrentMeal(payload = {}) {
     if (!state.currentMealId || !state.selectedDate) return false;
+    if (!(await waitForMealWriteAccess())) return false;
 
     const name = String(payload.name || '').trim();
     if (!name) return false;
@@ -2993,6 +3013,7 @@ async function addQuickFoodToCurrentMeal(payload = {}) {
 
 async function addRecipeToCurrentMeal(recipe, servings) {
     if (!state.currentMealId) return false;
+    if (!(await waitForMealWriteAccess())) return false;
 
     const baseServings = Math.max(0.1, Number(recipe.servings || 1));
     const currentServings = Math.max(0.1, Number(servings || baseServings));
@@ -3057,6 +3078,7 @@ function isMealPhotoItem(item = {}) {
 
 async function addMealPhotoToCurrentMeal(mealId, photoUrl) {
     if (!mealId || !state.selectedDate || !photoUrl) return;
+    if (!(await waitForMealWriteAccess())) return;
     const cycleRef = getCycleDocRef();
     const dateStr = state.selectedDate;
     if (!cycleRef || !dateStr) return;
@@ -11912,6 +11934,7 @@ function openMealGoalSheet(targetKey) {
 // ================================ КОНЕЦ СТРАНИЦА ЦЕЛЬ
 
 async function addFoodToMealFromDetails(food, grams) {
+    if (!(await waitForMealWriteAccess())) return false;
     return appendItemToSelectedMeal({
         id: crypto.randomUUID(),
         foodId: state.currentFoodId,
@@ -21049,6 +21072,7 @@ async function addFoodToMeal(foodOrId) {
         return false;
     }
 
+    if (!(await waitForMealWriteAccess())) return false;
     return appendItemToSelectedMeal(buildMealFoodItemSnapshot(food, {
         foodId
     }), state.currentMealId, {

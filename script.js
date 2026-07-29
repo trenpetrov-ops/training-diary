@@ -3463,49 +3463,49 @@ function maybeValidateExclusiveSessionAfterReconnect() {
     });
 }
 
-function startBootstrapExclusiveSessionClaimInBackground(user, bootstrapRunId) {
-    if (!user?.uid) return;
-    if (pendingExclusiveSessionLoginAttempt) return;
+async function validateBootstrapExclusiveSessionBeforeRender(user, bootstrapRunId) {
+    if (!user?.uid || pendingExclusiveSessionLoginAttempt) return null;
     const uid = user.uid;
 
     markStartup('session-claim-start', {
         runId: bootstrapRunId,
-        background: true
+        background: false
     });
 
-    void ensureExclusiveSessionValidation(user, {
-        reason: 'bootstrap',
-        claimIfMissing: true,
-        adoptLegacy: true
-    }).then((sessionClaim) => {
+    try {
+        const sessionClaim = await ensureExclusiveSessionValidation(user, {
+            reason: 'bootstrap',
+            claimIfMissing: true,
+            adoptLegacy: true
+        });
         markStartup('session-claim-end', {
             runId: bootstrapRunId,
-            background: true,
+            background: false,
             skipped: sessionClaim?.skipped || '',
             cached: Boolean(sessionClaim?.cached),
             reauthenticated: Boolean(sessionClaim?.reauthenticated),
             error: sessionClaim?.error || ''
         });
-        updateStartupPerfReport('session-claim-background-end');
+        updateStartupPerfReport('session-claim-before-render-end');
 
         if (bootstrapRunId !== authBootstrapRunId || auth.currentUser?.uid !== uid) {
-            return;
+            return null;
         }
-        if (sessionClaim?.error === 'stale_session') {
-            return;
-        }
-        if (sessionClaim?.reauthenticated) {
-            return;
-        }
-    }).catch((error) => {
+        return sessionClaim;
+    } catch (error) {
         markStartup('session-claim-end', {
             runId: bootstrapRunId,
-            background: true,
+            background: false,
             error: error?.code || error?.message || String(error || 'unknown')
         });
-        updateStartupPerfReport('session-claim-background-error');
-        console.warn('[session] bootstrap background claim failed:', error);
-    });
+        updateStartupPerfReport('session-claim-before-render-error');
+        console.warn('[session] bootstrap validation failed:', error);
+        return {
+            ok: false,
+            skipped: 'validation-error',
+            error: error?.code || error?.message || String(error || 'unknown')
+        };
+    }
 }
 
 function maybePreloadSelectedCycleAfterReconnect() {
@@ -18808,8 +18808,24 @@ onAuthStateChanged(auth, async (user) => {
             attachExclusiveSessionListener(user);
             void releaseVerifiedSessionQueues(user, { adoptLegacy: false });
         } else if (!pendingExclusiveSessionLoginAttempt) {
-            attachExclusiveSessionListener(user);
-            startBootstrapExclusiveSessionClaimInBackground(user, bootstrapRunId);
+            setStartupLoadingStatus('Проверяем активную сессию...');
+            const sessionValidation = await validateBootstrapExclusiveSessionBeforeRender(
+                user,
+                bootstrapRunId
+            );
+            if (
+                bootstrapRunId !== authBootstrapRunId
+                || auth.currentUser?.uid !== user.uid
+            ) {
+                return;
+            }
+            const sessionGate = getSessionWriteGateSnapshot();
+            if (
+                sessionGate.status === 'revoked'
+                || sessionValidation?.error === 'stale_session'
+            ) {
+                return;
+            }
         }
 
         setStartupLoadingStatus('Загружаем профиль из кеша...');
