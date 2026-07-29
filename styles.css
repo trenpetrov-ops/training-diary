@@ -21359,6 +21359,7 @@ html.program-reorder-lock #root {
 }
 .meal-monthly-summary-footer-row strong {
     font-size: 14px;
+    line-height: 1.2;
     color: #111827;
 }
 .meal-monthly-summary-footer-value {
@@ -21376,6 +21377,138 @@ html.program-reorder-lock #root {
     font-size: 11px;
     line-height: 1.1;
     color: #7b8794;
+    text-align: center;
+}
+.meal-monthly-summary-balance {
+    --meal-summary-balance-color: #3e8ce1;
+    --meal-summary-balance-soft: #edf6ff;
+    margin-top: 2px;
+    padding: 12px;
+    border: 1px solid color-mix(in srgb, var(--meal-summary-balance-color) 22%, #dbe2e9);
+    border-radius: 14px;
+    background: linear-gradient(135deg, var(--meal-summary-balance-soft), #fff 86%);
+    color: var(--meal-summary-balance-color);
+}
+.meal-monthly-summary-balance--deficit {
+    --meal-summary-balance-color: #347fc2;
+    --meal-summary-balance-soft: #eaf4fd;
+}
+.meal-monthly-summary-balance--surplus {
+    --meal-summary-balance-color: #c7762d;
+    --meal-summary-balance-soft: #fff4e8;
+}
+.meal-monthly-summary-balance--neutral {
+    --meal-summary-balance-color: #4f9566;
+    --meal-summary-balance-soft: #edf8f0;
+}
+.meal-monthly-summary-balance--empty {
+    --meal-summary-balance-color: #7f8a96;
+    --meal-summary-balance-soft: #f3f5f7;
+    min-height: 58px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+.meal-monthly-summary-balance-main {
+    display: grid;
+    grid-template-columns: 34px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 9px;
+}
+.meal-monthly-summary-balance-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 11px;
+    background: color-mix(in srgb, var(--meal-summary-balance-color) 13%, #fff);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--meal-summary-balance-color);
+}
+.meal-monthly-summary-balance-icon svg {
+    display: block;
+}
+.meal-monthly-summary-balance-copy {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+.meal-monthly-summary-balance-copy strong {
+    color: #1f2934;
+    font-size: 14px;
+    line-height: 1.1;
+    font-weight: 750;
+}
+.meal-monthly-summary-balance-copy span {
+    color: #7a8591;
+    font-size: 11px;
+    line-height: 1.2;
+}
+.meal-monthly-summary-balance-total {
+    display: inline-flex;
+    align-items: baseline;
+    justify-content: flex-end;
+    gap: 4px;
+    white-space: nowrap;
+    color: var(--meal-summary-balance-color);
+}
+.meal-monthly-summary-balance-total b {
+    font-size: 19px;
+    line-height: 1;
+    font-weight: 750;
+    font-variant-numeric: tabular-nums;
+}
+.meal-monthly-summary-balance-total small {
+    font-size: 10px;
+    line-height: 1;
+    font-weight: 650;
+}
+.meal-monthly-summary-balance-meta {
+    margin-top: 10px;
+    padding-top: 9px;
+    border-top: 1px solid color-mix(in srgb, var(--meal-summary-balance-color) 14%, #e8edf2);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    color: #707b87;
+    font-size: 10px;
+    line-height: 1.25;
+    font-variant-numeric: tabular-nums;
+}
+.meal-monthly-summary-balance-meta span:last-child {
+    text-align: right;
+    white-space: nowrap;
+}
+@supports not (color: color-mix(in srgb, #000 50%, #fff)) {
+    .meal-monthly-summary-balance {
+        border-color: #d8e2eb;
+    }
+    .meal-monthly-summary-balance-icon {
+        background: rgba(62, 140, 225, 0.1);
+    }
+}
+@media (max-width: 370px) {
+    .meal-monthly-summary-balance-main {
+        grid-template-columns: 32px minmax(0, 1fr) auto;
+        gap: 7px;
+    }
+    .meal-monthly-summary-balance-icon {
+        width: 32px;
+        height: 32px;
+    }
+    .meal-monthly-summary-balance-total b {
+        font-size: 17px;
+    }
+    .meal-monthly-summary-balance-meta {
+        align-items: flex-start;
+        flex-direction: column;
+        gap: 4px;
+    }
+    .meal-monthly-summary-balance-meta span:last-child {
+        text-align: left;
+    }
 }
 .meal-summary-range-picker-overlay {
     position: fixed;

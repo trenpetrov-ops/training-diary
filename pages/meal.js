@@ -7794,6 +7794,88 @@ function renderMealMonthlySummaryPage() {
         return footerFilterOptions.find(option => option.value === filter) || footerFilterOptions[0];
     }
 
+    function formatMealSummaryDays(count) {
+        const value = Math.max(0, Math.round(Number(count || 0)));
+        const mod100 = value % 100;
+        const mod10 = value % 10;
+        const noun = mod100 >= 11 && mod100 <= 14
+            ? 'дней'
+            : mod10 === 1
+                ? 'день'
+                : mod10 >= 2 && mod10 <= 4
+                    ? 'дня'
+                    : 'дней';
+        return `${value} ${noun}`;
+    }
+
+    function buildMealSummaryBalanceMarkup(monthStats) {
+        const hasBalance = monthStats.totalDifference != null
+            && Number.isFinite(Number(monthStats.totalDifference));
+        if (!hasBalance) {
+            return `
+                <div class="meal-monthly-summary-balance meal-monthly-summary-balance--empty">
+                    <span class="meal-monthly-summary-balance-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" width="20" height="20">
+                            <path fill="currentColor" d="M11.25 7.75a.75.75 0 0 1 1.5 0v5.5a.75.75 0 0 1-1.5 0zM12 17a1 1 0 1 1 0-2a1 1 0 0 1 0 2m0-15a10 10 0 1 0 0 20a10 10 0 0 0 0-20"/>
+                        </svg>
+                    </span>
+                    <span class="meal-monthly-summary-balance-copy">
+                        <strong>Недостаточно данных</strong>
+                        <span>Нужны рацион и расход хотя бы за один день</span>
+                    </span>
+                </div>
+            `;
+        }
+
+        const difference = Number(monthStats.totalDifference);
+        const roundedDifference = Math.round(difference);
+        const isDeficit = roundedDifference < 0;
+        const isSurplus = roundedDifference > 0;
+        const typeClass = isDeficit
+            ? 'meal-monthly-summary-balance--deficit'
+            : isSurplus
+                ? 'meal-monthly-summary-balance--surplus'
+                : 'meal-monthly-summary-balance--neutral';
+        const title = isDeficit ? 'Дефицит' : isSurplus ? 'Профицит' : 'Баланс';
+        const explanation = isDeficit
+            ? 'Расход выше рациона'
+            : isSurplus
+                ? 'Рацион выше расхода'
+                : 'Рацион и расход равны';
+        const sign = roundedDifference > 0 ? '+' : roundedDifference < 0 ? '−' : '±';
+        const averageDifference = Math.round(Number(monthStats.averageDifference || 0));
+        const averageSign = averageDifference > 0 ? '+' : averageDifference < 0 ? '−' : '±';
+        const arrowPath = isSurplus
+            ? 'M12 19V5m0 0L6.5 10.5M12 5l5.5 5.5'
+            : isDeficit
+                ? 'M12 5v14m0 0l5.5-5.5M12 19l-5.5-5.5'
+                : 'M5 12h14';
+
+        return `
+            <div class="meal-monthly-summary-balance ${typeClass}">
+                <div class="meal-monthly-summary-balance-main">
+                    <span class="meal-monthly-summary-balance-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" width="21" height="21">
+                            <path d="${arrowPath}" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+                        </svg>
+                    </span>
+                    <span class="meal-monthly-summary-balance-copy">
+                        <strong>${title}</strong>
+                        <span>${explanation}</span>
+                    </span>
+                    <span class="meal-monthly-summary-balance-total">
+                        <b>${sign}${formatNumberWithSpaces(Math.abs(roundedDifference))}</b>
+                        <small>ккал</small>
+                    </span>
+                </div>
+                <div class="meal-monthly-summary-balance-meta">
+                    <span>В среднем ${averageSign}${formatNumberWithSpaces(Math.abs(averageDifference))} ккал в день</span>
+                    <span>Сравнение: ${formatMealSummaryDays(monthStats.completeDaysCount)}</span>
+                </div>
+            </div>
+        `;
+    }
+
     function renderFooterStats(footer, monthStats) {
         const stats = footer.querySelector('.meal-monthly-summary-footer-stats');
         if (!stats) return;
@@ -7804,27 +7886,32 @@ function renderMealMonthlySummaryPage() {
                 <span>Потрачено</span>
             </div>
             <div class="meal-monthly-summary-footer-row">
-                <strong>Средний</strong>
+                <strong>В среднем</strong>
                 <div class="meal-monthly-summary-footer-value">
-                    <b>${formatNumberWithSpaces(monthStats.averageEaten || 0)}</b>
-                    ${Number.isFinite(monthStats.averagePercent) ? `<span>(${monthStats.averagePercent}%)</span>` : '<span></span>'}
+                    <b>${monthStats.eatenDaysCount ? formatNumberWithSpaces(monthStats.averageEaten || 0) : '—'}</b>
+                    ${monthStats.eatenDaysCount
+                        ? Number.isFinite(monthStats.averagePercent)
+                            ? `<span>${monthStats.averagePercent}% от цели</span>`
+                            : '<span>цель не задана</span>'
+                        : '<span>нет данных</span>'}
                 </div>
                 <div class="meal-monthly-summary-footer-value meal-monthly-summary-footer-value--burned">
-                    <b>${monthStats.averageBurned ? formatNumberWithSpaces(monthStats.averageBurned) : '—'}</b>
-                    <span>${Number.isFinite(monthStats.averageDifference) ? formatMealSummaryDifferenceMarkup(monthStats.averageDifference) : ''}</span>
+                    <b>${Number.isFinite(monthStats.averageBurned) ? formatNumberWithSpaces(monthStats.averageBurned) : '—'}</b>
+                    <span>${monthStats.burnedDaysCount ? `за ${formatMealSummaryDays(monthStats.burnedDaysCount)}` : 'нет данных'}</span>
                 </div>
             </div>
             <div class="meal-monthly-summary-footer-row">
-                <strong>Всего</strong>
+                <strong>За период</strong>
                 <div class="meal-monthly-summary-footer-value meal-monthly-summary-footer-value--burned">
-                    <b>${formatNumberWithSpaces(monthStats.totalEaten || 0)}</b>
-                    <span></span>
+                    <b>${monthStats.eatenDaysCount ? formatNumberWithSpaces(monthStats.totalEaten || 0) : '—'}</b>
+                    <span>${monthStats.eatenDaysCount ? formatMealSummaryDays(monthStats.eatenDaysCount) : 'нет данных'}</span>
                 </div>
                 <div class="meal-monthly-summary-footer-value">
-                    <b>${monthStats.totalBurned ? formatNumberWithSpaces(monthStats.totalBurned) : '—'}</b>
-                    <span>${Number.isFinite(monthStats.totalDifference) ? formatMealSummaryDifferenceMarkup(monthStats.totalDifference) : ''}</span>
+                    <b>${Number.isFinite(monthStats.totalBurned) ? formatNumberWithSpaces(monthStats.totalBurned) : '—'}</b>
+                    <span>${monthStats.burnedDaysCount ? formatMealSummaryDays(monthStats.burnedDaysCount) : 'нет данных'}</span>
                 </div>
             </div>
+            ${buildMealSummaryBalanceMarkup(monthStats)}
         `;
     }
 
