@@ -27,6 +27,29 @@ export function buildAppleHealthCardSignature(dateStr, healthDaily, eatenKcal) {
     ]);
 }
 
+export function buildAppleHealthDataSignature(healthDaily) {
+    if (!healthDaily) return '';
+    return JSON.stringify([
+        Number(healthDaily.steps || 0),
+        Number(healthDaily.activeKcal || 0),
+        Number(healthDaily.restingKcal || 0),
+        Number(healthDaily.totalBurned || 0),
+        Number(healthDaily.exerciseMinutes || 0),
+        Number(healthDaily.distanceKm || 0),
+        Number(healthDaily.heartRateAvg || 0),
+        Number(healthDaily.standHours ?? -1),
+        normalizeUpdatedAtKey(healthDaily.updatedAt)
+    ]);
+}
+
+export function isAppleHealthSyncFresh(healthDaily, pendingSync) {
+    const currentSignature = buildAppleHealthDataSignature(healthDaily);
+    if (!currentSignature) return false;
+
+    const baselineSignature = String(pendingSync?.baselineSignature || '');
+    return !baselineSignature || currentSignature !== baselineSignature;
+}
+
 export function createAppleHealthRefreshGuard() {
     let generation = 0;
     let disposed = false;

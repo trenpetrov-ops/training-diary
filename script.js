@@ -669,6 +669,99 @@ const EXCLUSIVE_SESSION_DEVICE_ID_KEY = `trainingDiary:exclusiveSessionDeviceId:
 const EXCLUSIVE_SESSION_NOTICE_KEY = `trainingDiary:exclusiveSessionNotice:${appId}`;
 const initialAuthToken = null;
 const APPLE_HEALTH_CAPACITOR_CALLBACK_SCHEME = 'App';
+const APPLE_HEALTH_ACTIVE_SYNC_REQUEST_KEY = `trainingDiary:appleHealthActiveSync:${appId}`;
+const APPLE_HEALTH_LAST_SYNC_RETURN_KEY = `trainingDiary:appleHealthLastSyncReturn:${appId}`;
+const APPLE_HEALTH_SYNC_REQUEST_TTL_MS = 30 * 60 * 1000;
+
+function createAppleHealthSyncRequestId() {
+    try {
+        if (typeof crypto?.randomUUID === 'function') {
+            return crypto.randomUUID();
+        }
+    } catch (_) {}
+
+    return `apple-health-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function readStoredAppleHealthSyncRequest() {
+    try {
+        const raw = localStorage.getItem(APPLE_HEALTH_ACTIVE_SYNC_REQUEST_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return null;
+
+        const request = {
+            requestId: String(parsed.requestId || '').trim(),
+            date: String(parsed.date || '').trim(),
+            target: String(parsed.target || '').trim(),
+            startedAt: Number(parsed.startedAt || 0),
+            baselineSignature: String(parsed.baselineSignature || '')
+        };
+        if (!request.requestId || !request.date || !request.target || !request.startedAt) {
+            localStorage.removeItem(APPLE_HEALTH_ACTIVE_SYNC_REQUEST_KEY);
+            return null;
+        }
+        if (Date.now() - request.startedAt > APPLE_HEALTH_SYNC_REQUEST_TTL_MS) {
+            localStorage.removeItem(APPLE_HEALTH_ACTIVE_SYNC_REQUEST_KEY);
+            return null;
+        }
+        return request;
+    } catch (_) {
+        return null;
+    }
+}
+
+function storeAppleHealthSyncRequest(request) {
+    try {
+        localStorage.setItem(APPLE_HEALTH_ACTIVE_SYNC_REQUEST_KEY, JSON.stringify(request));
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
+
+function clearAppleHealthSyncRequest(requestId = '') {
+    const active = readStoredAppleHealthSyncRequest();
+    if (requestId && active?.requestId && active.requestId !== requestId) return;
+    try {
+        localStorage.removeItem(APPLE_HEALTH_ACTIVE_SYNC_REQUEST_KEY);
+    } catch (_) {}
+}
+
+function consumeAppleHealthSyncReturn(payload) {
+    if (!payload?.requestId) return null;
+
+    try {
+        const lastProcessed = JSON.parse(localStorage.getItem(APPLE_HEALTH_LAST_SYNC_RETURN_KEY) || 'null');
+        if (lastProcessed?.requestId === payload.requestId) return null;
+    } catch (_) {}
+
+    const active = readStoredAppleHealthSyncRequest();
+    if (!active) return null;
+    if (
+        active.requestId !== payload.requestId
+        || active.date !== payload.date
+        || active.target !== payload.target
+    ) {
+        return null;
+    }
+
+    const resolved = {
+        ...payload,
+        startedAt: active.startedAt,
+        baselineSignature: active.baselineSignature
+    };
+
+    clearAppleHealthSyncRequest(active.requestId);
+    try {
+        localStorage.setItem(APPLE_HEALTH_LAST_SYNC_RETURN_KEY, JSON.stringify({
+            requestId: active.requestId,
+            handledAt: Date.now()
+        }));
+    } catch (_) {}
+
+    return resolved;
+}
 
 function parseAppleHealthSyncReturnUrl(rawUrl) {
     try {
@@ -679,7 +772,9 @@ function parseAppleHealthSyncReturnUrl(rawUrl) {
         return {
             status: String(url.searchParams.get('status') || 'done'),
             date: String(url.searchParams.get('appleHealthDate') || '').trim(),
-            target: String(url.searchParams.get('appleHealthTarget') || '').trim()
+            target: String(url.searchParams.get('appleHealthTarget') || '').trim(),
+            requestId: String(url.searchParams.get('appleHealthRequestId') || '').trim(),
+            startedAt: Number(url.searchParams.get('appleHealthStartedAt') || 0)
         };
     } catch (_) {
         return null;
@@ -689,18 +784,21 @@ function parseAppleHealthSyncReturnUrl(rawUrl) {
 function readAppleHealthSyncReturnParams() {
     const payload = parseAppleHealthSyncReturnUrl(window.location.href);
     if (!payload) return null;
+    const resolvedPayload = consumeAppleHealthSyncReturn(payload);
 
     try {
         const url = new URL(window.location.href);
         url.searchParams.delete('appleHealthSync');
         url.searchParams.delete('appleHealthDate');
         url.searchParams.delete('appleHealthTarget');
+        url.searchParams.delete('appleHealthRequestId');
+        url.searchParams.delete('appleHealthStartedAt');
         url.searchParams.delete('status');
         const cleanSearch = url.searchParams.toString();
         const cleanUrl = `${url.pathname}${cleanSearch ? `?${cleanSearch}` : ''}${url.hash || ''}`;
         window.history.replaceState({}, '', cleanUrl);
 
-        return payload;
+        return resolvedPayload;
     } catch (_) {
         return null;
     }
@@ -1070,6 +1168,9 @@ function enqueueAppleHealthSyncReturn(payload, { rerender = false } = {}) {
         status: String(payload.status || 'done'),
         date: String(payload.date || '').trim(),
         target: String(payload.target || '').trim(),
+        requestId: String(payload.requestId || '').trim(),
+        startedAt: Number(payload.startedAt || 0),
+        baselineSignature: String(payload.baselineSignature || ''),
         _handled: false
     };
     state.appleHealthSyncToastShown = false;
@@ -1095,7 +1196,9 @@ async function installCapacitorAppleHealthReturnListener() {
     const handleUrl = (rawUrl) => {
         const payload = parseAppleHealthSyncReturnUrl(rawUrl);
         if (!payload) return false;
-        return enqueueAppleHealthSyncReturn(payload, { rerender: true });
+        const resolvedPayload = consumeAppleHealthSyncReturn(payload);
+        if (!resolvedPayload) return false;
+        return enqueueAppleHealthSyncReturn(resolvedPayload, { rerender: true });
     };
 
     try {
@@ -1949,12 +2052,20 @@ export function isStandalonePwaDisplayMode() {
     }
 }
 
-function buildAppleHealthShortcutCallbackUrl({ date, target, status = 'done' }) {
+function buildAppleHealthShortcutCallbackUrl({
+    date,
+    target,
+    requestId,
+    startedAt,
+    status = 'done'
+}) {
     if (isCapacitorNativePlatform()) {
         const nativeUrl = new URL(`${APPLE_HEALTH_CAPACITOR_CALLBACK_SCHEME}://apple-health-sync`);
         nativeUrl.searchParams.set('appleHealthSync', 'done');
         nativeUrl.searchParams.set('appleHealthDate', date);
         nativeUrl.searchParams.set('appleHealthTarget', target);
+        nativeUrl.searchParams.set('appleHealthRequestId', requestId);
+        nativeUrl.searchParams.set('appleHealthStartedAt', String(startedAt));
         if (status && status !== 'done') {
             nativeUrl.searchParams.set('status', status);
         }
@@ -1965,18 +2076,28 @@ function buildAppleHealthShortcutCallbackUrl({ date, target, status = 'done' }) 
     returnUrl.searchParams.set('appleHealthSync', 'done');
     returnUrl.searchParams.set('appleHealthDate', date);
     returnUrl.searchParams.set('appleHealthTarget', target);
+    returnUrl.searchParams.set('appleHealthRequestId', requestId);
+    returnUrl.searchParams.set('appleHealthStartedAt', String(startedAt));
     if (status && status !== 'done') {
         returnUrl.searchParams.set('status', status);
     }
     return returnUrl.toString();
 }
 
-export function buildAppleHealthShortcutUrl({ uid, date, target = 'mealBurned' }) {
+export function buildAppleHealthShortcutUrl({
+    uid,
+    date,
+    target = 'mealBurned',
+    requestId,
+    startedAt
+}) {
     const shortcutName = 'Sync Training Diary';
     const payload = {
         uid,
         date,
-        source: 'manual_button'
+        source: 'manual_button',
+        requestId,
+        startedAt
     };
     const baseUrl =
         'shortcuts://x-callback-url/run-shortcut' +
@@ -1988,9 +2109,10 @@ export function buildAppleHealthShortcutUrl({ uid, date, target = 'mealBurned' }
         return baseUrl;
     }
 
-    const successUrl = buildAppleHealthShortcutCallbackUrl({ date, target, status: 'done' });
-    const cancelUrl = buildAppleHealthShortcutCallbackUrl({ date, target, status: 'cancel' });
-    const errorUrl = buildAppleHealthShortcutCallbackUrl({ date, target, status: 'error' });
+    const callbackOptions = { date, target, requestId, startedAt };
+    const successUrl = buildAppleHealthShortcutCallbackUrl({ ...callbackOptions, status: 'done' });
+    const cancelUrl = buildAppleHealthShortcutCallbackUrl({ ...callbackOptions, status: 'cancel' });
+    const errorUrl = buildAppleHealthShortcutCallbackUrl({ ...callbackOptions, status: 'error' });
 
     return (
         baseUrl +
@@ -2004,6 +2126,9 @@ export function launchAppleHealthShortcut(options = {}) {
     const uid = options.uid || getCurrentAuthUid();
     const date = options.date || getLocalDateString(new Date());
     const target = options.target || 'mealBurned';
+    const requestId = createAppleHealthSyncRequestId();
+    const startedAt = Date.now();
+    const baselineSignature = String(options.baselineSignature || '');
 
     if (!uid) {
         return { ok: false, reason: 'missing_uid' };
@@ -2013,7 +2138,7 @@ export function launchAppleHealthShortcut(options = {}) {
     }
 
     const shortcutUrl = sanitizeNavigationUrl(
-        buildAppleHealthShortcutUrl({ uid, date, target }),
+        buildAppleHealthShortcutUrl({ uid, date, target, requestId, startedAt }),
         {
             allowedProtocols: ['shortcuts:'],
             allowedHosts: ['x-callback-url']
@@ -2023,8 +2148,31 @@ export function launchAppleHealthShortcut(options = {}) {
         return { ok: false, reason: 'invalid_shortcut_url' };
     }
 
-    window.location.href = shortcutUrl;
-    return { ok: true };
+    const request = {
+        requestId,
+        date,
+        target,
+        startedAt,
+        baselineSignature
+    };
+    if (!storeAppleHealthSyncRequest(request)) {
+        return { ok: false, reason: 'request_state_unavailable' };
+    }
+
+    if (state.appleHealthSyncReturn) {
+        state.appleHealthSyncReturn._superseded = true;
+    }
+    state.appleHealthSyncReturn = null;
+    state.appleHealthSyncToastShown = false;
+
+    try {
+        window.location.href = shortcutUrl;
+        return { ok: true, requestId };
+    } catch (error) {
+        clearAppleHealthSyncRequest(requestId);
+        console.warn('[AppleHealth] Failed to open Shortcut.', error);
+        return { ok: false, reason: 'launch_failed' };
+    }
 }
 
 

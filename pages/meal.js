@@ -58,6 +58,8 @@ import {
 } from '../utils/security.js';
 import {
     buildAppleHealthCardSignature,
+    buildAppleHealthDataSignature,
+    isAppleHealthSyncFresh,
     createAppleHealthRefreshGuard
 } from './meal/apple-health-cache-first.js';
 import {
@@ -2084,7 +2086,11 @@ function handleMealMacrosHealthSync() {
 
     const result = launchAppleHealthShortcut({
         date: dateStr,
-        target: APPLE_HEALTH_MEAL_MAIN_TARGET
+        target: APPLE_HEALTH_MEAL_MAIN_TARGET,
+        baselineSignature: buildAppleHealthDataSignature(
+            getCachedMealHealthDailyForDate(dateStr)
+                || readPersistedAppleHealthDaily(dateStr)
+        )
     });
 
     if (!result?.ok) {
@@ -5025,6 +5031,38 @@ async function getAppleHealthDailyForDate(dateStr) {
     }
 }
 
+const APPLE_HEALTH_SYNC_REFRESH_TIMEOUT_MS = 12000;
+const APPLE_HEALTH_SYNC_REFRESH_INTERVAL_MS = 700;
+
+function waitForAppleHealthRefreshDelay(delayMs) {
+    return new Promise((resolve) => {
+        window.setTimeout(resolve, Math.max(0, Number(delayMs) || 0));
+    });
+}
+
+async function waitForFreshAppleHealthDaily(dateStr, pendingSync, options = {}) {
+    const deadline = Date.now() + APPLE_HEALTH_SYNC_REFRESH_TIMEOUT_MS;
+    let latestHealthDaily = getCachedMealHealthDailyForDate(dateStr)
+        || readPersistedAppleHealthDaily(dateStr)
+        || null;
+
+    while (true) {
+        if (typeof options.isCancelled === 'function' && options.isCancelled()) {
+            return { healthDaily: latestHealthDaily, fresh: false, cancelled: true };
+        }
+
+        latestHealthDaily = await getAppleHealthDailyForDate(dateStr) || latestHealthDaily;
+        if (isAppleHealthSyncFresh(latestHealthDaily, pendingSync)) {
+            return { healthDaily: latestHealthDaily, fresh: true, cancelled: false };
+        }
+        if (Date.now() >= deadline) {
+            return { healthDaily: latestHealthDaily, fresh: false, cancelled: false };
+        }
+
+        await waitForAppleHealthRefreshDelay(APPLE_HEALTH_SYNC_REFRESH_INTERVAL_MS);
+    }
+}
+
 function getCachedMealHealthDailyForDate(dateStr) {
     if (!dateStr || state.currentMode !== 'own') return null;
 
@@ -5076,17 +5114,35 @@ function scheduleMealMacrosHealthLoad(dateStr = state.selectedDate) {
     if (!force && completedAt && Date.now() - completedAt < 15000) return;
     if (mealMacrosHealthLoadInFlight.has(key)) return;
 
-    const loadPromise = getAppleHealthDailyForDate(dateStr)
-        .then((healthDaily) => {
+    const pendingSync = force ? state.appleHealthSyncReturn : null;
+    const healthLoadPromise = pendingSync?.status === 'done'
+        ? waitForFreshAppleHealthDaily(dateStr, pendingSync)
+        : getAppleHealthDailyForDate(dateStr).then((healthDaily) => ({
+            healthDaily,
+            fresh: false,
+            cancelled: false
+        }));
+
+    const loadPromise = healthLoadPromise
+        .then(({ healthDaily, fresh }) => {
             const stableHealthDaily = healthDaily
                 ? rememberAppleHealthDaily(dateStr, healthDaily)
                 : getCachedMealHealthDailyForDate(dateStr);
             updateCachedMonthMealsDailySummaryHealthForDate(dateStr, stableHealthDaily);
 
-            if (isAppleHealthSyncReturnForMealMain(dateStr)) {
-                state.appleHealthSyncReturn._mealMacrosLoaded = true;
-                if (stableHealthDaily && !state.appleHealthSyncToastShown) {
+            if (pendingSync && isAppleHealthSyncReturnForMealMain(dateStr)) {
+                pendingSync._mealMacrosLoaded = true;
+                if (pendingSync.status === 'cancel' && !state.appleHealthSyncToastShown) {
+                    showToast('Синхронизация Apple Health отменена');
+                    state.appleHealthSyncToastShown = true;
+                } else if (pendingSync.status === 'error' && !state.appleHealthSyncToastShown) {
+                    showToast('Не удалось получить данные Apple Health');
+                    state.appleHealthSyncToastShown = true;
+                } else if (fresh && !state.appleHealthSyncToastShown) {
                     showToast('Данные Apple Health обновлены');
+                    state.appleHealthSyncToastShown = true;
+                } else if (pendingSync.status === 'done' && !fresh && !state.appleHealthSyncToastShown) {
+                    showToast('Новые данные Apple Health не получены');
                     state.appleHealthSyncToastShown = true;
                 }
             }
@@ -8559,8 +8615,16 @@ function renderMealBurnedSummaryStubPage() {
     const pendingSync = state.appleHealthSyncReturn
         && state.appleHealthSyncReturn.target === 'mealBurned'
         && (!state.appleHealthSyncReturn.date || state.appleHealthSyncReturn.date === dateStr)
+        && !state.appleHealthSyncReturn._mealBurnedLoaded
             ? state.appleHealthSyncReturn
             : null;
+    const getActivePendingSync = () => (
+        pendingSync
+        && !pendingSync._superseded
+        && state.appleHealthSyncReturn === pendingSync
+            ? pendingSync
+            : null
+    );
     let dailyHealthLoadPromise = null;
     let lastHealthCardSignature = '';
     const healthRefreshGuard = createAppleHealthRefreshGuard();
@@ -8743,28 +8807,29 @@ function renderMealBurnedSummaryStubPage() {
         content.replaceChildren(wrap);
     }
 
-    function updateNotice(healthDaily) {
+    function updateNotice(healthDaily, { fresh = false, resolved = false } = {}) {
         if (state.currentMode !== 'own') {
             setNotice('muted', 'Apple Health доступен только в вашем личном режиме.');
             return;
         }
 
-        if (!pendingSync) {
+        const activePendingSync = getActivePendingSync();
+        if (!activePendingSync) {
             setNotice(null, '');
             return;
         }
 
-        if (pendingSync.status === 'cancel') {
+        if (activePendingSync.status === 'cancel') {
             setNotice('muted', 'Запуск команды был отменён.');
             return;
         }
 
-        if (pendingSync.status === 'error') {
+        if (activePendingSync.status === 'error') {
             setNotice('error', 'Команда завершилась с ошибкой. Проверьте Shortcut и токен Apple Health.');
             return;
         }
 
-        if (healthDaily) {
+        if (fresh && healthDaily) {
             setNotice('success', 'Данные Apple Health обновлены и загружены в приложение.');
             if (!state.appleHealthSyncToastShown) {
                 showToast('Данные Apple Health обновлены');
@@ -8773,7 +8838,17 @@ function renderMealBurnedSummaryStubPage() {
             return;
         }
 
-        setNotice('muted', 'Команда завершена, но данные за этот день пока не найдены. Проверьте Shortcut и токен.');
+        if (!resolved) {
+            setNotice('muted', 'Команда завершена. Ждём новые данные Apple Health…');
+            return;
+        }
+
+        setNotice(
+            'muted',
+            healthDaily
+                ? 'Новые данные за этот день не появились. Показана предыдущая сохранённая сводка.'
+                : 'Команда завершена, но данные за этот день не появились. Повторите синхронизацию.'
+        );
     }
 
     async function performDailyHealthLoad() {
@@ -8815,25 +8890,42 @@ function renderMealBurnedSummaryStubPage() {
         }
 
         syncBtn.disabled = false;
-        if (cachedHealthDaily) {
-            setNotice('muted', pendingSync
-                ? 'Получены новые данные Apple Health. Обновляем сохраненную сводку…'
-                : 'Проверяем обновления Apple Health…');
+        const activePendingSync = getActivePendingSync();
+        if (activePendingSync) {
+            setNotice('muted', 'Команда завершена. Ждём новые данные Apple Health…');
+        } else if (cachedHealthDaily) {
+            setNotice('muted', 'Проверяем обновления Apple Health…');
         }
 
         try {
-            const [healthDaily, eatenKcal] = await Promise.all([
-                getAppleHealthDailyForDate(dateStr),
+            const healthLoadPromise = activePendingSync?.status === 'done'
+                ? waitForFreshAppleHealthDaily(dateStr, activePendingSync, {
+                    isCancelled: () => !healthRefreshGuard.isCurrent(requestToken) || !screen.isConnected
+                })
+                : getAppleHealthDailyForDate(dateStr).then((healthDaily) => ({
+                    healthDaily,
+                    fresh: false,
+                    cancelled: false
+                }));
+            const [healthResult, eatenKcal] = await Promise.all([
+                healthLoadPromise,
                 getMealEatenCaloriesForDate(dateStr)
             ]);
             if (!healthRefreshGuard.isCurrent(requestToken) || !screen.isConnected) return;
 
+            const { healthDaily, fresh } = healthResult;
             const stableHealthDaily = healthDaily
                 ? rememberAppleHealthDaily(dateStr, healthDaily)
                 : cachedHealthDaily || getCachedMealHealthDailyForDate(dateStr);
             updateCachedMonthMealsDailySummaryHealthForDate(dateStr, stableHealthDaily);
 
-            updateNotice(stableHealthDaily);
+            if (activePendingSync) {
+                activePendingSync._mealBurnedLoaded = true;
+            }
+            updateNotice(stableHealthDaily, {
+                fresh,
+                resolved: Boolean(activePendingSync)
+            });
 
             if (!stableHealthDaily) {
                 renderMessageCard(
@@ -8880,7 +8972,11 @@ function renderMealBurnedSummaryStubPage() {
 
         const result = launchAppleHealthShortcut({
             date: dateStr,
-            target: 'mealBurned'
+            target: 'mealBurned',
+            baselineSignature: buildAppleHealthDataSignature(
+                getCachedMealHealthDailyForDate(dateStr)
+                    || readPersistedAppleHealthDaily(dateStr)
+            )
         });
 
         if (!result?.ok) {
