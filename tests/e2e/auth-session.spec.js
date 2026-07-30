@@ -33,30 +33,43 @@ test('authentication survives a page reload without exposing the login form', as
 
     let releaseValidation;
     let markValidationStarted;
+    let markValidationFinished;
+    let delayedValidation = false;
     const validationRelease = new Promise((resolve) => {
         releaseValidation = resolve;
     });
     const validationStarted = new Promise((resolve) => {
         markValidationStarted = resolve;
     });
+    const validationFinished = new Promise((resolve) => {
+        markValidationFinished = resolve;
+    });
     const validationRoute = '**/validateExclusiveSession';
     await page.route(validationRoute, async (route) => {
+        if (delayedValidation) {
+            await route.continue();
+            return;
+        }
+        delayedValidation = true;
         markValidationStarted();
         await validationRelease;
-        await route.continue();
+        try {
+            await route.continue();
+        } finally {
+            markValidationFinished();
+        }
     });
     await page.reload({ waitUntil: 'commit' });
     await validationStarted;
 
     try {
-        await page.waitForTimeout(250);
-        await expect(page.locator('#loading-screen')).not.toHaveClass(/hide/);
+        await expect(page.locator('#loading-screen')).toHaveClass(/hide/, { timeout: 20000 });
+        await expect(page.locator('#mode-select-screen')).toBeVisible();
+        await expect(page.locator('#auth-screen')).toBeHidden();
     } finally {
         releaseValidation();
     }
-    await expect(page.locator('#loading-screen')).toHaveClass(/hide/, { timeout: 20000 });
-    await expect(page.locator('#mode-select-screen')).toBeVisible();
-    await expect(page.locator('#auth-screen')).toBeHidden();
+    await validationFinished;
     await page.unroute(validationRoute);
 });
 

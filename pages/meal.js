@@ -5362,9 +5362,17 @@ async function getMonthMealsDailySummary(monthDate) {
     return monthMealsDailySummaryCache[cacheKey];
 }
 
-function getMonthMealsDailySummaryStats(monthDate, dailySummary = {}) {
+function getMonthMealsDailySummaryStats(monthDate, dailySummary = {}, throughDate = '') {
+    let dateStrings = getMealSummaryMonthDays(monthDate);
+    const normalizedThroughDate = String(throughDate || '').trim();
+    if (
+        /^\d{4}-\d{2}-\d{2}$/.test(normalizedThroughDate)
+        && normalizedThroughDate.slice(0, 7) === getMealSummaryMonthKey(monthDate)
+    ) {
+        dateStrings = dateStrings.filter((dateStr) => dateStr <= normalizedThroughDate);
+    }
     return calculateMealMonthStats(
-        getMealSummaryMonthDays(monthDate),
+        dateStrings,
         dailySummary
     );
 }
@@ -7892,7 +7900,7 @@ function renderMealMonthlySummaryPage() {
                 </div>
                 <div class="meal-monthly-summary-balance-meta">
                     <span>В среднем ${averageSign}${formatNumberWithSpaces(Math.abs(averageDifference))} ккал в день</span>
-                    <span>Сравнение: ${formatMealSummaryDays(monthStats.completeDaysCount)}</span>
+                    <span>Период: ${formatMealSummaryDays(monthStats.periodDaysCount)}</span>
                 </div>
             </div>
         `;
@@ -7910,27 +7918,27 @@ function renderMealMonthlySummaryPage() {
             <div class="meal-monthly-summary-footer-row">
                 <strong>В среднем</strong>
                 <div class="meal-monthly-summary-footer-value">
-                    <b>${monthStats.eatenDaysCount ? formatNumberWithSpaces(monthStats.averageEaten || 0) : '—'}</b>
-                    ${monthStats.eatenDaysCount
+                    <b>${monthStats.periodDaysCount ? formatNumberWithSpaces(monthStats.averageEaten || 0) : '—'}</b>
+                    ${monthStats.periodDaysCount
                         ? Number.isFinite(monthStats.averagePercent)
-                            ? `<span>${monthStats.averagePercent}% от цели</span>`
-                            : '<span>цель не задана</span>'
+                            ? `<span>за ${formatMealSummaryDays(monthStats.periodDaysCount)} · ${monthStats.averagePercent}% от цели</span>`
+                            : `<span>за ${formatMealSummaryDays(monthStats.periodDaysCount)}</span>`
                         : '<span>нет данных</span>'}
                 </div>
                 <div class="meal-monthly-summary-footer-value meal-monthly-summary-footer-value--burned">
                     <b>${Number.isFinite(monthStats.averageBurned) ? formatNumberWithSpaces(monthStats.averageBurned) : '—'}</b>
-                    <span>${monthStats.burnedDaysCount ? `за ${formatMealSummaryDays(monthStats.burnedDaysCount)}` : 'нет данных'}</span>
+                    <span>${monthStats.periodDaysCount ? `за ${formatMealSummaryDays(monthStats.periodDaysCount)}` : 'нет данных'}</span>
                 </div>
             </div>
             <div class="meal-monthly-summary-footer-row">
                 <strong>За период</strong>
                 <div class="meal-monthly-summary-footer-value meal-monthly-summary-footer-value--burned">
-                    <b>${monthStats.eatenDaysCount ? formatNumberWithSpaces(monthStats.totalEaten || 0) : '—'}</b>
-                    <span>${monthStats.eatenDaysCount ? formatMealSummaryDays(monthStats.eatenDaysCount) : 'нет данных'}</span>
+                    <b>${monthStats.periodDaysCount ? formatNumberWithSpaces(monthStats.totalEaten || 0) : '—'}</b>
+                    <span>${monthStats.periodDaysCount ? formatMealSummaryDays(monthStats.periodDaysCount) : 'нет данных'}</span>
                 </div>
                 <div class="meal-monthly-summary-footer-value">
                     <b>${Number.isFinite(monthStats.totalBurned) ? formatNumberWithSpaces(monthStats.totalBurned) : '—'}</b>
-                    <span>${monthStats.burnedDaysCount ? formatMealSummaryDays(monthStats.burnedDaysCount) : 'нет данных'}</span>
+                    <span>${monthStats.periodDaysCount ? formatMealSummaryDays(monthStats.periodDaysCount) : 'нет данных'}</span>
                 </div>
             </div>
             ${buildMealSummaryBalanceMarkup(monthStats)}
@@ -7953,13 +7961,22 @@ function renderMealMonthlySummaryPage() {
             state.mealSummarySelectedDate,
             todayStr
         );
-        return getMealSummaryFooterRange({
+        const range = getMealSummaryFooterRange({
             filter: footerRangeFilter,
             visibleMonth,
             anchorDate,
             customStart: footerCustomRange.start,
             customEnd: footerCustomRange.end
         });
+        if (
+            range
+            && footerRangeFilter === MEAL_SUMMARY_RANGE_FILTERS.MONTH
+            && range.start <= todayStr
+            && todayStr < range.end
+        ) {
+            return { ...range, end: todayStr };
+        }
+        return range;
     }
 
     async function refreshFooterStats(footer, visibleMonthSummary) {
@@ -8147,7 +8164,7 @@ function renderMealMonthlySummaryPage() {
     }
 
     function buildMonthFooter(dailySummary) {
-        const monthStats = getMonthMealsDailySummaryStats(visibleMonth, dailySummary);
+        const monthStats = getMonthMealsDailySummaryStats(visibleMonth, dailySummary, todayStr);
         const footer = createElement('div', 'meal-monthly-summary-footer');
         activeSummaryFooter = footer;
         activeVisibleMonthSummary = dailySummary;

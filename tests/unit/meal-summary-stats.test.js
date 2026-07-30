@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { calculateMealMonthStats } from '../../domain/meal-summary-stats.js';
 
 describe('calculateMealMonthStats', () => {
-    it('uses health days rather than food days for burned averages', () => {
+    it('counts every calendar day and treats missing values as zero', () => {
         const result = calculateMealMonthStats(
             ['2026-07-01', '2026-07-02', '2026-07-03'],
             {
@@ -27,18 +27,19 @@ describe('calculateMealMonthStats', () => {
             }
         );
 
-        expect(result.averageEaten).toBe(1900);
-        expect(result.averageBurned).toBe(2400);
-        expect(result.totalDifference).toBe(-500);
-        expect(result.averageDifference).toBe(-500);
-        expect(result.comparisonTotalEaten).toBe(2000);
-        expect(result.comparisonTotalBurned).toBe(2500);
+        expect(result.averageEaten).toBe(1267);
+        expect(result.averageBurned).toBe(1600);
+        expect(result.totalDifference).toBe(-1000);
+        expect(result.averageDifference).toBe(-333);
+        expect(result.comparisonTotalEaten).toBe(3800);
+        expect(result.comparisonTotalBurned).toBe(4800);
         expect(result.eatenDaysCount).toBe(2);
         expect(result.burnedDaysCount).toBe(2);
-        expect(result.completeDaysCount).toBe(1);
+        expect(result.completeDaysCount).toBe(3);
+        expect(result.periodDaysCount).toBe(3);
     });
 
-    it('does not manufacture zero health data when no health day exists', () => {
+    it('uses zero activity when a period day has no health data', () => {
         const result = calculateMealMonthStats(['2026-07-01'], {
             '2026-07-01': {
                 hasFood: true,
@@ -47,12 +48,12 @@ describe('calculateMealMonthStats', () => {
             }
         });
 
-        expect(result.totalBurned).toBeNull();
-        expect(result.averageBurned).toBeNull();
-        expect(result.totalDifference).toBeNull();
+        expect(result.totalBurned).toBe(0);
+        expect(result.averageBurned).toBe(0);
+        expect(result.totalDifference).toBe(1900);
     });
 
-    it('keeps displayed totals separate while comparing only matching complete days', () => {
+    it('compares the exact totals displayed for the whole period', () => {
         const result = calculateMealMonthStats(
             ['2026-07-01', '2026-07-02', '2026-07-03'],
             {
@@ -79,9 +80,36 @@ describe('calculateMealMonthStats', () => {
 
         expect(result.totalEaten).toBe(3800);
         expect(result.totalBurned).toBe(4800);
-        expect(result.comparisonTotalEaten).toBe(2000);
-        expect(result.comparisonTotalBurned).toBe(2500);
-        expect(result.totalDifference).toBe(-500);
+        expect(result.comparisonTotalEaten).toBe(3800);
+        expect(result.comparisonTotalBurned).toBe(4800);
+        expect(result.totalDifference).toBe(-1000);
+    });
+
+    it('calculates the reported monthly deficit from displayed totals', () => {
+        const dateStrings = Array.from(
+            { length: 29 },
+            (_, index) => `2026-07-${String(index + 1).padStart(2, '0')}`
+        );
+        const result = calculateMealMonthStats(dateStrings, {
+            '2026-07-03': {
+                hasFood: true,
+                eatenCalories: 75029,
+                burnedCalories: 3000
+            },
+            '2026-07-04': {
+                hasFood: false,
+                eatenCalories: 0,
+                burnedCalories: 86972
+            }
+        });
+
+        expect(result.totalEaten).toBe(75029);
+        expect(result.totalBurned).toBe(89972);
+        expect(result.totalDifference).toBe(-14943);
+        expect(result.averageEaten).toBe(2587);
+        expect(result.averageBurned).toBe(3102);
+        expect(result.averageDifference).toBe(-515);
+        expect(result.periodDaysCount).toBe(29);
     });
 
     it('calculates goal progress from exact totals instead of averaging rounded day percentages', () => {

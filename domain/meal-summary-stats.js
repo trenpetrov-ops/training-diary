@@ -1,18 +1,20 @@
 export function calculateMealMonthStats(dateStrings = [], dailySummary = {}) {
     let totalEaten = 0;
     let totalBurned = 0;
-    let comparisonTotalEaten = 0;
-    let comparisonTotalBurned = 0;
     let eatenDaysCount = 0;
     let burnedDaysCount = 0;
-    let completeDaysCount = 0;
     let goalComparableEaten = 0;
     let totalGoalCalories = 0;
     let goalDaysCount = 0;
+    const uniqueDateStrings = [...new Set(
+        (Array.isArray(dateStrings) ? dateStrings : [])
+            .map((dateStr) => String(dateStr || '').trim())
+            .filter(Boolean)
+    )];
+    const periodDaysCount = uniqueDateStrings.length;
 
-    dateStrings.forEach((dateStr) => {
-        const entry = dailySummary[dateStr];
-        if (!entry) return;
+    uniqueDateStrings.forEach((dateStr) => {
+        const entry = dailySummary[dateStr] || {};
 
         const hasFood = entry.hasFood === true;
         const eatenCalories = Number(entry.eatenCalories || 0);
@@ -29,11 +31,6 @@ export function calculateMealMonthStats(dateStrings = [], dailySummary = {}) {
             totalBurned += burnedCalories;
             burnedDaysCount += 1;
         }
-        if (hasFood && hasBurnedCalories) {
-            comparisonTotalEaten += eatenCalories;
-            comparisonTotalBurned += burnedCalories;
-            completeDaysCount += 1;
-        }
         if (hasFood && Number.isFinite(goalCalories) && goalCalories > 0) {
             goalComparableEaten += eatenCalories;
             totalGoalCalories += goalCalories;
@@ -43,27 +40,26 @@ export function calculateMealMonthStats(dateStrings = [], dailySummary = {}) {
 
     const roundedTotalEaten = Math.round(totalEaten);
     const roundedTotalBurned = Math.round(totalBurned);
-    const roundedComparisonEaten = Math.round(comparisonTotalEaten);
-    const roundedComparisonBurned = Math.round(comparisonTotalBurned);
-    const totalDifference = completeDaysCount
-        ? roundedComparisonEaten - roundedComparisonBurned
+    const totalDifference = periodDaysCount
+        ? roundedTotalEaten - roundedTotalBurned
         : null;
 
     return {
         totalEaten: roundedTotalEaten,
-        averageEaten: eatenDaysCount ? Math.round(totalEaten / eatenDaysCount) : 0,
+        averageEaten: periodDaysCount ? Math.round(totalEaten / periodDaysCount) : 0,
         averagePercent: totalGoalCalories > 0
             ? Math.round((goalComparableEaten / totalGoalCalories) * 100)
             : null,
-        totalBurned: burnedDaysCount ? roundedTotalBurned : null,
-        averageBurned: burnedDaysCount ? Math.round(totalBurned / burnedDaysCount) : null,
-        comparisonTotalEaten: completeDaysCount ? roundedComparisonEaten : null,
-        comparisonTotalBurned: completeDaysCount ? roundedComparisonBurned : null,
+        totalBurned: periodDaysCount ? roundedTotalBurned : null,
+        averageBurned: periodDaysCount ? Math.round(totalBurned / periodDaysCount) : null,
+        comparisonTotalEaten: periodDaysCount ? roundedTotalEaten : null,
+        comparisonTotalBurned: periodDaysCount ? roundedTotalBurned : null,
         totalDifference,
-        averageDifference: completeDaysCount ? Math.round(totalDifference / completeDaysCount) : null,
+        averageDifference: periodDaysCount ? Math.round(totalDifference / periodDaysCount) : null,
         eatenDaysCount,
         burnedDaysCount,
-        completeDaysCount,
+        completeDaysCount: periodDaysCount,
+        periodDaysCount,
         goalDaysCount
     };
 }
