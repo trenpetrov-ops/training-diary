@@ -4,6 +4,7 @@ import { doc, setDoc } from 'firebase/firestore';
 
 export const E2E_PROJECT_ID = 'demo-training-diary-e2e';
 export const E2E_PASSWORD = 'Test-pass-2026!';
+const E2E_CYCLE_READY_TIMEOUT = process.env.CI ? 35_000 : 20_000;
 
 let testEnvironmentPromise;
 let accountSequence = 0;
@@ -234,8 +235,9 @@ export async function loginE2eUser(page, account) {
 export async function enterOwnMode(page, account, options = {}) {
     await loginE2eUser(page, account);
     await page.locator('#select-own-mode').click();
-    await expect(page.locator('#cycles-content')).toBeVisible({ timeout: 15000 });
-    await expect(page.locator(`.cycle-card[data-id="${account.cycleId}"]`)).toBeVisible();
+    await expect(page.locator('#cycles-content')).toBeVisible({ timeout: E2E_CYCLE_READY_TIMEOUT });
+    await expect(page.locator(`.cycle-card[data-id="${account.cycleId}"]`))
+        .toBeVisible({ timeout: E2E_CYCLE_READY_TIMEOUT });
 
     if (options.selectCycle === false) return;
     await page.locator(`.cycle-card[data-id="${account.cycleId}"]`).click();
@@ -252,7 +254,10 @@ export async function enterOwnMode(page, account, options = {}) {
                 reportCount: Array.isArray(appState.reports) ? appState.reports.length : 0
             };
         }, account.cycleId),
-        { timeout: 20000 }
+        {
+            timeout: E2E_CYCLE_READY_TIMEOUT,
+            intervals: [100, 250, 500, 1000]
+        }
     ).toEqual({
         selectedCycleId: account.cycleId,
         isProgramsLoading: false,

@@ -2,7 +2,8 @@ import { defineConfig, devices } from '@playwright/test';
 
 export default defineConfig({
     testDir: './tests/e2e',
-    timeout: 45000,
+    // Firebase emulators on shared CI runners can briefly be slower than a phone-sized WebKit page.
+    timeout: 60000,
     expect: {
         timeout: 10000
     },
