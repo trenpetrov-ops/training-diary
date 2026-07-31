@@ -1,5 +1,6 @@
 const MEAL_KEY_PATTERN = /^meal(\d+)$/;
 const MEAL_PATH_PATTERN = /(?:^|\/)meals\/(\d{4}-\d{2}-\d{2})(?:$|\/)/;
+const HEALTH_DAILY_PATH_PATTERN = /(?:^|\/)healthDaily\/(\d{4}-\d{2}-\d{2})(?:$|\/)/;
 const SUPPLEMENT_PATH_PATTERN = /(?:^|\/)supplements(?:\/|$)/;
 const MAX_SUMMARY_LINES = 8;
 
@@ -1056,6 +1057,39 @@ function buildGenericSummary(record = {}) {
     });
 }
 
+function buildHealthDailySummary(record = {}) {
+    const date = HEALTH_DAILY_PATH_PATTERN.exec(String(record.path || ''))?.[1] || '';
+    if (!date) return null;
+
+    const data = isObject(record.data) ? record.data : {};
+    const lines = [
+        {
+            title: 'Активность введена вручную',
+            detail: date ? `За ${formatMealDate(date)}` : ''
+        },
+        {
+            title: 'Базовый расход',
+            detail: `${formatNumber(data.restingKcal || 0)} ккал`
+        },
+        {
+            title: 'Активные калории',
+            detail: `${formatNumber(data.activeKcal || 0)} ккал`
+        },
+        {
+            title: 'Шаги',
+            detail: formatNumber(data.steps || 0)
+        }
+    ];
+
+    return createActionSummary({
+        category: 'health',
+        sectionTitle: 'Активность',
+        exact: true,
+        date,
+        lines
+    });
+}
+
 export function buildDurableMutationChangeSummary(record = {}) {
     const path = String(record.path || '');
     if (MEAL_PATH_PATTERN.test(path)) {
@@ -1073,6 +1107,8 @@ export function buildDurableMutationChangeSummary(record = {}) {
         baseSnapshot: record.baseSnapshot
     });
     if (supplementSummary) return supplementSummary;
+    const healthSummary = buildHealthDailySummary(record);
+    if (healthSummary) return healthSummary;
     return buildJournalSummary(record)
         || buildReportSummary(record)
         || buildProgramSummary(record)

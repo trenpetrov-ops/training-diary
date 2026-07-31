@@ -14003,6 +14003,9 @@ button.delete-food-from-meal-btn {
 .meal-search-topbar.meal-search-topbar--inline-actions.meal-overlay-inline-topbar.meal-search-topbar--product-search-page.meal-monthly-summary-topbar {
     grid-template-columns: minmax(44px, 1fr) auto minmax(44px, 1fr);
 }
+.meal-search-topbar.meal-search-topbar--inline-actions.meal-overlay-inline-topbar.meal-search-topbar--product-search-page.meal-burned-summary-topbar {
+    grid-template-columns: minmax(44px, 1fr) auto minmax(44px, 1fr);
+}
 .meal-search-topbar.meal-search-topbar--inline-actions.meal-overlay-inline-topbar.food-details-topbar {
     grid-template-columns: minmax(44px, 1fr) auto minmax(44px, 1fr);
 }
@@ -21830,6 +21833,15 @@ html.program-reorder-lock #root {
     border-radius: 14px !important;
     font-weight: 600 !important;
 }
+.meal-apple-health-manual-top-btn {
+    max-width: 128px;
+    font-size: 13px;
+    color: #3e8ce1;
+}
+.meal-apple-health-manual-top-btn.meal-search-topbar-action--icon svg {
+    width: 21px;
+    height: 21px;
+}
 .meal-apple-health-notice {
     display: none;
     margin: -2px 2px 0;
@@ -26164,6 +26176,49 @@ body.report-photo-reorder-lock {
     font-weight: 700;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+.meal-apple-health-summary-card.is-manual-editing {
+    border-color: rgba(62, 140, 225, 0.55);
+    box-shadow: 0 4px 18px rgba(47, 126, 208, 0.12);
+}
+.meal-apple-health-summary-card.is-manual-editing .meal-apple-health-summary-mini {
+    background: rgba(255, 255, 255, 0.96);
+    border-color: rgba(62, 140, 225, 0.38);
+}
+.meal-apple-health-manual-input-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+}
+.meal-apple-health-manual-input {
+    width: 72px;
+    min-width: 0;
+    height: 31px;
+    box-sizing: border-box;
+    border: 1px solid #a9c9eb;
+    border-radius: 10px;
+    background: #fff;
+    color: #111827;
+    padding: 4px 7px;
+    font: inherit;
+    font-size: 16px;
+    font-weight: 750;
+    line-height: 1;
+    text-align: right;
+    outline: none;
+    -webkit-appearance: none;
+}
+.meal-apple-health-manual-input:focus {
+    border-color: #3e8ce1;
+    box-shadow: 0 0 0 3px rgba(62, 140, 225, 0.13);
+}
+.meal-apple-health-manual-input.is-invalid {
+    border-color: #cd514a;
+    box-shadow: 0 0 0 3px rgba(205, 81, 74, 0.1);
+}
+.meal-apple-health-manual-input-wrap--steps .meal-apple-health-manual-input {
+    width: 86px;
 }
 
 /* Login errors and sync details must stay above full-screen auth/page layers. */

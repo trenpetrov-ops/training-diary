@@ -111,7 +111,52 @@ service cloud.firestore {
 
       match /healthDaily/{date} {
         allow read: if isOwner(userId);
-        allow write: if false;
+        allow create, update: if ownerCanWrite(appId, userId)
+          && date.matches('^\\d{4}-\\d{2}-\\d{2}$')
+          && request.resource.data.keys().hasAll([
+            'date', 'steps', 'activeKcal', 'restingKcal', 'totalBurned',
+            'exerciseMinutes', 'distanceKm', 'heartRateAvg', 'standHours',
+            'source', 'importSchemaVersion', 'updatedAt'
+          ])
+          && request.resource.data.keys().hasOnly([
+            'date', 'steps', 'activeKcal', 'restingKcal', 'totalBurned',
+            'exerciseMinutes', 'distanceKm', 'heartRateAvg', 'standHours',
+            'source', 'importSchemaVersion', 'updatedAt', '__tdSync'
+          ])
+          && request.resource.data.date == date
+          && request.resource.data.source == 'manual'
+          && request.resource.data.importSchemaVersion == 2
+          && request.resource.data.steps is int
+          && request.resource.data.steps >= 0
+          && request.resource.data.steps <= 500000
+          && request.resource.data.activeKcal is number
+          && request.resource.data.activeKcal >= 0
+          && request.resource.data.activeKcal <= 50000
+          && request.resource.data.restingKcal is number
+          && request.resource.data.restingKcal >= 0
+          && request.resource.data.restingKcal <= 50000
+          && request.resource.data.totalBurned is number
+          && request.resource.data.totalBurned >= 0
+          && request.resource.data.totalBurned <= 100000
+          && request.resource.data.exerciseMinutes is int
+          && request.resource.data.exerciseMinutes >= 0
+          && request.resource.data.exerciseMinutes <= 1440
+          && request.resource.data.distanceKm is number
+          && request.resource.data.distanceKm >= 0
+          && request.resource.data.distanceKm <= 1000
+          && request.resource.data.heartRateAvg is int
+          && request.resource.data.heartRateAvg >= 0
+          && request.resource.data.heartRateAvg <= 300
+          && (
+            request.resource.data.standHours == null
+            || (
+              request.resource.data.standHours is int
+              && request.resource.data.standHours >= 0
+              && request.resource.data.standHours <= 24
+            )
+          )
+          && request.resource.data.updatedAt is timestamp;
+        allow delete: if false;
       }
 
       match /mediaAssets/{assetId} {

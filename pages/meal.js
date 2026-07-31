@@ -70,6 +70,7 @@ import {
     queueMealsDataSave as queueMealsDataSaveViaRepository,
     saveMealGoalConfigPatch
 } from '../offline/repositories/meals-repository.js';
+import { saveManualHealthDaily } from '../offline/repositories/health-repository.js';
 import {
     createMealLibraryFood,
     createMealLibraryRecipe,
@@ -8588,6 +8589,18 @@ function renderMealBurnedSummaryStubPage() {
     const actionRow = createElement('div', 'meal-apple-health-action-row');
     const syncBtn = createElement('button', 'btn btn-primary meal-apple-health-sync-btn', 'Получить данные Apple Watch');
     syncBtn.type = 'button';
+    const manualEntryIconMarkup = `
+        <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
+            <title>Edit-settings-24-filled SVG Icon</title>
+            <path fill="currentColor" d="M15.891 3.048a3.578 3.578 0 1 1 5.061 5.06l-.892.893L15 3.94zM13.94 5.001L3.94 15a3.1 3.1 0 0 0-.825 1.476L2.02 21.078a.75.75 0 0 0 .904.903l4.601-1.096a3.1 3.1 0 0 0 1.477-.825l1.151-1.151a6.5 6.5 0 0 1 7.754-7.755L19 10.06zm-.662 8.975a2 2 0 0 1-1.441 2.497l-.584.144a5.7 5.7 0 0 0 .006 1.807l.54.13a2 2 0 0 1 1.45 2.51l-.187.632c.44.386.94.699 1.485.922l.493-.52a2 2 0 0 1 2.899.001l.499.525a5.3 5.3 0 0 0 1.482-.913l-.198-.686a2 2 0 0 1 1.442-2.496l.583-.144a5.7 5.7 0 0 0-.006-1.808l-.54-.13a2 2 0 0 1-1.449-2.51l.186-.63a5.3 5.3 0 0 0-1.484-.923l-.493.519a2 2 0 0 1-2.9 0l-.498-.525c-.544.22-1.044.53-1.483.912zm3.222 5.025c-.8 0-1.45-.672-1.45-1.5c0-.829.65-1.5 1.45-1.5s1.45.671 1.45 1.5c0 .828-.65 1.5-1.45 1.5"></path>
+        </svg>
+    `;
+    const manualEntryBtn = createMealOverlayTopbarActionButton({
+        html: manualEntryIconMarkup,
+        label: 'Добавить данные вручную',
+        icon: true
+    });
+    manualEntryBtn.classList.add('meal-apple-health-manual-top-btn');
     const notice = createElement('div', 'meal-apple-health-notice');
     const iosHint = createElement(
         'div',
@@ -8604,7 +8617,8 @@ function renderMealBurnedSummaryStubPage() {
 
     const { topBar } = createMealOverlayInlineTopbar({
         onBack: handleBack,
-        centerContent: subtitle
+        centerContent: subtitle,
+        actions: [manualEntryBtn]
     });
     topBar.classList.add('meal-search-topbar--product-search-page', 'meal-burned-summary-topbar');
     sticky.append(topBar);
@@ -8627,6 +8641,13 @@ function renderMealBurnedSummaryStubPage() {
     );
     let dailyHealthLoadPromise = null;
     let lastHealthCardSignature = '';
+    let latestHealthDaily = getCachedMealHealthDailyForDate(dateStr)
+        || readPersistedAppleHealthDaily(dateStr)
+        || null;
+    let latestEatenKcal = getCachedMealEatenCaloriesForDate(dateStr);
+    let manualEditMode = false;
+    let manualSaveInFlight = false;
+    let manualDraft = null;
     const healthRefreshGuard = createAppleHealthRefreshGuard();
 
     if (!isAppleShortcutsLaunchSupported()) {
@@ -8680,15 +8701,180 @@ function renderMealBurnedSummaryStubPage() {
         content.replaceChildren(watchCard);
     }
 
-    function renderHealthCard(healthDaily, eatenKcal) {
-        const nextSignature = buildAppleHealthCardSignature(dateStr, healthDaily, eatenKcal);
+    function getManualMetricText(value) {
+        const numeric = Number(value);
+        return Number.isFinite(numeric) && numeric > 0 ? String(numeric).replace('.', ',') : '';
+    }
+
+    function buildManualHealthDraft(healthDaily = {}) {
+        return {
+            restingKcal: getManualMetricText(healthDaily.restingKcal),
+            activeKcal: getManualMetricText(healthDaily.activeKcal),
+            steps: getManualMetricText(healthDaily.steps)
+        };
+    }
+
+    function parseManualHealthMetric(rawValue, { integer = false, maximum = 50_000 } = {}) {
+        const normalized = String(rawValue ?? '').trim().replace(',', '.');
+        if (!normalized) return { valid: true, value: 0 };
+        if (!/^\d+(?:\.\d{0,2})?$/.test(normalized)) return { valid: false, value: 0 };
+        const numeric = Number(normalized);
+        if (!Number.isFinite(numeric) || numeric < 0 || numeric > maximum) {
+            return { valid: false, value: 0 };
+        }
+        return {
+            valid: true,
+            value: integer ? Math.round(numeric) : Math.round(numeric * 10) / 10
+        };
+    }
+
+    function readManualHealthForm() {
+        const restingInput = content.querySelector('[data-health-manual-field="restingKcal"]');
+        const activeInput = content.querySelector('[data-health-manual-field="activeKcal"]');
+        const stepsInput = content.querySelector('[data-health-manual-field="steps"]');
+        const resting = parseManualHealthMetric(restingInput?.value);
+        const active = parseManualHealthMetric(activeInput?.value);
+        const steps = parseManualHealthMetric(stepsInput?.value, { integer: true, maximum: 500_000 });
+
+        restingInput?.classList.toggle('is-invalid', !resting.valid);
+        activeInput?.classList.toggle('is-invalid', !active.valid);
+        stepsInput?.classList.toggle('is-invalid', !steps.valid);
+
+        return {
+            valid: resting.valid && active.valid && steps.valid,
+            values: {
+                restingKcal: resting.value,
+                activeKcal: active.value,
+                steps: steps.value
+            }
+        };
+    }
+
+    function syncManualEntryActionButton() {
+        syncMealOverlayTopbarActionButton(manualEntryBtn, {
+            text: manualEditMode ? 'Сохранить' : 'Добавить вручную',
+            html: manualEditMode ? '' : manualEntryIconMarkup,
+            label: manualEditMode ? 'Сохранить данные активности' : 'Добавить данные вручную',
+            icon: !manualEditMode,
+            disabled: manualSaveInFlight || state.currentMode !== 'own',
+            hidden: state.currentMode !== 'own',
+            onClick: () => {
+                void handleManualEntryAction();
+            }
+        });
+    }
+
+    function updateManualHealthDerivedValues() {
+        if (!manualEditMode) return;
+        const form = readManualHealthForm();
+        const totalBurned = form.values.restingKcal + form.values.activeKcal;
+        const roundedTotal = Math.round(totalBurned);
+        const roundedEaten = Math.round(Number(latestEatenKcal || 0));
+        const balance = roundedEaten - roundedTotal;
+        const totalEl = content.querySelector('[data-health-manual-total]');
+        const resultEl = content.querySelector('[data-health-manual-energy-result]');
+        const energyCard = content.querySelector('.meal-apple-health-energy-card');
+
+        if (totalEl) totalEl.textContent = form.valid ? formatNumber(roundedTotal) : '—';
+        if (resultEl) {
+            resultEl.textContent = form.valid
+                ? `${balance > 0 ? '+' : ''}${formatNumber(balance)}`
+                : '—';
+        }
+        if (energyCard) {
+            energyCard.classList.toggle('is-surplus', form.valid && balance > 0);
+            energyCard.classList.toggle('is-deficit', form.valid && balance < 0);
+            energyCard.classList.toggle('is-neutral', !form.valid || balance === 0);
+        }
+        manualEntryBtn.disabled = manualSaveInFlight || !form.valid;
+        manualEntryBtn.classList.toggle('disabled', manualEntryBtn.disabled);
+    }
+
+    async function handleManualEntryAction() {
+        if (state.currentMode !== 'own' || manualSaveInFlight) return;
+
+        if (!manualEditMode) {
+            manualEditMode = true;
+            syncBtn.disabled = true;
+            manualDraft = buildManualHealthDraft(latestHealthDaily || {});
+            syncManualEntryActionButton();
+            lastHealthCardSignature = '';
+            renderHealthCard(latestHealthDaily || {}, latestEatenKcal, {
+                editing: true,
+                focusFirstField: true
+            });
+            setNotice('muted', 'Введите базовый расход, активные калории и количество шагов.');
+            return;
+        }
+
+        const form = readManualHealthForm();
+        if (!form.valid) {
+            setNotice('error', 'Проверьте значения. Используйте числа без знака минус.');
+            return;
+        }
+
+        const healthRef = getCurrentUserHealthDailyDocRef(dateStr);
+        if (!healthRef) {
+            showToast('Не удалось определить пользователя');
+            return;
+        }
+
+        manualSaveInFlight = true;
+        syncManualEntryActionButton();
+        try {
+            const saved = await saveManualHealthDaily(
+                healthRef,
+                dateStr,
+                form.values,
+                latestHealthDaily || {}
+            );
+            latestHealthDaily = rememberAppleHealthDaily(dateStr, {
+                ...(latestHealthDaily || {}),
+                ...saved,
+                updatedAt: new Date().toISOString()
+            });
+            updateCachedMonthMealsDailySummaryHealthForDate(dateStr, latestHealthDaily);
+            manualEditMode = false;
+            syncBtn.disabled = isOfflineModeActive();
+            manualDraft = null;
+            lastHealthCardSignature = '';
+            renderHealthCard(latestHealthDaily, latestEatenKcal);
+            setNotice(
+                isOfflineModeActive() ? 'muted' : 'success',
+                isOfflineModeActive()
+                    ? 'Данные сохранены на устройстве и будут отправлены при подключении к интернету.'
+                    : 'Данные активности сохранены.'
+            );
+            showToast('Данные активности сохранены');
+        } catch (error) {
+            console.error('manual health save failed', error);
+            setNotice('error', 'Не удалось сохранить данные активности. Попробуйте ещё раз.');
+        } finally {
+            manualSaveInFlight = false;
+            syncManualEntryActionButton();
+            if (manualEditMode) updateManualHealthDerivedValues();
+        }
+    }
+
+    function renderHealthCard(healthDaily, eatenKcal, options = {}) {
+        const editing = options.editing === true;
+        const nextSignature = `${editing ? 'edit' : 'view'}:${buildAppleHealthCardSignature(dateStr, healthDaily, eatenKcal)}`;
         if (nextSignature && nextSignature === lastHealthCardSignature) return;
         lastHealthCardSignature = nextSignature;
 
-        const totalBurned = Number(healthDaily?.totalBurned || 0);
-        const activeKcal = Number(healthDaily?.activeKcal || 0);
-        const restingKcal = Number(healthDaily?.restingKcal || 0);
-        const steps = Number(healthDaily?.steps || 0);
+        latestHealthDaily = healthDaily || latestHealthDaily;
+        latestEatenKcal = Math.round(Number(eatenKcal || 0));
+        if (editing && !manualDraft) manualDraft = buildManualHealthDraft(healthDaily || {});
+
+        const manualResting = parseManualHealthMetric(manualDraft?.restingKcal);
+        const manualActive = parseManualHealthMetric(manualDraft?.activeKcal);
+        const manualSteps = parseManualHealthMetric(manualDraft?.steps, { integer: true, maximum: 500_000 });
+        const activeKcal = editing ? manualActive.value : Number(healthDaily?.activeKcal || 0);
+        const restingKcal = editing ? manualResting.value : Number(healthDaily?.restingKcal || 0);
+        const steps = editing ? manualSteps.value : Number(healthDaily?.steps || 0);
+        const totalBurned = editing
+            ? activeKcal + restingKcal
+            : Number(healthDaily?.totalBurned || 0);
         const roundedTotalBurned = Math.round(totalBurned);
         const roundedActiveKcal = Math.round(activeKcal);
         const roundedRestingKcal = Math.round(restingKcal);
@@ -8718,16 +8904,23 @@ function renderMealBurnedSummaryStubPage() {
         const stepsIconStyle = stepsTarget > 0
             ? ` style="--meal-health-goal-progress: ${stepsProgress * 3.6}deg"`
             : '';
-        const activeValueMarkup = activeTarget > 0
-            ? `${formatNumber(roundedActiveKcal)}<span class="meal-apple-health-target-divider">/</span><span class="meal-apple-health-target-value">${formatNumber(activeTarget)}</span> <span class="meal-apple-health-kcal-unit">ккал</span>`
-            : `${formatNumber(roundedActiveKcal)} <span class="meal-apple-health-kcal-unit">ккал</span>`;
-        const stepsValueMarkup = stepsTarget > 0
-            ? `${formatNumber(roundedSteps)}<span class="meal-apple-health-target-divider">/</span><span class="meal-apple-health-target-value">${formatNumber(stepsTarget)}</span>`
-            : formatNumber(roundedSteps);
+        const restingValueMarkup = editing
+            ? `<span class="meal-apple-health-manual-input-wrap"><input class="meal-apple-health-manual-input" data-health-manual-field="restingKcal" inputmode="decimal" autocomplete="off" value="${escapeUserHtml(manualDraft?.restingKcal || '')}" aria-label="Базовый расход"><span class="meal-apple-health-kcal-unit">ккал</span></span>`
+            : `${formatNumber(roundedRestingKcal)} <span class="meal-apple-health-kcal-unit">ккал</span>`;
+        const activeValueMarkup = editing
+            ? `<span class="meal-apple-health-manual-input-wrap"><input class="meal-apple-health-manual-input" data-health-manual-field="activeKcal" inputmode="decimal" autocomplete="off" value="${escapeUserHtml(manualDraft?.activeKcal || '')}" aria-label="Активные калории"><span class="meal-apple-health-kcal-unit">ккал</span></span>`
+            : activeTarget > 0
+                ? `${formatNumber(roundedActiveKcal)}<span class="meal-apple-health-target-divider">/</span><span class="meal-apple-health-target-value">${formatNumber(activeTarget)}</span> <span class="meal-apple-health-kcal-unit">ккал</span>`
+                : `${formatNumber(roundedActiveKcal)} <span class="meal-apple-health-kcal-unit">ккал</span>`;
+        const stepsValueMarkup = editing
+            ? `<span class="meal-apple-health-manual-input-wrap meal-apple-health-manual-input-wrap--steps"><input class="meal-apple-health-manual-input" data-health-manual-field="steps" inputmode="numeric" autocomplete="off" value="${escapeUserHtml(manualDraft?.steps || '')}" aria-label="Количество шагов"></span>`
+            : stepsTarget > 0
+                ? `${formatNumber(roundedSteps)}<span class="meal-apple-health-target-divider">/</span><span class="meal-apple-health-target-value">${formatNumber(stepsTarget)}</span>`
+                : formatNumber(roundedSteps);
 
         const wrap = createElement('div', 'meal-apple-health-panel');
         wrap.innerHTML = `
-            <div class="meal-apple-health-summary-card">
+            <div class="meal-apple-health-summary-card${editing ? ' is-manual-editing' : ''}">
                 <div class="meal-apple-health-summary-total">
                     <div class="meal-apple-health-summary-icon meal-apple-health-summary-icon--runner" aria-hidden="true">
                         <svg viewBox="0 0 24 24">
@@ -8736,13 +8929,13 @@ function renderMealBurnedSummaryStubPage() {
                         </svg>
                     </div>
                     <div class="meal-apple-health-summary-label">Всего за день</div>
-                    <div class="meal-apple-health-summary-value">${formatNumber(roundedTotalBurned)} <span class="meal-apple-health-kcal-unit">ккал</span></div>
+                    <div class="meal-apple-health-summary-value"><span data-health-manual-total>${formatNumber(roundedTotalBurned)}</span> <span class="meal-apple-health-kcal-unit">ккал</span></div>
                 </div>
                 <div class="meal-apple-health-summary-breakdown">
                     <div class="meal-apple-health-summary-mini">
                         <div class="meal-apple-health-summary-mini-text">
                             <span>Базовый расход</span>
-                            <strong>${formatNumber(roundedRestingKcal)} <span class="meal-apple-health-kcal-unit">ккал</span></strong>
+                            <strong>${restingValueMarkup}</strong>
                         </div>
                         <div class="meal-apple-health-summary-mini-icon meal-apple-health-summary-mini-icon--resting" aria-hidden="true">
                             <svg viewBox="0 0 24 24">
@@ -8791,7 +8984,7 @@ function renderMealBurnedSummaryStubPage() {
                 <div class="meal-apple-health-energy-result">
                     <div class="meal-apple-health-energy-text">
                         <span>Итог по энергии</span>
-                        <strong>${energyResultValue} <span class="meal-apple-health-kcal-unit">ккал</span></strong>
+                        <strong><span data-health-manual-energy-result>${energyResultValue}</span> <span class="meal-apple-health-kcal-unit">ккал</span></strong>
                     </div>
                     <div class="meal-apple-health-energy-icon meal-apple-health-energy-icon--result" aria-hidden="true">
                         <svg viewBox="0 0 24 24">
@@ -8805,6 +8998,29 @@ function renderMealBurnedSummaryStubPage() {
             </div>
         `;
         content.replaceChildren(wrap);
+
+        if (editing) {
+            const inputs = [...content.querySelectorAll('[data-health-manual-field]')];
+            inputs.forEach((input) => {
+                input.addEventListener('input', () => {
+                    manualDraft = {
+                        restingKcal: content.querySelector('[data-health-manual-field="restingKcal"]')?.value || '',
+                        activeKcal: content.querySelector('[data-health-manual-field="activeKcal"]')?.value || '',
+                        steps: content.querySelector('[data-health-manual-field="steps"]')?.value || ''
+                    };
+                    updateManualHealthDerivedValues();
+                });
+            });
+            updateManualHealthDerivedValues();
+            if (options.focusFirstField) {
+                const firstInput = content.querySelector('[data-health-manual-field="restingKcal"]');
+                firstInput?.focus({ preventScroll: false });
+                if (firstInput instanceof HTMLInputElement) {
+                    const cursorPosition = firstInput.value.length;
+                    firstInput.setSelectionRange(cursorPosition, cursorPosition);
+                }
+            }
+        }
     }
 
     function updateNotice(healthDaily, { fresh = false, resolved = false } = {}) {
@@ -8868,8 +9084,12 @@ function renderMealBurnedSummaryStubPage() {
         const cachedHealthDaily = getCachedMealHealthDailyForDate(dateStr)
             || readPersistedAppleHealthDaily(dateStr);
         const cachedEatenKcal = getCachedMealEatenCaloriesForDate(dateStr);
+        latestHealthDaily = cachedHealthDaily || latestHealthDaily;
+        latestEatenKcal = cachedEatenKcal;
 
-        if (cachedHealthDaily) {
+        if (manualEditMode) {
+            updateManualHealthDerivedValues();
+        } else if (cachedHealthDaily) {
             renderHealthCard(cachedHealthDaily, cachedEatenKcal);
         } else {
             renderLoading();
@@ -8881,15 +9101,17 @@ function renderMealBurnedSummaryStubPage() {
                 setNotice('muted', 'Показаны последние сохраненные данные. Для обновления подключитесь к интернету.');
             } else {
                 setNotice('muted', APPLE_HEALTH_ONLINE_ONLY_MESSAGE);
-                renderMessageCard(
-                    'Нет сохраненных данных Apple Health',
-                    'Подключитесь к интернету и получите данные один раз. После этого они будут доступны офлайн.'
-                );
+                if (!manualEditMode) {
+                    renderMessageCard(
+                        'Нет сохраненных данных Apple Health',
+                        'Подключитесь к интернету и получите данные один раз. После этого они будут доступны офлайн.'
+                    );
+                }
             }
             return;
         }
 
-        syncBtn.disabled = false;
+        syncBtn.disabled = manualEditMode;
         const activePendingSync = getActivePendingSync();
         if (activePendingSync) {
             setNotice('muted', 'Команда завершена. Ждём новые данные Apple Health…');
@@ -8917,7 +9139,14 @@ function renderMealBurnedSummaryStubPage() {
             const stableHealthDaily = healthDaily
                 ? rememberAppleHealthDaily(dateStr, healthDaily)
                 : cachedHealthDaily || getCachedMealHealthDailyForDate(dateStr);
+            latestHealthDaily = stableHealthDaily || latestHealthDaily;
+            latestEatenKcal = Math.round(Number(eatenKcal || 0));
             updateCachedMonthMealsDailySummaryHealthForDate(dateStr, stableHealthDaily);
+
+            if (manualEditMode) {
+                updateManualHealthDerivedValues();
+                return;
+            }
 
             if (activePendingSync) {
                 activePendingSync._mealBurnedLoaded = true;
@@ -8996,6 +9225,8 @@ function renderMealBurnedSummaryStubPage() {
             setNotice('muted', 'После выполнения команды вернитесь в приложение Training Diary. Данные перечитаются автоматически.');
         }
     };
+
+    syncManualEntryActionButton();
 
     setupMealMonthlySummaryStickyBorder(sticky, actionRow);
     const cleanupSticky = () => {

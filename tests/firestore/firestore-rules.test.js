@@ -5,7 +5,7 @@ import {
     assertSucceeds,
     initializeTestEnvironment
 } from '@firebase/rules-unit-testing';
-import { deleteDoc, doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
+import { deleteDoc, doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { deleteObject, ref, uploadBytes } from 'firebase/storage';
 
 // Keep the Rules Unit Testing clients in the same isolated project as both emulators.
@@ -110,6 +110,54 @@ describe('exclusive session write rules', () => {
             ref(staleStorage, 'users/owner/reports/stale.png'),
             new Uint8Array([137, 80, 78, 71]),
             { contentType: 'image/png' }
+        ));
+    });
+});
+
+describe('manual Apple Health rules', () => {
+    function manualHealthPayload(overrides = {}) {
+        return {
+            date: '2026-07-31',
+            steps: 8400,
+            activeKcal: 640,
+            restingKcal: 1780,
+            totalBurned: 2420,
+            exerciseMinutes: 0,
+            distanceKm: 0,
+            heartRateAvg: 0,
+            standHours: null,
+            source: 'manual',
+            importSchemaVersion: 2,
+            updatedAt: serverTimestamp(),
+            ...overrides
+        };
+    }
+
+    it('allows the active owner to save validated manual activity data', async () => {
+        const ownerDb = authenticatedUser('owner').firestore();
+        await assertSucceeds(setDoc(
+            doc(ownerDb, userPath('owner', 'healthDaily/2026-07-31')),
+            manualHealthPayload()
+        ));
+    });
+
+    it('blocks foreign, malformed and forged Apple Health writes', async () => {
+        const ownerDb = authenticatedUser('owner').firestore();
+        const strangerDb = authenticatedUser('stranger').firestore();
+        const healthPath = userPath('owner', 'healthDaily/2026-07-31');
+
+        await assertFails(setDoc(doc(strangerDb, healthPath), manualHealthPayload()));
+        await assertFails(setDoc(
+            doc(ownerDb, healthPath),
+            manualHealthPayload({ source: 'apple_shortcuts' })
+        ));
+        await assertFails(setDoc(
+            doc(ownerDb, healthPath),
+            manualHealthPayload({ steps: -1 })
+        ));
+        await assertFails(setDoc(
+            doc(ownerDb, healthPath),
+            manualHealthPayload({ unexpectedField: true })
         ));
     });
 });
