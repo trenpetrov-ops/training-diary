@@ -65,6 +65,98 @@ export function updateJournalRecord(journalCollection, recordId, patch) {
     ).then(() => undefined);
 }
 
+function normalizeJournalIdentityPart(value) {
+    return String(value || '')
+        .trim()
+        .replace(/\s+/g, ' ')
+        .toLocaleLowerCase('ru-RU');
+}
+
+export function journalRecordsReferToSameTraining(leftRecord = {}, rightRecord = {}) {
+    const leftProgramId = String(leftRecord.programId || '').trim();
+    const rightProgramId = String(rightRecord.programId || '').trim();
+    const leftProgramName = normalizeJournalIdentityPart(leftRecord.programName);
+    const rightProgramName = normalizeJournalIdentityPart(rightRecord.programName);
+
+    const sameProgram = leftProgramId && rightProgramId
+        ? leftProgramId === rightProgramId
+        : Boolean(leftProgramName && rightProgramName && leftProgramName === rightProgramName);
+    if (!sameProgram) return false;
+
+    const leftCycleId = String(leftRecord.cycleId || '').trim();
+    const rightCycleId = String(rightRecord.cycleId || '').trim();
+    if (leftCycleId && rightCycleId) return leftCycleId === rightCycleId;
+
+    const leftCycleName = normalizeJournalIdentityPart(leftRecord.cycleName || leftRecord.category);
+    const rightCycleName = normalizeJournalIdentityPart(rightRecord.cycleName || rightRecord.category);
+    if (leftCycleName && rightCycleName) return leftCycleName === rightCycleName;
+
+    // Legacy records can have no cycle identity at all. Do not match when only
+    // one side has cycle data because that could remove a plan from another cycle.
+    return !leftCycleId && !rightCycleId && !leftCycleName && !rightCycleName;
+}
+
+export function findMatchingPlannedJournalRecordIds(records = [], completedRecord = {}, targetDate = '') {
+    const completedId = String(completedRecord.id || '').trim();
+    const normalizedTargetDate = String(targetDate || '').trim();
+
+    return Array.from(new Set((records || [])
+        .filter((record) => (
+            record?.isPlanned === true
+            && String(record.id || '').trim()
+            && String(record.id || '').trim() !== completedId
+            && String(record.date || '').trim() === normalizedTargetDate
+            && journalRecordsReferToSameTraining(record, completedRecord)
+        ))
+        .map((record) => String(record.id).trim())));
+}
+
+export async function moveCompletedJournalRecordToDate(
+    firestoreDb,
+    journalCollection,
+    recordId,
+    dateStr,
+    options = {}
+) {
+    if (!firestoreDb || !journalCollection || !recordId) throw new Error('journal_move_ref_missing');
+
+    const replacementIds = Array.from(new Set((options.replacePlannedRecordIds || [])
+        .map((id) => String(id || '').trim())
+        .filter((id) => id && id !== recordId)));
+    const recordRef = doc(journalCollection, recordId);
+
+    await scheduleDurableFirestoreBatch({
+        key: `journal-move:${recordRef.path}:${dateStr}`,
+        firestore: firestoreDb,
+        actions: [
+            ...replacementIds.map((plannedRecordId) => ({
+                operation: 'delete',
+                path: doc(journalCollection, plannedRecordId).path
+            })),
+            {
+                operation: 'update',
+                path: recordRef.path,
+                data: {
+                    date: dateStr,
+                    isPlanned: false
+                }
+            }
+        ],
+        changeContext: {
+            category: 'journal',
+            action: 'move-completed-training',
+            programName: String(options.programName || '').trim(),
+            date: dateStr,
+            replacedPlannedCount: replacementIds.length
+        },
+        onError: (error) => {
+            console.error('[journal-move-completed-training] failed:', error);
+        }
+    });
+
+    return { replacedPlannedRecordIds: replacementIds };
+}
+
 export async function replacePlannedTrainingWithCompleted(firestoreDb, journalCollection, dateStr, trainingRecord, options = {}) {
     if (!firestoreDb || !journalCollection) throw new Error('journal_batch_missing');
 

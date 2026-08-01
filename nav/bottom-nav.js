@@ -470,6 +470,7 @@ function parseBottomNavSupplementDose(rawDose) {
     if (rawDose && typeof rawDose === 'object' && !Array.isArray(rawDose)) {
         const times = normalizeBottomNavSupplementTimes(rawDose.times || rawDose.time || rawDose.at);
         return {
+            text: String(rawDose.text || rawDose.label || '').trim(),
             dosage: String(rawDose.dosage || rawDose.dose || rawDose.value || '').trim(),
             tablets: String(rawDose.tablets || rawDose.pills || rawDose.count || '').trim(),
             times,
@@ -478,6 +479,7 @@ function parseBottomNavSupplementDose(rawDose) {
     }
 
     return {
+        text: '',
         dosage: rawDose == null ? '' : String(rawDose).trim(),
         tablets: '',
         times: [],
@@ -487,11 +489,18 @@ function parseBottomNavSupplementDose(rawDose) {
 
 function hasBottomNavSupplementDose(rawDose) {
     const parsedDose = parseBottomNavSupplementDose(rawDose);
-    return Boolean(parsedDose.dosage || parsedDose.tablets || parsedDose.times.length);
+    return Boolean(
+        parsedDose.text
+        || parsedDose.dosage
+        || parsedDose.tablets
+        || parsedDose.times.length
+    );
 }
 
-function getTodayPendingSupplementsCount(planData = st()?.supplementPlan) {
-    const todayDateString = getBottomNavTodayDateString();
+export function getTodayPendingSupplementsCount(
+    planData = st()?.supplementPlan,
+    todayDateString = getBottomNavTodayDateString()
+) {
     const dayRecord = Array.isArray(planData?.data)
         ? planData.data.find((day) => day?.date === todayDateString)
         : null;

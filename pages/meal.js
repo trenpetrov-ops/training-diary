@@ -60,6 +60,7 @@ import {
     buildAppleHealthCardSignature,
     buildAppleHealthDataSignature,
     isAppleHealthSyncFresh,
+    selectFreshestAppleHealthDaily,
     createAppleHealthRefreshGuard
 } from './meal/apple-health-cache-first.js';
 import {
@@ -4901,7 +4902,10 @@ function normalizeAppleHealthUpdatedAt(value) {
         const date = typeof value?.toDate === 'function'
             ? value.toDate()
             : Number.isFinite(Number(value?.seconds))
-                ? new Date(Number(value.seconds) * 1000)
+                ? new Date(
+                    (Number(value.seconds) * 1000)
+                    + (Number(value.nanoseconds || 0) / 1_000_000)
+                )
                 : new Date(value);
         return Number.isNaN(date.getTime()) ? null : date.toISOString();
     } catch (_) {
@@ -4944,8 +4948,14 @@ function persistAppleHealthDaily(dateStr, healthDaily) {
 
 function rememberAppleHealthDaily(dateStr, healthDaily) {
     if (!healthDaily) return readPersistedAppleHealthDaily(dateStr);
-    const normalized = normalizeAppleHealthDailyEntry(dateStr, healthDaily);
-    mealDailyHealthCache.set(getMealHealthCacheKey(dateStr), normalized);
+    const cacheKey = getMealHealthCacheKey(dateStr);
+    const incoming = normalizeAppleHealthDailyEntry(dateStr, healthDaily);
+    const normalized = selectFreshestAppleHealthDaily(
+        mealDailyHealthCache.get(cacheKey),
+        readPersistedAppleHealthDaily(dateStr),
+        incoming
+    ) || incoming;
+    mealDailyHealthCache.set(cacheKey, normalized);
     persistAppleHealthDaily(dateStr, normalized);
     return normalized;
 }
@@ -5068,17 +5078,19 @@ function getCachedMealHealthDailyForDate(dateStr) {
     if (!dateStr || state.currentMode !== 'own') return null;
 
     if (monthMealsDailySummaryCycleId !== state.selectedCycleId) {
-        return mealDailyHealthCache.get(getMealHealthCacheKey(dateStr))
-            || readPersistedAppleHealthDaily(dateStr)
-            || null;
+        return selectFreshestAppleHealthDaily(
+            mealDailyHealthCache.get(getMealHealthCacheKey(dateStr)),
+            readPersistedAppleHealthDaily(dateStr)
+        );
     }
 
     const monthDate = getMonthStart(parseLocalDate(dateStr));
     const cacheKey = getMonthMealsDailySummaryCacheKey(monthDate);
-    return monthMealsDailySummaryCache?.[cacheKey]?.[dateStr]?.healthDaily
-        || mealDailyHealthCache.get(getMealHealthCacheKey(dateStr))
-        || readPersistedAppleHealthDaily(dateStr)
-        || null;
+    return selectFreshestAppleHealthDaily(
+        monthMealsDailySummaryCache?.[cacheKey]?.[dateStr]?.healthDaily,
+        mealDailyHealthCache.get(getMealHealthCacheKey(dateStr)),
+        readPersistedAppleHealthDaily(dateStr)
+    );
 }
 
 function getMealHealthCacheKey(dateStr) {

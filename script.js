@@ -443,8 +443,9 @@ import {
     createJournalRecord,
     deleteJournalRecord,
     deleteJournalRecordsByIds,
-    replacePlannedTrainingWithCompleted,
-    updateJournalRecord
+    findMatchingPlannedJournalRecordIds,
+    moveCompletedJournalRecordToDate,
+    replacePlannedTrainingWithCompleted
 } from './offline/repositories/journal-repository.js';
 
 const LocalBuildInfo = registerPlugin('LocalBuildInfo');
@@ -695,7 +696,9 @@ function readStoredAppleHealthSyncRequest() {
             date: String(parsed.date || '').trim(),
             target: String(parsed.target || '').trim(),
             startedAt: Number(parsed.startedAt || 0),
-            baselineSignature: String(parsed.baselineSignature || '')
+            baselineSignature: String(parsed.baselineSignature || ''),
+            launchAttempts: Math.max(1, Number(parsed.launchAttempts || 1) || 1),
+            lastLaunchedAt: Number(parsed.lastLaunchedAt || parsed.startedAt || 0)
         };
         if (!request.requestId || !request.date || !request.target || !request.startedAt) {
             localStorage.removeItem(APPLE_HEALTH_ACTIVE_SYNC_REQUEST_KEY);
@@ -763,6 +766,38 @@ function consumeAppleHealthSyncReturn(payload) {
     return resolved;
 }
 
+function retryAppleHealthSyncAfterStaleReturn(payload) {
+    if (!isCapacitorNativePlatform()) return false;
+
+    const active = readStoredAppleHealthSyncRequest();
+    if (!active || active.launchAttempts >= 2) return false;
+    if (active.requestId === String(payload?.requestId || '').trim()) return false;
+    if (Date.now() - active.startedAt > 2 * 60 * 1000) return false;
+
+    const shortcutUrl = sanitizeNavigationUrl(
+        buildAppleHealthShortcutUrl(active),
+        {
+            allowedProtocols: ['shortcuts:'],
+            allowedHosts: ['x-callback-url']
+        }
+    );
+    if (!shortcutUrl) return false;
+
+    const retriedRequest = {
+        ...active,
+        launchAttempts: active.launchAttempts + 1,
+        lastLaunchedAt: Date.now()
+    };
+    if (!storeAppleHealthSyncRequest(retriedRequest)) return false;
+
+    window.setTimeout(() => {
+        const current = readStoredAppleHealthSyncRequest();
+        if (current?.requestId !== retriedRequest.requestId) return;
+        window.location.href = shortcutUrl;
+    }, 250);
+    return true;
+}
+
 function parseAppleHealthSyncReturnUrl(rawUrl) {
     try {
         if (!rawUrl) return null;
@@ -785,6 +820,7 @@ function readAppleHealthSyncReturnParams() {
     const payload = parseAppleHealthSyncReturnUrl(window.location.href);
     if (!payload) return null;
     const resolvedPayload = consumeAppleHealthSyncReturn(payload);
+    if (!resolvedPayload) retryAppleHealthSyncAfterStaleReturn(payload);
 
     try {
         const url = new URL(window.location.href);
@@ -1197,7 +1233,10 @@ async function installCapacitorAppleHealthReturnListener() {
         const payload = parseAppleHealthSyncReturnUrl(rawUrl);
         if (!payload) return false;
         const resolvedPayload = consumeAppleHealthSyncReturn(payload);
-        if (!resolvedPayload) return false;
+        if (!resolvedPayload) {
+            retryAppleHealthSyncAfterStaleReturn(payload);
+            return false;
+        }
         return enqueueAppleHealthSyncReturn(resolvedPayload, { rerender: true });
     };
 
@@ -2153,7 +2192,9 @@ export function launchAppleHealthShortcut(options = {}) {
         date,
         target,
         startedAt,
-        baselineSignature
+        baselineSignature,
+        launchAttempts: 1,
+        lastLaunchedAt: startedAt
     };
     if (!storeAppleHealthSyncRequest(request)) {
         return { ok: false, reason: 'request_state_unavailable' };
@@ -15259,11 +15300,37 @@ editBtn.addEventListener('click', () => {
     const formatted = `${day}.${month}.${year}`;
 
     try {
-      updateJournalRecord(getUserJournalCollection(), record.id, { date: formatted });
+      const journalCollection = getUserJournalCollection();
+      if (!journalCollection) throw new Error('journal_collection_missing');
+
+      const matchingPlannedRecordIds = findMatchingPlannedJournalRecordIds(
+        state.journal,
+        record,
+        formatted
+      );
+      const moveResult = await moveCompletedJournalRecordToDate(
+        db,
+        journalCollection,
+        record.id,
+        formatted,
+        {
+          replacePlannedRecordIds: matchingPlannedRecordIds,
+          programName: record.programName
+        }
+      );
+
+      const replacedIds = new Set(moveResult.replacedPlannedRecordIds || []);
+      state.journal = (state.journal || []).filter((item) => !replacedIds.has(item.id));
       record.date = formatted;
+      record.isPlanned = false;
       const stateRecord = (state.journal || []).find((item) => item.id === record.id);
-      if (stateRecord) stateRecord.date = formatted;
-      showToast('Дата обновлена!');
+      if (stateRecord) {
+        stateRecord.date = formatted;
+        stateRecord.isPlanned = false;
+      }
+      showToast(replacedIds.size
+        ? 'Дата обновлена, плановая тренировка заменена'
+        : 'Дата обновлена!');
       render();
     } catch (e) {
       console.error(e);

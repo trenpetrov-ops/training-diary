@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
     buildAppleHealthCardSignature,
     buildAppleHealthDataSignature,
+    getAppleHealthUpdatedAtMs,
     isAppleHealthSyncFresh,
+    selectFreshestAppleHealthDaily,
     createAppleHealthRefreshGuard
 } from '../../pages/meal/apple-health-cache-first.js';
 
@@ -62,5 +64,49 @@ describe('Apple Health cache-first helpers', () => {
             totalBurned: 1800,
             updatedAt: '2026-07-25T10:00:00.000Z'
         }, { baselineSignature: '' })).toBe(true);
+    });
+
+    it('keeps a newer manual value instead of an older Firestore cache response', () => {
+        const manual = {
+            source: 'manual',
+            activeKcal: 700,
+            updatedAt: '2026-07-31T12:00:05.000Z'
+        };
+        const staleServer = {
+            source: 'apple_shortcuts',
+            activeKcal: 500,
+            updatedAt: '2026-07-31T11:58:00.000Z'
+        };
+
+        expect(selectFreshestAppleHealthDaily(manual, staleServer)).toBe(manual);
+        expect(selectFreshestAppleHealthDaily(staleServer, manual)).toBe(manual);
+    });
+
+    it('accepts a server value after it becomes newer than the manual cache', () => {
+        const manual = { activeKcal: 700, updatedAt: '2026-07-31T12:00:05.000Z' };
+        const synced = { activeKcal: 700, updatedAt: '2026-07-31T12:00:07.000Z' };
+
+        expect(selectFreshestAppleHealthDaily(manual, synced)).toBe(synced);
+        expect(getAppleHealthUpdatedAtMs(synced.updatedAt)).toBe(1785499207000);
+    });
+
+    it('does not accept an old health document as the result of a new Shortcut run', () => {
+        const oldHealthDaily = {
+            steps: 5000,
+            activeKcal: 400,
+            restingKcal: 1600,
+            totalBurned: 2000,
+            updatedAt: '2026-07-31T11:55:00.000Z'
+        };
+        const pendingSync = {
+            startedAt: new Date('2026-07-31T12:00:00.000Z').getTime(),
+            baselineSignature: ''
+        };
+
+        expect(isAppleHealthSyncFresh(oldHealthDaily, pendingSync)).toBe(false);
+        expect(isAppleHealthSyncFresh({
+            ...oldHealthDaily,
+            updatedAt: '2026-07-31T12:00:01.000Z'
+        }, pendingSync)).toBe(true);
     });
 });
