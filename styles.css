@@ -4736,6 +4736,15 @@ button.btn.comment-toggle-btn svg {
         color: #555;
         font-style: italic;
     }
+.comment-text,
+.comment-text-display,
+.comment-text-collapsed,
+.exercise-note {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        word-break: normal;
+        tab-size: 4;
+    }
 .upload-progress-wrap {
         width: 100%;
         height: 14px;
@@ -21819,6 +21828,13 @@ html.program-reorder-lock #root {
     gap: 12px;
     padding-left: 10px;
     padding-right: 10px;
+    touch-action: pan-y;
+}
+.meal-apple-health-week-row {
+    flex: 0 0 auto;
+    width: auto;
+    margin: 0 -10px 2px;
+    padding: 0 15px;
 }
 .meal-apple-health-action-row {
     display: flex;
@@ -21879,7 +21895,21 @@ html.program-reorder-lock #root {
     display: flex;
     flex-direction: column;
     gap: 12px;
+    transform: translate3d(0, 0, 0);
+    will-change: transform;
 }
+.meal-apple-health-content--enter-next {
+    transform: translate3d(14px, 0, 0);
+}
+.meal-apple-health-content--enter-prev {
+    transform: translate3d(-14px, 0, 0);
+}
+.meal-apple-health-content--enter-next.meal-apple-health-content--enter-active,
+.meal-apple-health-content--enter-prev.meal-apple-health-content--enter-active {
+    transform: translate3d(0, 0, 0);
+    transition: transform 0.18s cubic-bezier(0.22, 0.72, 0.2, 1);
+}
+
 .meal-apple-health-loading {
     display: flex;
     flex-direction: column;

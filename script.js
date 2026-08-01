@@ -6782,7 +6782,8 @@ cancelBtn.addEventListener('click', () => {
 saveBtn.addEventListener('click', () => {
     if (saveBtn.disabled || commentMediaUploadsInFlight > 0) return;
     commentModalSaved = true;
-    const saveResult = onSave(textarea.value.trim(), media);
+    const normalizedComment = textarea.value.replace(/\r\n?/g, '\n');
+    const saveResult = onSave(normalizedComment.trim() ? normalizedComment : '', media);
     void Promise.resolve(saveResult)
         .then(() => Promise.allSettled(
             Array.from(removedCommentMediaUrls)

@@ -7832,7 +7832,7 @@ function renderMealMonthlySummaryPage() {
 
         const row = createElement(
             'div',
-            `meal-monthly-summary-row${isToday ? ' meal-monthly-summary-row--today' : ''}`
+            `meal-monthly-summary-row${isSelected ? ' meal-monthly-summary-row--selected' : ''}${isToday ? ' meal-monthly-summary-row--today' : ''}`
         );
 
         const dateBtn = createElement(
@@ -8338,15 +8338,13 @@ function renderMealMonthlySummaryPage() {
         `;
     }
 
-    function isSummaryMonthShowingToday() {
-        const t = parseLocalDate(todayStr);
-        return t.getFullYear() === visibleMonth.getFullYear() && t.getMonth() === visibleMonth.getMonth();
-    }
-
-    /** Без анимации: после отрисовки выставляет scroll так, чтобы строка «сегодня» была по центру видимой области. */
-    function scrollSummaryViewportToTodayCentered() {
-        if (!isSummaryMonthShowingToday()) return;
-        const row = body.querySelector('.meal-monthly-summary-row--today');
+    /** После возврата ставит выбранный день по центру; у краёв месяца scroll естественно ограничивается. */
+    function scrollSummaryViewportToSelectedCentered() {
+        const selectedDate = parseLocalDate(state.mealSummarySelectedDate || todayStr);
+        const isSelectedMonth = selectedDate.getFullYear() === visibleMonth.getFullYear()
+            && selectedDate.getMonth() === visibleMonth.getMonth();
+        if (!isSelectedMonth) return;
+        const row = body.querySelector('.meal-monthly-summary-row--selected');
         if (!row || !screen.isConnected) return;
         void screen.offsetHeight;
         const scrRect = screen.getBoundingClientRect();
@@ -8364,7 +8362,7 @@ function renderMealMonthlySummaryPage() {
         });
 
         body.append(list, buildMonthFooter(dailySummary));
-        scrollSummaryViewportToTodayCentered();
+        scrollSummaryViewportToSelectedCentered();
     }
 
     function getMonthContentSignature(monthDate, dailySummary = {}) {
@@ -8590,7 +8588,10 @@ function renderMealBurnedSummaryStubPage() {
     ensureMealShell();
     setMealBaseTopBarVisible(false);
 
-    const dateStr = state.mealBurnedSummaryDate || state.mealSummarySelectedDate || formatLocalDate(new Date());
+    let dateStr = state.mealBurnedSummaryDate || state.mealSummarySelectedDate || formatLocalDate(new Date());
+    const todayStr = formatLocalDate(new Date());
+    state.mealBurnedSummaryDate = dateStr;
+    state.mealSummarySelectedDate = dateStr;
     const screen = createElement('div', 'meal-burned-summary-stub-screen meal-apple-health-screen');
     const sticky = createElement('div', 'meal-monthly-summary-sticky meal-burned-summary-sticky');
     const subtitle = createElement(
@@ -8619,10 +8620,14 @@ function renderMealBurnedSummaryStubPage() {
         'meal-apple-health-hint',
         'Запуск команды доступен на iPhone или iPad через приложение Команды.'
     );
+    const weekRow = createElement('div', 'week-row meal-apple-health-week-row');
     const content = createElement('div', 'meal-apple-health-content');
     const watchCard = createElement('div', 'meal-burned-summary-stub-card meal-apple-health-watch-card');
 
     const handleBack = () => {
+        state.mealBurnedSummaryDate = dateStr;
+        state.mealSummarySelectedDate = dateStr;
+        setMealSummaryVisibleMonth(getMonthStart(parseLocalDate(dateStr)));
         state.mealView = 'monthSummary';
         renderMealPage();
     };
@@ -8636,22 +8641,20 @@ function renderMealBurnedSummaryStubPage() {
     sticky.append(topBar);
 
     actionRow.append(syncBtn);
-    screen.append(sticky, actionRow, notice, iosHint, content);
+    screen.append(sticky, weekRow, actionRow, notice, iosHint, content);
 
-    const pendingSync = state.appleHealthSyncReturn
-        && state.appleHealthSyncReturn.target === 'mealBurned'
-        && (!state.appleHealthSyncReturn.date || state.appleHealthSyncReturn.date === dateStr)
-        && !state.appleHealthSyncReturn._mealBurnedLoaded
-            ? state.appleHealthSyncReturn
-            : null;
-    const getActivePendingSync = () => (
-        pendingSync
-        && !pendingSync._superseded
-        && state.appleHealthSyncReturn === pendingSync
-            ? pendingSync
-            : null
-    );
+    const getActivePendingSync = (targetDate = dateStr) => {
+        const pendingSync = state.appleHealthSyncReturn;
+        return pendingSync
+            && pendingSync.target === 'mealBurned'
+            && (!pendingSync.date || pendingSync.date === targetDate)
+            && !pendingSync._mealBurnedLoaded
+            && !pendingSync._superseded
+                ? pendingSync
+                : null;
+    };
     let dailyHealthLoadPromise = null;
+    let dailyHealthLoadDate = '';
     let lastHealthCardSignature = '';
     let latestHealthDaily = getCachedMealHealthDailyForDate(dateStr)
         || readPersistedAppleHealthDaily(dateStr)
@@ -8660,6 +8663,9 @@ function renderMealBurnedSummaryStubPage() {
     let manualEditMode = false;
     let manualSaveInFlight = false;
     let manualDraft = null;
+    let healthWeekLoadToken = 0;
+    let contentTransitionTimer = 0;
+    const prefetchedDayDetails = new Map();
     const healthRefreshGuard = createAppleHealthRefreshGuard();
 
     if (!isAppleShortcutsLaunchSupported()) {
@@ -8686,6 +8692,171 @@ function renderMealBurnedSummaryStubPage() {
         notice.style.display = '';
         notice.textContent = text;
         notice.className = `meal-apple-health-notice ${kind ? `meal-apple-health-notice--${kind}` : ''}`.trim();
+    }
+
+    function shiftHealthSummaryDate(sourceDate, dayDelta) {
+        const nextDate = parseLocalDate(sourceDate);
+        nextDate.setDate(nextDate.getDate() + dayDelta);
+        return formatLocalDate(nextDate);
+    }
+
+    function hasAppleHealthDayData(healthDaily) {
+        return Boolean(healthDaily && typeof healthDaily === 'object');
+    }
+
+    function requestHealthDay(targetDate, { force = false } = {}) {
+        const cachedRequest = prefetchedDayDetails.get(`health:${targetDate}`);
+        if (!force && cachedRequest) return cachedRequest;
+
+        const request = getAppleHealthDailyForDate(targetDate).catch((error) => {
+            console.warn('apple health day prefetch failed', targetDate, error?.code || error);
+            return getCachedMealHealthDailyForDate(targetDate)
+                || readPersistedAppleHealthDaily(targetDate)
+                || null;
+        });
+        prefetchedDayDetails.set(`health:${targetDate}`, request);
+        return request;
+    }
+
+    function requestEatenDay(targetDate, { force = false } = {}) {
+        const cacheKey = `eaten:${targetDate}`;
+        const cachedRequest = prefetchedDayDetails.get(cacheKey);
+        if (!force && cachedRequest) return cachedRequest;
+
+        const request = getMealEatenCaloriesForDate(targetDate)
+            .then((value) => Math.round(Number(value || 0)))
+            .catch((error) => {
+                console.warn('meal day calories prefetch failed', targetDate, error?.code || error);
+                return getCachedMealEatenCaloriesForDate(targetDate);
+            });
+        prefetchedDayDetails.set(cacheKey, request);
+        return request;
+    }
+
+    function applyHealthWeekPresence(weekDates, healthByDate = {}) {
+        const currentWeekKey = getWeekDates(dateStr).join('|');
+        if (weekDates.join('|') !== currentWeekKey) return;
+
+        weekRow.querySelectorAll('.week-day-item').forEach((item) => {
+            const itemDate = item.dataset.date;
+            if (!itemDate || !(itemDate in healthByDate)) return;
+            const hasData = hasAppleHealthDayData(healthByDate[itemDate]);
+            item.classList.toggle('has-food', hasData);
+            item.classList.toggle('has-data', hasData);
+        });
+    }
+
+    function refreshHealthWeekPresence(weekDates) {
+        const requestToken = ++healthWeekLoadToken;
+        void Promise.all(weekDates.map(async (itemDate) => [
+            itemDate,
+            await requestHealthDay(itemDate)
+        ])).then((entries) => {
+            if (requestToken !== healthWeekLoadToken || !screen.isConnected) return;
+            applyHealthWeekPresence(weekDates, Object.fromEntries(entries));
+        });
+    }
+
+    function renderHealthWeekRow() {
+        const weekDates = getWeekDates(dateStr);
+        const dayNames = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
+        const immediatePresence = {};
+        weekRow.replaceChildren();
+
+        weekDates.forEach((itemDate, index) => {
+            const cachedHealth = getCachedMealHealthDailyForDate(itemDate)
+                || readPersistedAppleHealthDaily(itemDate)
+                || null;
+            immediatePresence[itemDate] = cachedHealth;
+
+            const item = createElement('button', 'week-day-item');
+            item.type = 'button';
+            item.dataset.date = itemDate;
+            item.setAttribute('aria-label', formatMealSummaryStubDateLabel(itemDate));
+
+            const circle = createElement('div', 'week-day-circle');
+            const check = createElement('div', 'week-day-check');
+            check.innerHTML = WEEK_DAY_CHECK_MARKUP;
+            circle.append(check);
+            item.append(circle, createElement('div', 'week-day-name', dayNames[index]));
+
+            if (itemDate === dateStr) item.classList.add('active');
+            if (itemDate === todayStr) item.classList.add('today');
+            if (hasAppleHealthDayData(cachedHealth)) item.classList.add('has-food', 'has-data');
+            item.onclick = () => {
+                const direction = itemDate > dateStr ? 1 : -1;
+                switchHealthSummaryDate(itemDate, direction);
+            };
+            weekRow.append(item);
+        });
+
+        applyHealthWeekPresence(weekDates, immediatePresence);
+        refreshHealthWeekPresence(weekDates);
+    }
+
+    function animateHealthContentEntry(direction) {
+        if (contentTransitionTimer) window.clearTimeout(contentTransitionTimer);
+        content.classList.remove(
+            'meal-apple-health-content--enter-next',
+            'meal-apple-health-content--enter-prev',
+            'meal-apple-health-content--enter-active'
+        );
+        content.classList.add(direction >= 0
+            ? 'meal-apple-health-content--enter-next'
+            : 'meal-apple-health-content--enter-prev');
+        void content.offsetWidth;
+        requestAnimationFrame(() => content.classList.add('meal-apple-health-content--enter-active'));
+        contentTransitionTimer = window.setTimeout(() => {
+            content.classList.remove(
+                'meal-apple-health-content--enter-next',
+                'meal-apple-health-content--enter-prev',
+                'meal-apple-health-content--enter-active'
+            );
+            contentTransitionTimer = 0;
+        }, 190);
+    }
+
+    function prefetchAdjacentHealthSummaryDays() {
+        [-1, 1].forEach((dayDelta) => {
+            const adjacentDate = shiftHealthSummaryDate(dateStr, dayDelta);
+            void requestHealthDay(adjacentDate);
+            void requestEatenDay(adjacentDate);
+        });
+    }
+
+    function switchHealthSummaryDate(nextDate, direction = 0) {
+        if (!nextDate || nextDate === dateStr) return;
+        if (manualEditMode || manualSaveInFlight) {
+            showToast('Сначала сохраните изменения');
+            return;
+        }
+
+        healthRefreshGuard.begin();
+        dateStr = nextDate;
+        state.mealBurnedSummaryDate = dateStr;
+        state.mealSummarySelectedDate = dateStr;
+        subtitle.textContent = formatMealSummaryStubDateLabel(dateStr);
+        dailyHealthLoadPromise = null;
+        dailyHealthLoadDate = '';
+        lastHealthCardSignature = '';
+        latestHealthDaily = getCachedMealHealthDailyForDate(dateStr)
+            || readPersistedAppleHealthDaily(dateStr)
+            || null;
+        latestEatenKcal = getCachedMealEatenCaloriesForDate(dateStr);
+        manualDraft = null;
+        setNotice(null, '');
+        syncBtn.disabled = isOfflineModeActive();
+        syncManualEntryActionButton();
+        renderHealthWeekRow();
+
+        if (latestHealthDaily) {
+            renderHealthCard(latestHealthDaily, latestEatenKcal);
+        } else {
+            renderLoading();
+        }
+        animateHealthContentEntry(direction);
+        void loadDailyHealth();
+        prefetchAdjacentHealthSummaryDays();
     }
 
     function renderLoading() {
@@ -8825,7 +8996,8 @@ function renderMealBurnedSummaryStubPage() {
             return;
         }
 
-        const healthRef = getCurrentUserHealthDailyDocRef(dateStr);
+        const saveDate = dateStr;
+        const healthRef = getCurrentUserHealthDailyDocRef(saveDate);
         if (!healthRef) {
             showToast('Не удалось определить пользователя');
             return;
@@ -8836,16 +9008,19 @@ function renderMealBurnedSummaryStubPage() {
         try {
             const saved = await saveManualHealthDaily(
                 healthRef,
-                dateStr,
+                saveDate,
                 form.values,
                 latestHealthDaily || {}
             );
-            latestHealthDaily = rememberAppleHealthDaily(dateStr, {
+            latestHealthDaily = rememberAppleHealthDaily(saveDate, {
                 ...(latestHealthDaily || {}),
                 ...saved,
                 updatedAt: new Date().toISOString()
             });
-            updateCachedMonthMealsDailySummaryHealthForDate(dateStr, latestHealthDaily);
+            prefetchedDayDetails.set(`health:${saveDate}`, Promise.resolve(latestHealthDaily));
+            updateCachedMonthMealsDailySummaryHealthForDate(saveDate, latestHealthDaily);
+            const savedDayButton = weekRow.querySelector(`.week-day-item[data-date="${saveDate}"]`);
+            savedDayButton?.classList.add('has-food', 'has-data');
             manualEditMode = false;
             syncBtn.disabled = isOfflineModeActive();
             manualDraft = null;
@@ -9079,7 +9254,8 @@ function renderMealBurnedSummaryStubPage() {
         );
     }
 
-    async function performDailyHealthLoad() {
+    async function performDailyHealthLoad(options = {}) {
+        const requestedDate = dateStr;
         const requestToken = healthRefreshGuard.begin();
         if (!requestToken) return;
 
@@ -9093,9 +9269,10 @@ function renderMealBurnedSummaryStubPage() {
             return;
         }
 
-        const cachedHealthDaily = getCachedMealHealthDailyForDate(dateStr)
-            || readPersistedAppleHealthDaily(dateStr);
-        const cachedEatenKcal = getCachedMealEatenCaloriesForDate(dateStr);
+        const cachedHealthDaily = getCachedMealHealthDailyForDate(requestedDate)
+            || readPersistedAppleHealthDaily(requestedDate);
+        const cachedEatenKcal = getCachedMealEatenCaloriesForDate(requestedDate);
+        if (requestedDate !== dateStr) return;
         latestHealthDaily = cachedHealthDaily || latestHealthDaily;
         latestEatenKcal = cachedEatenKcal;
 
@@ -9124,7 +9301,7 @@ function renderMealBurnedSummaryStubPage() {
         }
 
         syncBtn.disabled = manualEditMode;
-        const activePendingSync = getActivePendingSync();
+        const activePendingSync = getActivePendingSync(requestedDate);
         if (activePendingSync) {
             setNotice('muted', 'Команда завершена. Ждём новые данные Apple Health…');
         } else if (cachedHealthDaily) {
@@ -9133,27 +9310,37 @@ function renderMealBurnedSummaryStubPage() {
 
         try {
             const healthLoadPromise = activePendingSync?.status === 'done'
-                ? waitForFreshAppleHealthDaily(dateStr, activePendingSync, {
-                    isCancelled: () => !healthRefreshGuard.isCurrent(requestToken) || !screen.isConnected
+                ? waitForFreshAppleHealthDaily(requestedDate, activePendingSync, {
+                    isCancelled: () => !healthRefreshGuard.isCurrent(requestToken)
+                        || requestedDate !== dateStr
+                        || !screen.isConnected
                 })
-                : getAppleHealthDailyForDate(dateStr).then((healthDaily) => ({
+                : requestHealthDay(requestedDate, { force: options.force === true }).then((healthDaily) => ({
                     healthDaily,
                     fresh: false,
                     cancelled: false
                 }));
             const [healthResult, eatenKcal] = await Promise.all([
                 healthLoadPromise,
-                getMealEatenCaloriesForDate(dateStr)
+                requestEatenDay(requestedDate, { force: options.force === true })
             ]);
-            if (!healthRefreshGuard.isCurrent(requestToken) || !screen.isConnected) return;
+            if (
+                !healthRefreshGuard.isCurrent(requestToken)
+                || requestedDate !== dateStr
+                || !screen.isConnected
+            ) return;
 
             const { healthDaily, fresh } = healthResult;
             const stableHealthDaily = healthDaily
-                ? rememberAppleHealthDaily(dateStr, healthDaily)
-                : cachedHealthDaily || getCachedMealHealthDailyForDate(dateStr);
+                ? rememberAppleHealthDaily(requestedDate, healthDaily)
+                : cachedHealthDaily || getCachedMealHealthDailyForDate(requestedDate);
             latestHealthDaily = stableHealthDaily || latestHealthDaily;
             latestEatenKcal = Math.round(Number(eatenKcal || 0));
-            updateCachedMonthMealsDailySummaryHealthForDate(dateStr, stableHealthDaily);
+            updateCachedMonthMealsDailySummaryHealthForDate(requestedDate, stableHealthDaily);
+            if (stableHealthDaily) {
+                const loadedDayButton = weekRow.querySelector(`.week-day-item[data-date="${requestedDate}"]`);
+                loadedDayButton?.classList.add('has-food', 'has-data');
+            }
 
             if (manualEditMode) {
                 updateManualHealthDerivedValues();
@@ -9178,7 +9365,11 @@ function renderMealBurnedSummaryStubPage() {
 
             renderHealthCard(stableHealthDaily, eatenKcal);
         } catch (error) {
-            if (!healthRefreshGuard.isCurrent(requestToken) || !screen.isConnected) return;
+            if (
+                !healthRefreshGuard.isCurrent(requestToken)
+                || requestedDate !== dateStr
+                || !screen.isConnected
+            ) return;
             console.error(error);
             if (cachedHealthDaily) {
                 setNotice('muted', 'Показаны сохраненные данные. Не удалось проверить обновления.');
@@ -9192,15 +9383,21 @@ function renderMealBurnedSummaryStubPage() {
         }
     }
 
-    function loadDailyHealth() {
-        if (dailyHealthLoadPromise) return dailyHealthLoadPromise;
-        const run = performDailyHealthLoad();
+    function loadDailyHealth(options = {}) {
+        const requestedDate = dateStr;
+        const force = options.force === true;
+        if (dailyHealthLoadPromise && dailyHealthLoadDate === requestedDate) {
+            return dailyHealthLoadPromise;
+        }
+        const run = performDailyHealthLoad({ force });
         const trackedRun = run.finally(() => {
             if (dailyHealthLoadPromise === trackedRun) {
                 dailyHealthLoadPromise = null;
+                dailyHealthLoadDate = '';
             }
         });
         dailyHealthLoadPromise = trackedRun;
+        dailyHealthLoadDate = requestedDate;
         return trackedRun;
     }
 
@@ -9240,7 +9437,7 @@ function renderMealBurnedSummaryStubPage() {
 
     syncManualEntryActionButton();
 
-    setupMealMonthlySummaryStickyBorder(sticky, actionRow);
+    setupMealMonthlySummaryStickyBorder(sticky, weekRow);
     const cleanupSticky = () => {
         if (typeof sticky._cleanupMonthlySummaryStickyBorder === 'function') {
             sticky._cleanupMonthlySummaryStickyBorder();
@@ -9250,13 +9447,68 @@ function renderMealBurnedSummaryStubPage() {
 
     const handleVisibilityResume = () => {
         if (document.visibilityState === 'visible') {
-            void loadDailyHealth();
+            void loadDailyHealth({ force: true });
         }
     };
 
     const handleWindowFocus = () => {
-        void loadDailyHealth();
+        void loadDailyHealth({ force: true });
     };
+
+    let swipePointerId = null;
+    let swipeStartX = 0;
+    let swipeStartY = 0;
+    let swipeStartedAt = 0;
+    let swipeLastX = 0;
+    let swipeLastY = 0;
+
+    const resetHealthDateSwipe = () => {
+        swipePointerId = null;
+        swipeStartX = 0;
+        swipeStartY = 0;
+        swipeStartedAt = 0;
+        swipeLastX = 0;
+        swipeLastY = 0;
+    };
+
+    const handleHealthDateSwipeStart = (event) => {
+        if (manualEditMode || manualSaveInFlight) return;
+        if (event.pointerType === 'mouse' && event.button !== 0) return;
+        if (event.target.closest('button, a, input, textarea, select, [contenteditable="true"], .meal-monthly-summary-sticky, .meal-apple-health-week-row')) return;
+        swipePointerId = event.pointerId;
+        swipeStartX = event.clientX;
+        swipeStartY = event.clientY;
+        swipeLastX = event.clientX;
+        swipeLastY = event.clientY;
+        swipeStartedAt = Date.now();
+    };
+
+    const handleHealthDateSwipeMove = (event) => {
+        if (event.pointerId !== swipePointerId) return;
+        swipeLastX = event.clientX;
+        swipeLastY = event.clientY;
+        const deltaX = swipeLastX - swipeStartX;
+        const deltaY = swipeLastY - swipeStartY;
+        if (Math.abs(deltaX) > 12 && Math.abs(deltaX) > Math.abs(deltaY) * 1.15) {
+            event.preventDefault();
+        }
+    };
+
+    const handleHealthDateSwipeEnd = (event) => {
+        if (event.pointerId !== swipePointerId) return;
+        const deltaX = (Number.isFinite(event.clientX) ? event.clientX : swipeLastX) - swipeStartX;
+        const deltaY = (Number.isFinite(event.clientY) ? event.clientY : swipeLastY) - swipeStartY;
+        const elapsed = Date.now() - swipeStartedAt;
+        resetHealthDateSwipe();
+        if (elapsed > 700 || Math.abs(deltaX) < 52 || Math.abs(deltaX) <= Math.abs(deltaY) * 1.2) return;
+        const dayDelta = deltaX < 0 ? 1 : -1;
+        switchHealthSummaryDate(shiftHealthSummaryDate(dateStr, dayDelta), dayDelta);
+    };
+
+    screen.addEventListener('pointerdown', handleHealthDateSwipeStart);
+    screen.addEventListener('pointermove', handleHealthDateSwipeMove, { passive: false });
+    screen.addEventListener('pointerup', handleHealthDateSwipeEnd);
+    screen.addEventListener('pointercancel', resetHealthDateSwipe);
 
     document.addEventListener('visibilitychange', handleVisibilityResume);
     window.addEventListener('focus', handleWindowFocus);
@@ -9267,11 +9519,18 @@ function renderMealBurnedSummaryStubPage() {
         healthRefreshGuard.dispose();
         document.removeEventListener('visibilitychange', handleVisibilityResume);
         window.removeEventListener('focus', handleWindowFocus);
+        screen.removeEventListener('pointerdown', handleHealthDateSwipeStart);
+        screen.removeEventListener('pointermove', handleHealthDateSwipeMove);
+        screen.removeEventListener('pointerup', handleHealthDateSwipeEnd);
+        screen.removeEventListener('pointercancel', resetHealthDateSwipe);
+        if (contentTransitionTimer) window.clearTimeout(contentTransitionTimer);
         cleanupSticky?.();
     };
 
     openMealOverlay(screen);
+    renderHealthWeekRow();
     void loadDailyHealth();
+    prefetchAdjacentHealthSummaryDays();
 }
 
 function createEmptyRecipeDraft() {
