@@ -3076,7 +3076,7 @@ async function performExplicitSignOut(successMessage = 'Вы вышли из с�
 }
 
 beforeAuthStateChanged(auth, async (user) => {
-    if (user?.uid && exclusiveSessionReauthEventUid === user.uid) {
+    if (isExclusiveSessionReauthEvent(user)) {
         return;
     }
 
@@ -3123,6 +3123,11 @@ function clearExclusiveSessionReauthEventMarker(uid = '') {
         exclusiveSessionReauthEventTimer = 0;
     }
     exclusiveSessionReauthEventUid = '';
+}
+
+function isExclusiveSessionReauthEvent(user) {
+    const uid = String(user?.uid || '').trim();
+    return Boolean(uid && exclusiveSessionReauthEventUid === uid);
 }
 
 function markExclusiveSessionReauthEvent(uid) {
@@ -19147,6 +19152,16 @@ document.getElementById('mode-logout-btn')?.addEventListener('click', async () =
 
 markStartup('auth-listener-registered');
 onAuthStateChanged(auth, async (user) => {
+    if (isExclusiveSessionReauthEvent(user)) {
+        const uid = user.uid;
+        clearExclusiveSessionReauthEventMarker(uid);
+        markStartup('auth-session-token-refresh-skipped', {
+            runId: authBootstrapRunId,
+            uid
+        });
+        return;
+    }
+
     const bootstrapRunId = ++authBootstrapRunId;
     const loading = document.getElementById('loading-screen');
     markStartup('auth-state-changed-start', {
@@ -19172,24 +19187,6 @@ onAuthStateChanged(auth, async (user) => {
 
     if (user && exclusiveSessionSignOutPromise) {
         setStartupLoadingStatus('Р’С‹РїРѕР»РЅСЏРµРј РІС‹С…РѕРґ РёР· Р°РєРєР°СѓРЅС‚Р°...');
-        return;
-    }
-
-    if (
-        user
-        && userId === user.uid
-        && (
-            exclusiveSessionReauthEventUid === user.uid
-            || exclusiveSessionReauthPromise
-        )
-    ) {
-        // A custom-token refresh emits a second auth event for the same user.
-        // The original bootstrap owns this transition and resumes Firestore.
-        clearExclusiveSessionReauthEventMarker(user.uid);
-        markStartup('auth-session-token-refresh-skipped', {
-            runId: bootstrapRunId,
-            uid: user.uid
-        });
         return;
     }
 
