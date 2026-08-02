@@ -2778,16 +2778,6 @@ function clearExclusiveSessionReadOnly() {
 
 function completeExclusiveSessionForcedSignOutUi(message) {
     teardownExclusiveSessionListener();
-    if (user && exclusiveSessionReauthPromise && userId === user.uid) {
-        // A custom-token refresh emits a second auth event for the same user.
-        // The original bootstrap owns this transition and resumes Firestore.
-        markStartup('auth-session-token-refresh-skipped', {
-            runId: bootstrapRunId,
-            uid: user.uid
-        });
-        return;
-    }
-
     unsubscribeAll();
     clearExclusiveSessionRuntime();
     clearExclusiveSessionReadOnly();
@@ -19151,6 +19141,16 @@ onAuthStateChanged(auth, async (user) => {
 
     if (user && exclusiveSessionSignOutPromise) {
         setStartupLoadingStatus('Р’С‹РїРѕР»РЅСЏРµРј РІС‹С…РѕРґ РёР· Р°РєРєР°СѓРЅС‚Р°...');
+        return;
+    }
+
+    if (user && exclusiveSessionReauthPromise && userId === user.uid) {
+        // A custom-token refresh emits a second auth event for the same user.
+        // The original bootstrap owns this transition and resumes Firestore.
+        markStartup('auth-session-token-refresh-skipped', {
+            runId: bootstrapRunId,
+            uid: user.uid
+        });
         return;
     }
 
