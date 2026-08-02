@@ -321,7 +321,7 @@ import {
     initializeFirestore,
     memoryLocalCache,
     persistentLocalCache,
-    persistentSingleTabManager,
+    persistentMultipleTabManager,
     terminate
 } from "firebase/firestore";
 import {
@@ -355,6 +355,10 @@ import {
     getDownloadURL
 } from "firebase/storage";
 import { initNetworkMonitoring, getNetworkStatusSnapshot, subscribeNetworkStatus, isNetworkOffline } from './offline/network-status.js';
+import {
+    readAppShellSnapshot,
+    writeAppShellSnapshot
+} from './offline/app-shell-cache.js';
 import { getSyncStatusSnapshot, subscribeSyncStatus } from './offline/sync-status.js';
 import {
     cacheMediaBlobForUrl,
@@ -860,7 +864,7 @@ const db = (() => {
         return initializeFirestore(app, {
             localCache: persistentLocalCache({
                 cacheSizeBytes: FIRESTORE_PERSISTENT_CACHE_BYTES,
-                tabManager: persistentSingleTabManager()
+                tabManager: persistentMultipleTabManager()
             })
         });
     } catch (error) {
@@ -953,6 +957,8 @@ let ownLinkedTrainersUnsubscribe = () => {};
 let cyclesTrainerBuffer = [];
 let cyclesClientBuffer = [];
 let cyclesLinkKey = '';
+let activeCyclesShellCacheScope = '';
+let activeClientsShellCacheOwner = '';
 
 const CODE_LOOKUP_WINDOW_MS = 60_000;
 const CODE_LOOKUP_MAX = 20;
@@ -1013,6 +1019,8 @@ let state = {
     programs: [],
     journal: [],
     clients: [],
+    isClientsLoading: false,
+    isCyclesLoading: false,
     selectedClientId: null,
     selectedProgramIdForDetails: null,
     programDetailsOrigin: null,
@@ -1555,6 +1563,71 @@ function getCurrentLocalBuildTrialBuildStamp() {
         ).trim();
     } catch (_) {
         return '';
+    }
+}
+
+function getCyclesShellCacheScope() {
+    if (!userId || !state.currentMode) return '';
+    if (state.currentMode === 'own') return 'own';
+    if (state.currentMode !== 'personal' || !state.selectedClientId) return '';
+    const linkedUid = getActiveLinkedClientUid();
+    return `personal:${state.selectedClientId}:${linkedUid || 'trainer-card'}`;
+}
+
+function hydrateClientsFromShellCache() {
+    const ownerUid = String(userId || '').trim();
+    if (!ownerUid || activeClientsShellCacheOwner === ownerUid) return false;
+    activeClientsShellCacheOwner = ownerUid;
+    const cached = readAppShellSnapshot('clients', ownerUid, 'personal');
+    state.clients = Array.isArray(cached) ? cached : [];
+    return state.clients.length > 0;
+}
+
+function persistClientsShellCache(clients = state.clients) {
+    const ownerUid = String(userId || '').trim();
+    if (!ownerUid || !Array.isArray(clients)) return false;
+    return writeAppShellSnapshot('clients', ownerUid, 'personal', clients);
+}
+
+function hydrateCyclesFromShellCache() {
+    const ownerUid = String(userId || '').trim();
+    const scope = getCyclesShellCacheScope();
+    if (!ownerUid || !scope) return false;
+    const scopeKey = `${ownerUid}:${scope}`;
+    if (activeCyclesShellCacheScope === scopeKey && state.cycles.length > 0) return false;
+    activeCyclesShellCacheScope = scopeKey;
+    const cached = readAppShellSnapshot('cycles', ownerUid, scope);
+    state.cycles = Array.isArray(cached) ? sortCyclesForAccessUi(cached) : [];
+    if (state.cycles.length > 0) {
+        restoreLastSelectedCycleFromState();
+    }
+    return state.cycles.length > 0;
+}
+
+function persistCyclesShellCache(cycles = state.cycles) {
+    const ownerUid = String(userId || '').trim();
+    const scope = getCyclesShellCacheScope();
+    if (!ownerUid || !scope || !Array.isArray(cycles)) return false;
+    return writeAppShellSnapshot('cycles', ownerUid, scope, cycles);
+}
+
+function shouldKeepAppShellListWhileCacheWarms(snapshot, nextItems, currentItems) {
+    return Boolean(
+        snapshot?.metadata?.fromCache
+        && Array.isArray(nextItems)
+        && nextItems.length === 0
+        && Array.isArray(currentItems)
+        && currentItems.length > 0
+    );
+}
+
+function areAppShellListsEqual(left, right) {
+    if (left === right) return true;
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    try {
+        return JSON.stringify(left) === JSON.stringify(right);
+    } catch (_) {
+        return false;
     }
 }
 
@@ -3161,6 +3234,16 @@ async function finalizeVerifiedExclusiveSession(user, payload = {}) {
         });
     attachExclusiveSessionListener(activeUser);
 
+    if (networkReady && userId === activeUser.uid) {
+        void refreshUserProfileFromServer().then(() => {
+            if (userId === activeUser.uid && state.currentPage === 'profile') {
+                render();
+            }
+        }).catch((error) => {
+            console.warn('[profile] refresh after session verification failed:', error);
+        });
+    }
+
     return {
         ...payload,
         deviceId,
@@ -4355,11 +4438,17 @@ function mergeCyclesTrainerClientBuffers() {
     for (const c of filterTrainerVisibleClientCycles(cyclesClientBuffer)) {
         map.set(c.id, { ...c, _firesAtClient: true });
     }
-    state.cycles = sortCyclesForAccessUi(Array.from(map.values()));
+    const nextCycles = sortCyclesForAccessUi(Array.from(map.values()));
+    const wasLoading = state.isCyclesLoading;
+    const cyclesChanged = !areAppShellListsEqual(state.cycles, nextCycles);
+    state.cycles = nextCycles;
+    state.isCyclesLoading = false;
+    persistCyclesShellCache(state.cycles);
     syncSelectedCycleAfterVisibilityChange();
     if (!state.selectedCycleId && state.cycles.length > 0) {
         restoreLastSelectedCycleFromState();
     }
+    return cyclesChanged || wasLoading;
 }
 
 async function syncTrainerClientCardsFromAcceptedInvites() {
@@ -4921,9 +5010,19 @@ export async function refreshUserProfileFromServer() {
         state.userProfile = null;
         return null;
     }
-    const ref = getUserAccountSettingsRef(userId);
+    const profileUid = userId;
+    const ref = getUserAccountSettingsRef(profileUid);
     const snap = await getDoc(ref);
-    state.userProfile = snap.exists() ? snap.data() : null;
+    if (userId !== profileUid || auth.currentUser?.uid !== profileUid) {
+        return state.userProfile || null;
+    }
+    if (snap.exists()) {
+        state.userProfile = snap.data();
+        writeAppShellSnapshot('profile', profileUid, 'account', state.userProfile);
+    } else if (snap.metadata?.fromCache !== true) {
+        state.userProfile = null;
+        writeAppShellSnapshot('profile', profileUid, 'account', null);
+    }
     return state.userProfile;
 }
 
@@ -4933,10 +5032,18 @@ async function loadUserProfileFromCache(uid = userId) {
         return null;
     }
 
+    const shellProfile = readAppShellSnapshot('profile', uid, 'account');
+    if (shellProfile && typeof shellProfile === 'object') {
+        state.userProfile = shellProfile;
+    }
+
     try {
         const ref = getUserAccountSettingsRef(uid);
         const snap = await getDocFromCache(ref);
-        state.userProfile = snap.exists() ? snap.data() : null;
+        if (snap.exists()) {
+            state.userProfile = snap.data();
+            writeAppShellSnapshot('profile', uid, 'account', state.userProfile);
+        }
         return state.userProfile;
     } catch (error) {
         console.warn('[profile-cache] cached profile is not available yet:', error);
@@ -4963,6 +5070,7 @@ export async function saveCabinetUserProfile(fields) {
             ...previousProfile,
             ...normalizedFields
         };
+        writeAppShellSnapshot('profile', userId, 'account', state.userProfile);
 
         try {
             await scheduleDurableFirestoreMutation({
@@ -4980,6 +5088,7 @@ export async function saveCabinetUserProfile(fields) {
             });
         } catch (error) {
             state.userProfile = previousProfile;
+            writeAppShellSnapshot('profile', userId, 'account', previousProfile);
             throw error;
         }
 
@@ -4998,6 +5107,7 @@ export async function saveCabinetUserProfile(fields) {
             ...existing,
             ...normalizedFields
         };
+        writeAppShellSnapshot('profile', userId, 'account', state.userProfile);
 
         await scheduleDurableFirestoreMutation({
             key: `firestore:${profileRef.path}`,
@@ -5199,7 +5309,11 @@ function renderClientsPage() {
     const clientsList = createElement('div', 'clients-list list-section');
 
     if (state.clients.length === 0) {
-        clientsList.append(createElement('div', 'muted', 'Нет клиентов. Добавьте первого!'));
+        clientsList.append(createElement(
+            'div',
+            'muted',
+            state.isClientsLoading ? 'Загружаем клиентов…' : 'Нет клиентов. Добавьте первого!'
+        ));
     } else {
         state.clients.forEach(client => {
             const clientItem = createElement('div', 'list-item client-item');
@@ -5479,7 +5593,11 @@ function renderCyclesPage() {
     const cyclesList = createElement('div', 'programs-list programs-list--cycles-board list-section');
 
     if (state.cycles.length === 0) {
-        cyclesList.append(createElement('div', 'muted', 'Нет циклов. Создайте первый!'));
+        cyclesList.append(createElement(
+            'div',
+            'muted',
+            state.isCyclesLoading ? 'Загружаем циклы…' : 'Нет циклов. Создайте первый!'
+        ));
     } else {
         state.cycles.forEach((cycle) => {
             const cycleItem = createElement('div', 'list-item program-item cycle-card');
@@ -16196,21 +16314,33 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
     linkedTrainerAccessUnsubscribe();
     cyclesTrainerBuffer = [];
     cyclesClientBuffer = [];
+    hydrateCyclesFromShellCache();
+    state.isCyclesLoading = true;
+
+    const handleCyclesListenerError = (label, error) => {
+        state.isCyclesLoading = false;
+        console.warn(`[cycles] ${label} listener failed:`, error);
+        if (state.currentPage === 'programs') render();
+    };
 
     const mergeCyclesAndMaybeRender = () => {
-        mergeCyclesTrainerClientBuffers();
-        if (['programs', 'programsInCycle', 'programDetails', 'journal', 'meal', 'reports', 'supplements'].includes(state.currentPage)) {
+        const cyclesChanged = mergeCyclesTrainerClientBuffers();
+        if (cyclesChanged && ['programs', 'programsInCycle', 'programDetails', 'journal', 'meal', 'reports', 'supplements'].includes(state.currentPage)) {
             render();
         }
     };
 
     if (state.currentMode === 'own') {
         const ref = collection(db, `artifacts/${appId}/users/${userId}/cycles`);
-        cyclesUnsubscribeTrainer = onSnapshot(ref, (snapshot) => {
-            cyclesTrainerBuffer = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+        cyclesUnsubscribeTrainer = onSnapshot(ref, { includeMetadataChanges: true }, (snapshot) => {
+            const nextCycles = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+            if (shouldKeepAppShellListWhileCacheWarms(snapshot, nextCycles, state.cycles)) return;
+            cyclesTrainerBuffer = nextCycles;
             cyclesClientBuffer = [];
-            mergeCyclesTrainerClientBuffers();
-            if (state.currentPage === 'programs') render();
+            const cyclesChanged = mergeCyclesTrainerClientBuffers();
+            if (cyclesChanged && state.currentPage === 'programs') render();
+        }, (error) => {
+            handleCyclesListenerError('own', error);
         });
         cyclesUnsubscribeClient = () => {};
         cyclesUnsubscribe = () => {
@@ -16230,8 +16360,10 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
             let clientCyclesSnapReceived = false;
 
             const mergeLinkedTrainerCyclesAndMaybeRender = () => {
-                mergeCyclesTrainerClientBuffers();
+                const cyclesChanged = mergeCyclesTrainerClientBuffers();
                 if (
+                    cyclesChanged
+                    &&
                     ['programs', 'programsInCycle', 'programDetails', 'journal', 'meal', 'reports', 'supplements'].includes(
                         state.currentPage
                     )
@@ -16246,28 +16378,45 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
             };
 
             const linkedAccessRef = getLinkedTrainerDocRef(linkedUid, userId);
-            linkedTrainerAccessUnsubscribe = onSnapshot(linkedAccessRef, (snapshot) => {
+            linkedTrainerAccessUnsubscribe = onSnapshot(linkedAccessRef, { includeMetadataChanges: true }, (snapshot) => {
+                if (
+                    !snapshot.exists()
+                    && snapshot.metadata?.fromCache
+                    && state.cycles.length > 0
+                ) {
+                    return;
+                }
                 state.selectedClientTrainerAccess = snapshot.exists()
                     ? normalizeTrainerCycleAccessSettings(snapshot.data())
                     : null;
                 linkedAccessSnapReceived = true;
                 tryMergeLinkedTrainerCycles();
+            }, (error) => {
+                handleCyclesListenerError('linked-access', error);
             });
 
             const clientCanonRef = collection(db, `artifacts/${appId}/users/${linkedUid}/cycles`);
-            cyclesUnsubscribeClient = onSnapshot(clientCanonRef, (snapshot) => {
-                cyclesClientBuffer = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+            cyclesUnsubscribeClient = onSnapshot(clientCanonRef, { includeMetadataChanges: true }, (snapshot) => {
+                const nextCycles = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+                if (shouldKeepAppShellListWhileCacheWarms(snapshot, nextCycles, state.cycles)) return;
+                cyclesClientBuffer = nextCycles;
                 clientCyclesSnapReceived = true;
                 tryMergeLinkedTrainerCycles();
+            }, (error) => {
+                handleCyclesListenerError('linked-client', error);
             });
         } else {
             const trainerCardRef = collection(
                 db,
                 `artifacts/${appId}/users/${userId}/clients/${state.selectedClientId}/cycles`
             );
-            cyclesUnsubscribeTrainer = onSnapshot(trainerCardRef, (snapshot) => {
-                cyclesTrainerBuffer = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+            cyclesUnsubscribeTrainer = onSnapshot(trainerCardRef, { includeMetadataChanges: true }, (snapshot) => {
+                const nextCycles = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+                if (shouldKeepAppShellListWhileCacheWarms(snapshot, nextCycles, state.cycles)) return;
+                cyclesTrainerBuffer = nextCycles;
                 mergeCyclesAndMaybeRender();
+            }, (error) => {
+                handleCyclesListenerError('trainer-client-card', error);
             });
             linkedTrainerAccessUnsubscribe = () => {};
             cyclesUnsubscribeClient = () => {};
@@ -16282,6 +16431,7 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
         cyclesUnsubscribe = () => {};
         linkedTrainerAccessUnsubscribe = () => {};
         state.cycles = [];
+        state.isCyclesLoading = false;
     }
 
     const programsRef = getUserProgramsCollection();
@@ -16589,11 +16739,25 @@ function setupDynamicListeners() {
 
     // 1. Клиенты
     if (state.currentMode === 'personal') {
+        hydrateClientsFromShellCache();
+        state.isClientsLoading = true;
         const clientsRef = getClientsCollection();
         if (clientsRef) {
-            clientsUnsubscribe = onSnapshot(clientsRef, async (snapshot) => {
-                state.clients = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-                await syncTrainerClientCardsFromAcceptedInvites();
+            clientsUnsubscribe = onSnapshot(clientsRef, { includeMetadataChanges: true }, (snapshot) => {
+                const nextClients = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                if (!shouldKeepAppShellListWhileCacheWarms(snapshot, nextClients, state.clients)) {
+                    const wasLoading = state.isClientsLoading;
+                    const clientsChanged = !areAppShellListsEqual(state.clients, nextClients);
+                    state.clients = nextClients;
+                    state.isClientsLoading = false;
+                    persistClientsShellCache(nextClients);
+                    if ((clientsChanged || wasLoading) && state.currentPage === 'programs' && !state.selectedClientId) {
+                        render();
+                    }
+                }
+                void syncTrainerClientCardsFromAcceptedInvites().catch((error) => {
+                    console.warn('[clients] invitation reconciliation failed:', error);
+                });
                 const nk = computeCyclesLinkKey();
                 if (state.currentMode === 'personal' && state.selectedClientId && nk !== cyclesLinkKey) {
                     programsUnsubscribe();
@@ -16606,9 +16770,14 @@ function setupDynamicListeners() {
                         render();
                     }
                 }
+            }, (error) => {
+                state.isClientsLoading = false;
+                console.warn('[clients] listener failed:', error);
                 if (state.currentPage === 'programs' && !state.selectedClientId) render();
             });
         }
+    } else {
+        state.isClientsLoading = false;
     }
 
     // 2–6. Циклы, программы, журнал, БАДы, отчёты

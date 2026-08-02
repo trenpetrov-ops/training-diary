@@ -1043,7 +1043,7 @@ function queueMealsDataSave(cycleRef, dateStr, mealsData, options = {}) {
         ...(Array.isArray(options.preserveEmptyMealIds) ? options.preserveEmptyMealIds : [])
     ]));
 
-    queueMealsDataSaveViaRepository(cycleRef, dateStr, mealsData, {
+    return queueMealsDataSaveViaRepository(cycleRef, dateStr, mealsData, {
         ...options,
         preserveEmptyMealIds,
         onError: (error, errorMessage) => {
@@ -1054,11 +1054,11 @@ function queueMealsDataSave(cycleRef, dateStr, mealsData, options = {}) {
 }
 
 function saveSelectedDateMealsData(cycleRef, dateStr, mealsData, options = {}) {
-    queueMealsDataSave(cycleRef, dateStr, mealsData, {
+    return queueMealsDataSave(cycleRef, dateStr, mealsData, {
         ...options,
+        propagateError: true,
         delayMs: Number.isFinite(options.delayMs) ? Math.max(0, Number(options.delayMs)) : 0
     });
-    return Promise.resolve();
 }
 
 async function saveSelectedMealItems(mealId, items, options = {}) {
@@ -8600,7 +8600,7 @@ function renderMealBurnedSummaryStubPage() {
         formatMealSummaryStubDateLabel(dateStr)
     );
     const actionRow = createElement('div', 'meal-apple-health-action-row');
-    const syncBtn = createElement('button', 'btn btn-primary meal-apple-health-sync-btn', 'Получить данные Apple Watch');
+    const syncBtn = createElement('button', 'btn btn-primary meal-apple-health-sync-btn', 'Получить данные Apple Health');
     syncBtn.type = 'button';
     const manualEntryIconMarkup = `
         <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
@@ -8623,6 +8623,12 @@ function renderMealBurnedSummaryStubPage() {
     const weekRow = createElement('div', 'week-row meal-apple-health-week-row');
     const content = createElement('div', 'meal-apple-health-content');
     const watchCard = createElement('div', 'meal-burned-summary-stub-card meal-apple-health-watch-card');
+    const swipeViewport = createElement('div', 'meal-apple-health-swipe-viewport');
+    const swipeTrack = createElement('div', 'meal-apple-health-swipe-track');
+    const previousDayPage = createElement('div', 'meal-apple-health-swipe-page meal-apple-health-swipe-page--previous');
+    const currentDayPage = createElement('div', 'meal-apple-health-swipe-page meal-apple-health-swipe-page--current');
+    const nextDayPage = createElement('div', 'meal-apple-health-swipe-page meal-apple-health-swipe-page--next');
+    const currentDayBody = createElement('div', 'meal-apple-health-swipe-page-body');
 
     const handleBack = () => {
         state.mealBurnedSummaryDate = dateStr;
@@ -8641,7 +8647,12 @@ function renderMealBurnedSummaryStubPage() {
     sticky.append(topBar);
 
     actionRow.append(syncBtn);
-    screen.append(sticky, weekRow, actionRow, notice, iosHint, content);
+    currentDayBody.append(notice, iosHint, content);
+    currentDayPage.append(currentDayBody);
+    swipeTrack.append(previousDayPage, currentDayPage, nextDayPage);
+    swipeTrack.style.transform = 'translate3d(-100%, 0, 0)';
+    swipeViewport.append(swipeTrack);
+    screen.append(sticky, weekRow, actionRow, swipeViewport);
 
     const getActivePendingSync = (targetDate = dateStr) => {
         const pendingSync = state.appleHealthSyncReturn;
@@ -8665,6 +8676,7 @@ function renderMealBurnedSummaryStubPage() {
     let manualDraft = null;
     let healthWeekLoadToken = 0;
     let contentTransitionTimer = 0;
+    let swipeAnimationTimer = 0;
     const prefetchedDayDetails = new Map();
     const healthRefreshGuard = createAppleHealthRefreshGuard();
 
@@ -8816,15 +8828,81 @@ function renderMealBurnedSummaryStubPage() {
         }, 190);
     }
 
+    function renderHealthSwipeLoading(targetContent) {
+        targetContent.innerHTML = `
+            <div class="meal-apple-health-loading">
+                <div class="meal-apple-health-loading-card"></div>
+                <div class="meal-apple-health-loading-card meal-apple-health-loading-card--small"></div>
+            </div>
+        `;
+    }
+
+    function renderHealthSwipeEmpty(targetContent) {
+        const card = createElement('div', 'meal-burned-summary-stub-card meal-apple-health-watch-card');
+        card.innerHTML = `
+            <div class="meal-burned-summary-stub-icon meal-apple-health-watch-icon" aria-hidden="true">
+                <svg xmlns="http://www.w3.org/2000/svg" width="34" height="34" viewBox="0 0 24 24">
+                    <path fill="currentColor" d="M7 2.75A2.75 2.75 0 0 1 9.75 0h4.5A2.75 2.75 0 0 1 17 2.75v1.32A3.75 3.75 0 0 1 20.75 7.8v8.4A3.75 3.75 0 0 1 17 19.93v1.32A2.75 2.75 0 0 1 14.25 24h-4.5A2.75 2.75 0 0 1 7 21.25v-1.32a3.75 3.75 0 0 1-3.75-3.73V7.8A3.75 3.75 0 0 1 7 4.07zM8.5 4h7V2.75c0-.69-.56-1.25-1.25-1.25h-4.5c-.69 0-1.25.56-1.25 1.25zm7 16h-7v1.25c0 .69.56 1.25 1.25 1.25h4.5c.69 0 1.25-.56 1.25-1.25zm-8.5-1.57c.08 0 .16 0 .24-.01h9.52c.08.01.16.01.24.01a2.25 2.25 0 0 0 2.25-2.23V7.8A2.25 2.25 0 0 0 17 5.57c-.08 0-.16 0-.24.01H7.24c-.08-.01-.16-.01-.24-.01A2.25 2.25 0 0 0 4.75 7.8v8.4A2.25 2.25 0 0 0 7 18.43"/>
+                </svg>
+            </div>
+            <div class="meal-burned-summary-stub-title-text">Нет данных Apple Health</div>
+            <div class="meal-burned-summary-stub-text">Данные за этот день пока не добавлены.</div>
+        `;
+        targetContent.replaceChildren(card);
+    }
+
+    function renderHealthSwipeNeighbor(page, targetDate, { resolved = false } = {}) {
+        const body = createElement('div', 'meal-apple-health-swipe-page-body meal-apple-health-swipe-page-body--preview');
+        const previewContent = createElement('div', 'meal-apple-health-content meal-apple-health-content--preview');
+        const cachedHealth = getCachedMealHealthDailyForDate(targetDate)
+            || readPersistedAppleHealthDaily(targetDate)
+            || null;
+        const cachedEaten = getCachedMealEatenCaloriesForDate(targetDate);
+
+        body.append(previewContent);
+        page.dataset.date = targetDate;
+        page.replaceChildren(body);
+
+        if (cachedHealth) {
+            renderHealthCard(cachedHealth, cachedEaten, {
+                targetContent: previewContent,
+                targetDate,
+                preview: true
+            });
+        } else if (resolved) {
+            renderHealthSwipeEmpty(previewContent);
+        } else {
+            renderHealthSwipeLoading(previewContent);
+        }
+    }
+
+    function refreshHealthSwipeNeighbors({ resolved = false } = {}) {
+        renderHealthSwipeNeighbor(
+            previousDayPage,
+            shiftHealthSummaryDate(dateStr, -1),
+            { resolved }
+        );
+        renderHealthSwipeNeighbor(
+            nextDayPage,
+            shiftHealthSummaryDate(dateStr, 1),
+            { resolved }
+        );
+    }
+
     function prefetchAdjacentHealthSummaryDays() {
-        [-1, 1].forEach((dayDelta) => {
-            const adjacentDate = shiftHealthSummaryDate(dateStr, dayDelta);
-            void requestHealthDay(adjacentDate);
-            void requestEatenDay(adjacentDate);
+        const anchorDate = dateStr;
+        const adjacentDates = [-1, 1].map((dayDelta) => shiftHealthSummaryDate(anchorDate, dayDelta));
+        refreshHealthSwipeNeighbors();
+        void Promise.all(adjacentDates.flatMap((adjacentDate) => [
+            requestHealthDay(adjacentDate),
+            requestEatenDay(adjacentDate)
+        ])).then(() => {
+            if (dateStr !== anchorDate || !screen.isConnected) return;
+            refreshHealthSwipeNeighbors({ resolved: true });
         });
     }
 
-    function switchHealthSummaryDate(nextDate, direction = 0) {
+    function switchHealthSummaryDate(nextDate, direction = 0, options = {}) {
         if (!nextDate || nextDate === dateStr) return;
         if (manualEditMode || manualSaveInFlight) {
             showToast('Сначала сохраните изменения');
@@ -8854,25 +8932,23 @@ function renderMealBurnedSummaryStubPage() {
         } else {
             renderLoading();
         }
-        animateHealthContentEntry(direction);
+        if (options.animateEntry !== false) animateHealthContentEntry(direction);
         void loadDailyHealth();
         prefetchAdjacentHealthSummaryDays();
     }
 
-    function renderLoading() {
-        lastHealthCardSignature = '';
-        content.innerHTML = `
-            <div class="meal-apple-health-loading">
-                <div class="meal-apple-health-loading-card"></div>
-                <div class="meal-apple-health-loading-card meal-apple-health-loading-card--small"></div>
-            </div>
-        `;
+    function renderLoading(targetContent = content) {
+        if (targetContent === content) lastHealthCardSignature = '';
+        renderHealthSwipeLoading(targetContent);
     }
 
-    function renderMessageCard(titleText, bodyText, modifier = '') {
-        lastHealthCardSignature = '';
-        watchCard.className = `meal-burned-summary-stub-card meal-apple-health-watch-card ${modifier}`.trim();
-        watchCard.innerHTML = `
+    function renderMessageCard(titleText, bodyText, modifier = '', targetContent = content) {
+        if (targetContent === content) lastHealthCardSignature = '';
+        const messageCard = targetContent === content
+            ? watchCard
+            : createElement('div', 'meal-burned-summary-stub-card meal-apple-health-watch-card');
+        messageCard.className = `meal-burned-summary-stub-card meal-apple-health-watch-card ${modifier}`.trim();
+        messageCard.innerHTML = `
             <div class="meal-burned-summary-stub-icon meal-apple-health-watch-icon" aria-hidden="true">
                 <svg xmlns="http://www.w3.org/2000/svg" width="34" height="34" viewBox="0 0 24 24">
                     <path fill="currentColor" d="M7 2.75A2.75 2.75 0 0 1 9.75 0h4.5A2.75 2.75 0 0 1 17 2.75v1.32A3.75 3.75 0 0 1 20.75 7.8v8.4A3.75 3.75 0 0 1 17 19.93v1.32A2.75 2.75 0 0 1 14.25 24h-4.5A2.75 2.75 0 0 1 7 21.25v-1.32a3.75 3.75 0 0 1-3.75-3.73V7.8A3.75 3.75 0 0 1 7 4.07zM8.5 4h7V2.75c0-.69-.56-1.25-1.25-1.25h-4.5c-.69 0-1.25.56-1.25 1.25zm7 16h-7v1.25c0 .69.56 1.25 1.25 1.25h4.5c.69 0 1.25-.56 1.25-1.25zm-8.5-1.57c.08 0 .16 0 .24-.01h9.52c.08.01.16.01.24.01a2.25 2.25 0 0 0 2.25-2.23V7.8A2.25 2.25 0 0 0 17 5.57c-.08 0-.16 0-.24.01H7.24c-.08-.01-.16-.01-.24-.01A2.25 2.25 0 0 0 4.75 7.8v8.4A2.25 2.25 0 0 0 7 18.43"/>
@@ -8881,7 +8957,7 @@ function renderMealBurnedSummaryStubPage() {
             <div class="meal-burned-summary-stub-title-text">${titleText}</div>
             <div class="meal-burned-summary-stub-text">${bodyText}</div>
         `;
-        content.replaceChildren(watchCard);
+        targetContent.replaceChildren(messageCard);
     }
 
     function getManualMetricText(value) {
@@ -9044,13 +9120,19 @@ function renderMealBurnedSummaryStubPage() {
     }
 
     function renderHealthCard(healthDaily, eatenKcal, options = {}) {
-        const editing = options.editing === true;
-        const nextSignature = `${editing ? 'edit' : 'view'}:${buildAppleHealthCardSignature(dateStr, healthDaily, eatenKcal)}`;
-        if (nextSignature && nextSignature === lastHealthCardSignature) return;
-        lastHealthCardSignature = nextSignature;
-
-        latestHealthDaily = healthDaily || latestHealthDaily;
-        latestEatenKcal = Math.round(Number(eatenKcal || 0));
+        const targetContent = options.targetContent instanceof Element
+            ? options.targetContent
+            : content;
+        const isPrimaryCard = targetContent === content;
+        const targetDate = options.targetDate || dateStr;
+        const editing = isPrimaryCard && options.editing === true;
+        const nextSignature = `${editing ? 'edit' : 'view'}:${buildAppleHealthCardSignature(targetDate, healthDaily, eatenKcal)}`;
+        if (isPrimaryCard && nextSignature && nextSignature === lastHealthCardSignature) return;
+        if (isPrimaryCard) {
+            lastHealthCardSignature = nextSignature;
+            latestHealthDaily = healthDaily || latestHealthDaily;
+            latestEatenKcal = Math.round(Number(eatenKcal || 0));
+        }
         if (editing && !manualDraft) manualDraft = buildManualHealthDraft(healthDaily || {});
 
         const manualResting = parseManualHealthMetric(manualDraft?.restingKcal);
@@ -9184,23 +9266,23 @@ function renderMealBurnedSummaryStubPage() {
                 Последнее обновление: <strong>${formatAppleHealthUpdatedAt(healthDaily?.updatedAt)}</strong>
             </div>
         `;
-        content.replaceChildren(wrap);
+        targetContent.replaceChildren(wrap);
 
         if (editing) {
-            const inputs = [...content.querySelectorAll('[data-health-manual-field]')];
+            const inputs = [...targetContent.querySelectorAll('[data-health-manual-field]')];
             inputs.forEach((input) => {
                 input.addEventListener('input', () => {
                     manualDraft = {
-                        restingKcal: content.querySelector('[data-health-manual-field="restingKcal"]')?.value || '',
-                        activeKcal: content.querySelector('[data-health-manual-field="activeKcal"]')?.value || '',
-                        steps: content.querySelector('[data-health-manual-field="steps"]')?.value || ''
+                        restingKcal: targetContent.querySelector('[data-health-manual-field="restingKcal"]')?.value || '',
+                        activeKcal: targetContent.querySelector('[data-health-manual-field="activeKcal"]')?.value || '',
+                        steps: targetContent.querySelector('[data-health-manual-field="steps"]')?.value || ''
                     };
                     updateManualHealthDerivedValues();
                 });
             });
             updateManualHealthDerivedValues();
             if (options.focusFirstField) {
-                const firstInput = content.querySelector('[data-health-manual-field="restingKcal"]');
+                const firstInput = targetContent.querySelector('[data-health-manual-field="restingKcal"]');
                 firstInput?.focus({ preventScroll: false });
                 if (firstInput instanceof HTMLInputElement) {
                     const cursorPosition = firstInput.value.length;
@@ -9263,7 +9345,7 @@ function renderMealBurnedSummaryStubPage() {
             syncBtn.disabled = true;
             renderMessageCard(
                 'Apple Health доступен в личном режиме',
-                'Если вы открыли питание как тренер, синхронизация с Apple Watch недоступна. Переключитесь в свой аккаунт.'
+                'Если вы открыли питание как тренер, синхронизация с Apple Health недоступна. Переключитесь в свой аккаунт.'
             );
             updateNotice(null);
             return;
@@ -9358,7 +9440,7 @@ function renderMealBurnedSummaryStubPage() {
             if (!stableHealthDaily) {
                 renderMessageCard(
                     'Нет данных Apple Health',
-                    'Нажмите «Получить данные Apple Watch» или дождитесь автоматической синхронизации из приложения Команды.'
+                    'Нажмите «Получить данные Apple Health» или дождитесь автоматической синхронизации из приложения Команды.'
                 );
                 return;
             }
@@ -9461,6 +9543,49 @@ function renderMealBurnedSummaryStubPage() {
     let swipeStartedAt = 0;
     let swipeLastX = 0;
     let swipeLastY = 0;
+    let swipeLastMoveAt = 0;
+    let swipeVelocityX = 0;
+    let swipePanAxis = null;
+    let swipeIsDragging = false;
+    let swipeIsAnimating = false;
+
+    const clearHealthSwipeTarget = () => {
+        previousDayPage.classList.remove('is-swipe-target');
+        nextDayPage.classList.remove('is-swipe-target');
+        weekRow.querySelectorAll('.week-day-item.is-swipe-target').forEach((item) => {
+            item.classList.remove('is-swipe-target');
+        });
+    };
+
+    const resetHealthSwipePageTransforms = () => {
+        previousDayPage.style.transform = '';
+        currentDayPage.style.transform = '';
+        nextDayPage.style.transform = '';
+        previousDayPage.style.opacity = '';
+        currentDayPage.style.opacity = '';
+        nextDayPage.style.opacity = '';
+    };
+
+    const setHealthSwipeVisualProgress = (deltaX) => {
+        const width = swipeViewport.offsetWidth || 1;
+        const progress = Math.min(1, Math.abs(deltaX) / width);
+        const targetPage = deltaX < 0 ? nextDayPage : previousDayPage;
+        const targetDate = shiftHealthSummaryDate(dateStr, deltaX < 0 ? 1 : -1);
+        const targetDayButton = weekRow.querySelector(`.week-day-item[data-date="${targetDate}"]`);
+
+        clearHealthSwipeTarget();
+        targetPage.classList.add('is-swipe-target');
+        targetDayButton?.classList.add('is-swipe-target');
+        currentDayPage.style.transform = `scale(${1 - progress * 0.012})`;
+        currentDayPage.style.opacity = String(1 - progress * 0.1);
+        targetPage.style.transform = `scale(${0.982 + progress * 0.018})`;
+        targetPage.style.opacity = String(0.76 + progress * 0.24);
+    };
+
+    const setHealthSwipeTrackOffset = (deltaX) => {
+        swipeTrack.style.transform = `translate3d(calc(-100% + ${deltaX}px), 0, 0)`;
+        setHealthSwipeVisualProgress(deltaX);
+    };
 
     const resetHealthDateSwipe = () => {
         swipePointerId = null;
@@ -9469,10 +9594,60 @@ function renderMealBurnedSummaryStubPage() {
         swipeStartedAt = 0;
         swipeLastX = 0;
         swipeLastY = 0;
+        swipeLastMoveAt = 0;
+        swipeVelocityX = 0;
+        swipePanAxis = null;
+        swipeIsDragging = false;
+    };
+
+    const finishHealthSwipeAnimation = () => {
+        if (swipeAnimationTimer) window.clearTimeout(swipeAnimationTimer);
+        swipeAnimationTimer = 0;
+        swipeViewport.classList.remove('is-dragging', 'is-animating');
+        swipeTrack.style.transition = 'none';
+        swipeTrack.style.transform = 'translate3d(-100%, 0, 0)';
+        clearHealthSwipeTarget();
+        resetHealthSwipePageTransforms();
+        swipeIsAnimating = false;
+        resetHealthDateSwipe();
+    };
+
+    const animateHealthSwipeToCurrent = () => {
+        swipeIsAnimating = true;
+        swipeViewport.classList.remove('is-dragging');
+        swipeViewport.classList.add('is-animating');
+        swipeTrack.style.transition = 'transform 320ms cubic-bezier(0.2, 1.18, 0.32, 1)';
+        swipeTrack.style.transform = 'translate3d(-100%, 0, 0)';
+        currentDayPage.style.transform = '';
+        currentDayPage.style.opacity = '';
+        clearHealthSwipeTarget();
+        resetHealthSwipePageTransforms();
+        swipeAnimationTimer = window.setTimeout(finishHealthSwipeAnimation, 340);
+    };
+
+    const animateHealthSwipeToDate = (dayDelta) => {
+        const targetDate = shiftHealthSummaryDate(dateStr, dayDelta);
+        const destination = dayDelta > 0 ? '-200%' : '0%';
+        swipeIsAnimating = true;
+        swipeViewport.classList.remove('is-dragging');
+        swipeViewport.classList.add('is-animating');
+        swipeTrack.style.transition = 'transform 285ms cubic-bezier(0.18, 0.9, 0.24, 1.08)';
+        swipeTrack.style.transform = `translate3d(${destination}, 0, 0)`;
+        currentDayPage.style.transform = 'scale(0.988)';
+        currentDayPage.style.opacity = '0.9';
+        const targetPage = dayDelta > 0 ? nextDayPage : previousDayPage;
+        targetPage.style.transform = 'scale(1)';
+        targetPage.style.opacity = '1';
+        navigator.vibrate?.(8);
+
+        swipeAnimationTimer = window.setTimeout(() => {
+            switchHealthSummaryDate(targetDate, dayDelta, { animateEntry: false });
+            finishHealthSwipeAnimation();
+        }, 300);
     };
 
     const handleHealthDateSwipeStart = (event) => {
-        if (manualEditMode || manualSaveInFlight) return;
+        if (manualEditMode || manualSaveInFlight || swipeIsAnimating) return;
         if (event.pointerType === 'mouse' && event.button !== 0) return;
         if (event.target.closest('button, a, input, textarea, select, [contenteditable="true"], .meal-monthly-summary-sticky, .meal-apple-health-week-row')) return;
         swipePointerId = event.pointerId;
@@ -9480,35 +9655,83 @@ function renderMealBurnedSummaryStubPage() {
         swipeStartY = event.clientY;
         swipeLastX = event.clientX;
         swipeLastY = event.clientY;
-        swipeStartedAt = Date.now();
+        swipeStartedAt = performance.now();
+        swipeLastMoveAt = swipeStartedAt;
+        swipeVelocityX = 0;
+        swipePanAxis = null;
+        swipeIsDragging = true;
+        swipeTrack.style.transition = 'none';
+        refreshHealthSwipeNeighbors();
+        try {
+            swipeViewport.setPointerCapture(event.pointerId);
+        } catch (_) {}
     };
 
     const handleHealthDateSwipeMove = (event) => {
-        if (event.pointerId !== swipePointerId) return;
+        if (event.pointerId !== swipePointerId || !swipeIsDragging || swipeIsAnimating) return;
+        const now = performance.now();
+        const deltaX = event.clientX - swipeStartX;
+        const deltaY = event.clientY - swipeStartY;
+
+        if (!swipePanAxis) {
+            swipePanAxis = resolveSwipePanAxis(deltaX, deltaY);
+            if (!swipePanAxis) return;
+            if (swipePanAxis === 'y') {
+                finishHealthSwipeAnimation();
+                return;
+            }
+        }
+
+        if (swipePanAxis !== 'x') return;
+        if (event.cancelable) event.preventDefault();
+        const moveElapsed = Math.max(1, now - swipeLastMoveAt);
+        const instantVelocity = (event.clientX - swipeLastX) / moveElapsed;
+        swipeVelocityX = swipeVelocityX * 0.62 + instantVelocity * 0.38;
         swipeLastX = event.clientX;
         swipeLastY = event.clientY;
-        const deltaX = swipeLastX - swipeStartX;
-        const deltaY = swipeLastY - swipeStartY;
-        if (Math.abs(deltaX) > 12 && Math.abs(deltaX) > Math.abs(deltaY) * 1.15) {
-            event.preventDefault();
-        }
+        swipeLastMoveAt = now;
+        swipeViewport.classList.add('is-dragging');
+        setHealthSwipeTrackOffset(deltaX);
     };
 
     const handleHealthDateSwipeEnd = (event) => {
-        if (event.pointerId !== swipePointerId) return;
-        const deltaX = (Number.isFinite(event.clientX) ? event.clientX : swipeLastX) - swipeStartX;
-        const deltaY = (Number.isFinite(event.clientY) ? event.clientY : swipeLastY) - swipeStartY;
-        const elapsed = Date.now() - swipeStartedAt;
-        resetHealthDateSwipe();
-        if (elapsed > 700 || Math.abs(deltaX) < 52 || Math.abs(deltaX) <= Math.abs(deltaY) * 1.2) return;
-        const dayDelta = deltaX < 0 ? 1 : -1;
-        switchHealthSummaryDate(shiftHealthSummaryDate(dateStr, dayDelta), dayDelta);
+        if (event.pointerId !== swipePointerId || swipeIsAnimating) return;
+        const endX = Number.isFinite(event.clientX) ? event.clientX : swipeLastX;
+        const endY = Number.isFinite(event.clientY) ? event.clientY : swipeLastY;
+        const deltaX = endX - swipeStartX;
+        const deltaY = endY - swipeStartY;
+        const elapsed = Math.max(1, performance.now() - swipeStartedAt);
+        const averageVelocity = deltaX / elapsed;
+        const resolvedVelocity = Math.abs(swipeVelocityX) > Math.abs(averageVelocity)
+            ? swipeVelocityX
+            : averageVelocity;
+        const width = swipeViewport.offsetWidth || window.innerWidth || 1;
+        const distanceThreshold = Math.min(82, Math.max(46, width * 0.18));
+        const isHorizontal = swipePanAxis === 'x' && Math.abs(deltaX) > Math.abs(deltaY) * 1.05;
+        const hasDistance = Math.abs(deltaX) >= distanceThreshold;
+        const hasVelocity = Math.abs(resolvedVelocity) >= 0.42 && Math.abs(deltaX) >= 18;
+
+        swipeIsDragging = false;
+        try {
+            swipeViewport.releasePointerCapture(event.pointerId);
+        } catch (_) {}
+
+        if (!isHorizontal || (!hasDistance && !hasVelocity)) {
+            animateHealthSwipeToCurrent();
+            return;
+        }
+
+        animateHealthSwipeToDate(deltaX < 0 ? 1 : -1);
     };
 
-    screen.addEventListener('pointerdown', handleHealthDateSwipeStart);
-    screen.addEventListener('pointermove', handleHealthDateSwipeMove, { passive: false });
-    screen.addEventListener('pointerup', handleHealthDateSwipeEnd);
-    screen.addEventListener('pointercancel', resetHealthDateSwipe);
+    const handleHealthDateSwipeCancel = () => {
+        if (!swipeIsAnimating && swipeIsDragging) animateHealthSwipeToCurrent();
+    };
+
+    swipeViewport.addEventListener('pointerdown', handleHealthDateSwipeStart);
+    swipeViewport.addEventListener('pointermove', handleHealthDateSwipeMove, { passive: false });
+    swipeViewport.addEventListener('pointerup', handleHealthDateSwipeEnd);
+    swipeViewport.addEventListener('pointercancel', handleHealthDateSwipeCancel);
 
     document.addEventListener('visibilitychange', handleVisibilityResume);
     window.addEventListener('focus', handleWindowFocus);
@@ -9519,11 +9742,12 @@ function renderMealBurnedSummaryStubPage() {
         healthRefreshGuard.dispose();
         document.removeEventListener('visibilitychange', handleVisibilityResume);
         window.removeEventListener('focus', handleWindowFocus);
-        screen.removeEventListener('pointerdown', handleHealthDateSwipeStart);
-        screen.removeEventListener('pointermove', handleHealthDateSwipeMove);
-        screen.removeEventListener('pointerup', handleHealthDateSwipeEnd);
-        screen.removeEventListener('pointercancel', resetHealthDateSwipe);
+        swipeViewport.removeEventListener('pointerdown', handleHealthDateSwipeStart);
+        swipeViewport.removeEventListener('pointermove', handleHealthDateSwipeMove);
+        swipeViewport.removeEventListener('pointerup', handleHealthDateSwipeEnd);
+        swipeViewport.removeEventListener('pointercancel', handleHealthDateSwipeCancel);
         if (contentTransitionTimer) window.clearTimeout(contentTransitionTimer);
+        if (swipeAnimationTimer) window.clearTimeout(swipeAnimationTimer);
         cleanupSticky?.();
     };
 
@@ -13489,7 +13713,11 @@ async function renderFoodDetails() {
 
             deleteBtn.onclick = () => {
                 openConfirmModal('Удалить продукт из приема?', async () => {
-                    await removeFoodFromMeal(state.currentMealDetailsId, state.currentMealItemIndex);
+                    const removed = await removeFoodFromMeal(
+                        state.currentMealDetailsId,
+                        state.currentMealItemIndex
+                    );
+                    if (!removed) return;
                     showToast('Продукт удалён');
 
                     closeMealOverlayAndShowMealMain();
@@ -16005,12 +16233,13 @@ export async function generateMealsPdf(cycle, date) {
 async function removeFoodFromMeal(mealId, index){
 
     const cycleRef = getCycleDocRef();
-    if (!cycleRef || !state.selectedDate) return;
+    if (!cycleRef || !state.selectedDate) return false;
 
-    const nextMealsData = normalizeMealsDataForMealUi(state.mealsData || {});
+    const previousMealsData = normalizeMealsDataForMealUi(state.mealsData || {});
+    const nextMealsData = normalizeMealsDataForMealUi(previousMealsData);
     const updated = cloneMealItemsArray(nextMealsData[mealId]);
     const removed = updated[index];
-    if (!removed) return;
+    if (!removed) return false;
 
     updated.splice(index, 1);
     if (updated.length > 0) {
@@ -16020,10 +16249,17 @@ async function removeFoodFromMeal(mealId, index){
     }
 
     applySelectedDateMealsData(nextMealsData);
-    queueMealsDataSave(cycleRef, state.selectedDate, nextMealsData, {
-        delayMs: 320,
-        errorMessage: 'Не удалось удалить продукт из приёма'
-    });
+    try {
+        await queueMealsDataSave(cycleRef, state.selectedDate, nextMealsData, {
+            delayMs: 0,
+            propagateError: true,
+            errorMessage: 'Не удалось удалить продукт. Проверьте свободное место и повторите.'
+        });
+    } catch (error) {
+        applySelectedDateMealsData(previousMealsData);
+        console.warn('[meal-delete] deletion was rolled back:', error);
+        return false;
+    }
 
     if (removed && isMealPhotoItem(removed)) {
         if (String(removed.photoUrl || '').startsWith('local-media://')) {
@@ -16044,6 +16280,7 @@ async function removeFoodFromMeal(mealId, index){
             });
         }
     }
+    return true;
 }
 
 async function updateFoodInMeal(mealId, itemIndex, newAmount) {
@@ -21299,7 +21536,9 @@ function createMealPhotoSwipeItem({ item, index, mealId }) {
     deleteBtn.onclick = (e) => {
         e.stopPropagation();
         openConfirmModal('Удалить фото из приема?', async () => {
-            await removeFoodFromMeal(mealId, index);
+            const removed = await removeFoodFromMeal(mealId, index);
+            if (!removed) return;
+            renderMealsFromData(state.mealsData || {});
         });
     };
     deleteSlot.append(deleteBtn);

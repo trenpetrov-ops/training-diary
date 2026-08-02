@@ -77,7 +77,7 @@ export function saveMealsDataDocument(cycleRef, dateStr, mealsData, options = {}
 }
 
 export function queueMealsDataSave(cycleRef, dateStr, mealsData, options = {}) {
-    if (!cycleRef || !dateStr) return;
+    if (!cycleRef || !dateStr) return Promise.resolve({ skipped: 'missing-target' });
 
     const snapshot = normalizeMealsDataSnapshot(mealsData, options);
     const delayMs = Number.isFinite(options.delayMs) ? Math.max(0, Number(options.delayMs)) : 420;
@@ -86,7 +86,7 @@ export function queueMealsDataSave(cycleRef, dateStr, mealsData, options = {}) {
 
     const mealRef = doc(cycleRef, 'meals', dateStr);
     const hasContent = hasAnyMealField(snapshot) || hasAnyMealNotes(snapshot);
-    void scheduleDurableFirestoreMutation({
+    return scheduleDurableFirestoreMutation({
         key: `firestore:${mealRef.path}`,
         firestore: cycleRef.firestore,
         operation: hasContent ? 'set' : 'delete',
@@ -97,6 +97,8 @@ export function queueMealsDataSave(cycleRef, dateStr, mealsData, options = {}) {
     }).catch((error) => {
         console.error('[meal-save] failed:', error);
         onError?.(error, errorMessage);
+        if (options.propagateError === true) throw error;
+        return { failed: true, error };
     });
 }
 
