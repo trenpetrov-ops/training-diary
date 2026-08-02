@@ -62,8 +62,11 @@ if (javaHome) {
 }
 
 let exitCode = 0;
+let failedStage = '';
 try {
+  console.log('[e2e] Building the isolated emulator web app...');
   exitCode = runWebBuild(e2eEnv);
+  if (exitCode !== 0) failedStage = 'E2E web build';
   if (exitCode === 0) {
     const playwrightCommand = [
       quoteCommandArgument(process.execPath),
@@ -73,6 +76,7 @@ try {
       'playwright.e2e.config.mjs',
       ...forwardedPlaywrightArgs.map(quoteCommandArgument)
     ].join(' ');
+    console.log('[e2e] Running Playwright scenarios against Firebase emulators...');
     exitCode = run(process.execPath, [
       firebaseCli,
       'emulators:exec',
@@ -82,14 +86,28 @@ try {
       'auth,firestore,storage,functions,hosting',
       playwrightCommand
     ], { env: e2eEnv });
+    if (exitCode !== 0) failedStage = 'Playwright/Firebase emulator scenarios';
   }
 } finally {
+  console.log('[e2e] Restoring production web assets after the isolated test build...');
   const restoreCode = runWebBuild({
     ...process.env,
     VITE_TD_E2E: '0',
     TD_E2E_MODE: '0'
   });
-  if (exitCode === 0 && restoreCode !== 0) exitCode = restoreCode;
+  if (exitCode === 0 && restoreCode !== 0) {
+    exitCode = restoreCode;
+    failedStage = 'production web asset restore';
+  }
+}
+
+if (exitCode !== 0) {
+  console.error(
+    `[e2e] FAILED: ${failedStage || 'unknown stage'} returned exit code ${exitCode}. `
+    + 'The successful Vite output immediately above only restored production assets.'
+  );
+} else {
+  console.log('[e2e] PASSED: all scenarios completed and production assets were restored.');
 }
 
 process.exit(exitCode);

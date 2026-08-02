@@ -1,6 +1,6 @@
 import { expect } from '@playwright/test';
 import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
-import { doc, setDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
 
 export const E2E_PROJECT_ID = 'demo-training-diary-e2e';
 export const E2E_PASSWORD = 'Test-pass-2026!';
@@ -209,6 +209,23 @@ export async function provisionE2eAccount(testInfo, options = {}) {
                 photos: []
             })
         ]);
+
+        const requiredSeedPaths = [
+            userPath(account.uid, `cycles/${cycleId}`),
+            userPath(account.uid, `cycles/${cycleId}/programs/${programId}`),
+            userPath(account.uid, `cycles/${cycleId}/programs/${secondProgramId}`),
+            userPath(account.uid, 'journal/planned-main'),
+            userPath(account.uid, 'journal/planned-second'),
+            userPath(account.uid, `cycles/${cycleId}/reports/report-main`),
+            userPath(account.uid, `cycles/${cycleId}/reports/report-second`)
+        ];
+        const seededSnapshots = await Promise.all(
+            requiredSeedPaths.map((path) => getDoc(doc(firestore, path)))
+        );
+        const missingPaths = requiredSeedPaths.filter((_, index) => !seededSnapshots[index].exists());
+        if (missingPaths.length > 0) {
+            throw new Error(`E2E seed verification failed: ${missingPaths.join(', ')}`);
+        }
     });
 
     return {
