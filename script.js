@@ -983,6 +983,8 @@ let exclusiveSessionValidationPromise = null;
 let exclusiveSessionValidationRetryTimer = 0;
 let exclusiveSessionSignOutPromise = null;
 let exclusiveSessionReauthPromise = null;
+let exclusiveSessionReauthEventUid = '';
+let exclusiveSessionReauthEventTimer = 0;
 let exclusiveSessionWasOnline = getNetworkStatusSnapshot().online !== false;
 let exclusiveSessionWriteLockState = null;
 let exclusiveSessionReadOnlyOverlay = null;
@@ -3074,6 +3076,10 @@ async function performExplicitSignOut(successMessage = 'Вы вышли из с�
 }
 
 beforeAuthStateChanged(auth, async (user) => {
+    if (user?.uid && exclusiveSessionReauthEventUid === user.uid) {
+        return;
+    }
+
     const pendingAttempt = pendingExclusiveSessionLoginAttempt;
     if (!user || !pendingAttempt || pendingAttempt.mode !== 'email-password-login') {
         return;
@@ -3107,6 +3113,26 @@ function clearExclusiveSessionRuntime() {
     exclusiveSessionClaimFingerprint = '';
     exclusiveSessionInFlightFingerprint = '';
     exclusiveSessionReauthPromise = null;
+    clearExclusiveSessionReauthEventMarker();
+}
+
+function clearExclusiveSessionReauthEventMarker(uid = '') {
+    if (uid && exclusiveSessionReauthEventUid !== uid) return;
+    if (exclusiveSessionReauthEventTimer) {
+        window.clearTimeout(exclusiveSessionReauthEventTimer);
+        exclusiveSessionReauthEventTimer = 0;
+    }
+    exclusiveSessionReauthEventUid = '';
+}
+
+function markExclusiveSessionReauthEvent(uid) {
+    clearExclusiveSessionReauthEventMarker();
+    exclusiveSessionReauthEventUid = String(uid || '').trim();
+    if (!exclusiveSessionReauthEventUid) return;
+    const markedUid = exclusiveSessionReauthEventUid;
+    exclusiveSessionReauthEventTimer = window.setTimeout(() => {
+        clearExclusiveSessionReauthEventMarker(markedUid);
+    }, 10_000);
 }
 
 function teardownExclusiveSessionListener() {
@@ -3146,6 +3172,8 @@ async function reauthenticateExclusiveSessionWithCustomToken(customToken) {
         return exclusiveSessionReauthPromise;
     }
 
+    const reauthUid = String(auth.currentUser?.uid || '').trim();
+    markExclusiveSessionReauthEvent(reauthUid);
     exclusiveSessionReauthPromise = (async () => {
         exclusiveSessionMeta = null;
         exclusiveSessionClaimPromise = null;
@@ -3156,6 +3184,9 @@ async function reauthenticateExclusiveSessionWithCustomToken(customToken) {
 
     try {
         return await exclusiveSessionReauthPromise;
+    } catch (error) {
+        clearExclusiveSessionReauthEventMarker(reauthUid);
+        throw error;
     } finally {
         if (exclusiveSessionReauthPromise) {
             exclusiveSessionReauthPromise = null;
@@ -19144,9 +19175,17 @@ onAuthStateChanged(auth, async (user) => {
         return;
     }
 
-    if (user && exclusiveSessionReauthPromise && userId === user.uid) {
+    if (
+        user
+        && userId === user.uid
+        && (
+            exclusiveSessionReauthEventUid === user.uid
+            || exclusiveSessionReauthPromise
+        )
+    ) {
         // A custom-token refresh emits a second auth event for the same user.
         // The original bootstrap owns this transition and resumes Firestore.
+        clearExclusiveSessionReauthEventMarker(user.uid);
         markStartup('auth-session-token-refresh-skipped', {
             runId: bootstrapRunId,
             uid: user.uid
