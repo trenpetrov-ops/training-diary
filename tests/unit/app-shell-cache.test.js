@@ -138,4 +138,25 @@ describe('app shell cache', () => {
             cycleId: 'own-cycle'
         })).toBe(false);
     });
+
+    it('keeps the cycle catalog current while invalidating data from the previous selected cycle', () => {
+        const catalogContext = {
+            dynamicGeneration: 4,
+            cycleGeneration: 9,
+            ownerUid: 'user-1',
+            mode: 'own',
+            clientId: ''
+        };
+        const previousCycleContext = {
+            ...catalogContext,
+            cycleId: 'cycle-1'
+        };
+        const currentContext = {
+            ...catalogContext,
+            cycleId: 'cycle-2'
+        };
+
+        expect(isAppDataListenerContextCurrent(catalogContext, currentContext)).toBe(true);
+        expect(isAppDataListenerContextCurrent(previousCycleContext, currentContext)).toBe(false);
+    });
 });

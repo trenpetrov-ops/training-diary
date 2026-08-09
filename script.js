@@ -865,17 +865,25 @@ markStartup('firebase-init-start');
 const app = initializeApp(firebaseConfig);
 
 const db = (() => {
-    try {
-        return initializeFirestore(app, {
+    const firestoreOptions = TD_E2E_MODE
+        ? {
+            localCache: memoryLocalCache(),
+            // WebKit can leave emulator streaming Listen requests pending indefinitely.
+            experimentalForceLongPolling: true
+        }
+        : {
             localCache: persistentLocalCache({
                 cacheSizeBytes: FIRESTORE_PERSISTENT_CACHE_BYTES,
                 tabManager: persistentMultipleTabManager()
             })
-        });
+        };
+    try {
+        return initializeFirestore(app, firestoreOptions);
     } catch (error) {
         console.warn('[firestore] Falling back to memory cache:', error);
         return initializeFirestore(app, {
-            localCache: memoryLocalCache()
+            localCache: memoryLocalCache(),
+            ...(TD_E2E_MODE ? { experimentalForceLongPolling: true } : {})
         });
     }
 })();
@@ -16465,37 +16473,45 @@ function attachCycleDataListeners(
     cyclesClientBuffer = [];
     hydrateCyclesFromShellCache();
     const listenerCycleId = String(state.selectedCycleId || '');
-    const cycleListenerContext = {
+    const cycleCatalogListenerContext = {
         dynamicGeneration: currentDynamicListenerGeneration,
         cycleGeneration: currentCycleDataListenerGeneration,
         ownerUid: listenerOwnerUid,
         mode: listenerMode,
-        clientId: listenerClientId,
+        clientId: listenerClientId
+    };
+    const selectedCycleListenerContext = {
+        ...cycleCatalogListenerContext,
         cycleId: listenerCycleId
     };
-    const isCurrentCycleDataListener = () => isAppDataListenerContextCurrent(
-        cycleListenerContext,
-        {
+    const getCurrentCycleListenerContext = () => ({
             dynamicGeneration: dynamicListenerGeneration,
             cycleGeneration: cycleDataListenerGeneration,
             ownerUid: userId,
             mode: state.currentMode,
             clientId: state.selectedClientId,
             cycleId: state.selectedCycleId
-        }
+    });
+    const isCurrentCycleCatalogListener = () => isAppDataListenerContextCurrent(
+        cycleCatalogListenerContext,
+        getCurrentCycleListenerContext()
     );
-    if (!isCurrentCycleDataListener()) return;
+    const isCurrentSelectedCycleListener = () => isAppDataListenerContextCurrent(
+        selectedCycleListenerContext,
+        getCurrentCycleListenerContext()
+    );
+    if (!isCurrentCycleCatalogListener()) return;
     state.isCyclesLoading = true;
 
     const handleCyclesListenerError = (label, error) => {
-        if (!isCurrentCycleDataListener()) return;
+        if (!isCurrentCycleCatalogListener()) return;
         state.isCyclesLoading = false;
         console.warn(`[cycles] ${label} listener failed:`, error);
         if (state.currentPage === 'programs') render();
     };
 
     const mergeCyclesAndMaybeRender = () => {
-        if (!isCurrentCycleDataListener()) return;
+        if (!isCurrentCycleCatalogListener()) return;
         const cyclesChanged = mergeCyclesTrainerClientBuffers();
         if (cyclesChanged && ['programs', 'programsInCycle', 'programDetails', 'journal', 'meal', 'reports', 'supplements'].includes(state.currentPage)) {
             render();
@@ -16505,7 +16521,7 @@ function attachCycleDataListeners(
     if (state.currentMode === 'own') {
         const ref = collection(db, `artifacts/${appId}/users/${userId}/cycles`);
         cyclesUnsubscribeTrainer = onSnapshot(ref, { includeMetadataChanges: true }, (snapshot) => {
-            if (!isCurrentCycleDataListener()) return;
+            if (!isCurrentCycleCatalogListener()) return;
             const nextCycles = reconcileAppShellSnapshotItems(
                 state.cycles,
                 snapshot.docs.map((d) => ({ id: d.id, ...d.data() })),
@@ -16537,7 +16553,7 @@ function attachCycleDataListeners(
             let clientCyclesSnapReceived = false;
 
             const mergeLinkedTrainerCyclesAndMaybeRender = () => {
-                if (!isCurrentCycleDataListener()) return;
+                if (!isCurrentCycleCatalogListener()) return;
                 const cyclesChanged = mergeCyclesTrainerClientBuffers();
                 if (
                     cyclesChanged
@@ -16551,14 +16567,14 @@ function attachCycleDataListeners(
             };
 
             const tryMergeLinkedTrainerCycles = () => {
-                if (!isCurrentCycleDataListener()) return;
+                if (!isCurrentCycleCatalogListener()) return;
                 if (!linkedAccessSnapReceived || !clientCyclesSnapReceived) return;
                 mergeLinkedTrainerCyclesAndMaybeRender();
             };
 
             const linkedAccessRef = getLinkedTrainerDocRef(linkedUid, userId);
             linkedTrainerAccessUnsubscribe = onSnapshot(linkedAccessRef, { includeMetadataChanges: true }, (snapshot) => {
-                if (!isCurrentCycleDataListener()) return;
+                if (!isCurrentCycleCatalogListener()) return;
                 if (
                     !snapshot.exists()
                     && snapshot.metadata?.fromCache
@@ -16579,7 +16595,7 @@ function attachCycleDataListeners(
 
             const clientCanonRef = collection(db, `artifacts/${appId}/users/${linkedUid}/cycles`);
             cyclesUnsubscribeClient = onSnapshot(clientCanonRef, { includeMetadataChanges: true }, (snapshot) => {
-                if (!isCurrentCycleDataListener()) return;
+                if (!isCurrentCycleCatalogListener()) return;
                 const nextCycles = reconcileAppShellSnapshotItems(
                     state.cycles,
                     snapshot.docs.map((d) => ({ id: d.id, ...d.data() })),
@@ -16598,7 +16614,7 @@ function attachCycleDataListeners(
                 `artifacts/${appId}/users/${userId}/clients/${state.selectedClientId}/cycles`
             );
             cyclesUnsubscribeTrainer = onSnapshot(trainerCardRef, { includeMetadataChanges: true }, (snapshot) => {
-                if (!isCurrentCycleDataListener()) return;
+                if (!isCurrentCycleCatalogListener()) return;
                 const nextCycles = reconcileAppShellSnapshotItems(
                     state.cycles,
                     snapshot.docs.map((d) => ({ id: d.id, ...d.data() })),
@@ -16630,7 +16646,7 @@ function attachCycleDataListeners(
     if (programsRef && state.selectedCycleId) {
         state.isProgramsLoading = true;
         programsUnsubscribe = onSnapshot(programsRef, { includeMetadataChanges: true }, (snapshot) => {
-            if (!isCurrentCycleDataListener()) return;
+            if (!isCurrentSelectedCycleListener()) return;
             const previousRenderSignature = getProgramsRenderSignature(state.programs);
             const nextPrograms = mergePendingProgramExercises(
                 reconcileAppShellSnapshotItems(
@@ -16663,7 +16679,7 @@ function attachCycleDataListeners(
     const journalRef = getUserJournalCollection();
     if (journalRef) {
         journalUnsubscribe = onSnapshot(journalRef, (snapshot) => {
-            if (!isCurrentCycleDataListener()) return;
+            if (!isCurrentCycleCatalogListener()) return;
             state.journal = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
             const selectedCycle = state.cycles?.find((cycle) => cycle.id === state.selectedCycleId);
             if (selectedCycle) {
@@ -16710,7 +16726,7 @@ function attachCycleDataListeners(
             void loadSupplementPageModule()
                 .then((module) => {
                     if (
-                        !isCurrentCycleDataListener()
+                        !isCurrentSelectedCycleListener()
                         ||
                         currentSupplementListenerGeneration !== supplementListenerGeneration
                         || listenerCycleId !== state.selectedCycleId
@@ -16722,7 +16738,7 @@ function attachCycleDataListeners(
                         sanitizeSupplementPlan
                     } = module;
                     const isCurrentSupplementListener = () => (
-                        isCurrentCycleDataListener()
+                        isCurrentSelectedCycleListener()
                         && currentSupplementListenerGeneration === supplementListenerGeneration
                         && listenerCycleId === state.selectedCycleId
                     );
@@ -16869,7 +16885,7 @@ function attachCycleDataListeners(
                 .catch((error) => {
                     console.error('[supplements] listener module failed:', error);
                     if (
-                        isCurrentCycleDataListener()
+                        isCurrentSelectedCycleListener()
                         && currentSupplementListenerGeneration === supplementListenerGeneration
                         && listenerCycleId === state.selectedCycleId
                     ) {
@@ -16885,7 +16901,7 @@ function attachCycleDataListeners(
         const reportsRef = getReportsCollection();
         if (reportsRef) {
             reportsUnsubscribe = onSnapshot(reportsRef, (snapshot) => {
-                if (!isCurrentCycleDataListener()) return;
+                if (!isCurrentSelectedCycleListener()) return;
                 const nextReports = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
                 const reportsChanged = JSON.stringify(state.reports || []) !== JSON.stringify(nextReports);
                 state.reports = nextReports;
@@ -16906,7 +16922,7 @@ function attachCycleDataListeners(
         }
     }
 
-    if (isCurrentCycleDataListener()) {
+    if (isCurrentCycleCatalogListener()) {
         cyclesLinkKey = computeCyclesLinkKey();
     }
 }
