@@ -40,6 +40,7 @@ const STORE_NAME = 'mutations';
 const timers = new Map();
 const reconciliationTimers = new Map();
 const inFlightMutations = new Map();
+const mutationScheduleChains = new Map();
 const errorHandlers = new Map();
 const queueListeners = new Set();
 let dbPromise = null;
@@ -978,7 +979,7 @@ function buildMutationKey(ownerUid, logicalKey, context) {
     return `${ownerUid}::session:${buildSessionQueueScope(context)}::${logicalKey}`;
 }
 
-export async function scheduleDurableFirestoreMutation(options = {}) {
+async function scheduleDurableFirestoreMutationInternal(options = {}) {
     const path = String(options.path || '').trim();
     const logicalKey = String(options.key || path).trim();
     if (!path || !logicalKey) throw new Error('durable_mutation_path_missing');
@@ -1066,6 +1067,31 @@ export async function scheduleDurableFirestoreMutation(options = {}) {
         armMutation(key, options.delayMs);
     }
     return { persisted: true, key, revision: record.revision };
+}
+
+export function scheduleDurableFirestoreMutation(options = {}) {
+    const path = String(options.path || '').trim();
+    const logicalKey = String(options.key || path).trim();
+    if (!path || !logicalKey) {
+        return Promise.reject(new Error('durable_mutation_path_missing'));
+    }
+
+    activeFirestore = options.firestore || activeFirestore;
+    const ownerUid = resolveMutationOwnerUid(options, path);
+    const sessionContext = getSessionWriteRecordContext(ownerUid);
+    const key = buildMutationKey(ownerUid, logicalKey, sessionContext);
+    const previousSchedule = mutationScheduleChains.get(key) || Promise.resolve();
+    const operation = previousSchedule
+        .catch(() => false)
+        .then(() => scheduleDurableFirestoreMutationInternal(options));
+    const trackedOperation = operation.finally(() => {
+        if (mutationScheduleChains.get(key) === trackedOperation) {
+            mutationScheduleChains.delete(key);
+        }
+    });
+
+    mutationScheduleChains.set(key, trackedOperation);
+    return trackedOperation;
 }
 
 export async function scheduleDurableFirestoreBatch(options = {}) {

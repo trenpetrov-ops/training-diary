@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     getAppShellCacheKey,
+    isAppDataListenerContextCurrent,
     readAppShellSnapshot,
+    reconcileAppShellSnapshotItems,
+    reconcileTrainerClientsSnapshot,
     writeAppShellSnapshot
 } from '../../offline/app-shell-cache.js';
 
@@ -54,5 +57,85 @@ describe('app shell cache', () => {
         };
 
         expect(writeAppShellSnapshot('profile', 'user-1', '', { firstName: 'Иван' }, { storage })).toBe(false);
+    });
+
+    it('does not remove an open item because of an incomplete cache snapshot', () => {
+        const current = [
+            { id: 'cycle-1', name: 'First' },
+            { id: 'cycle-2', name: 'Open cycle' }
+        ];
+
+        expect(reconcileAppShellSnapshotItems(
+            current,
+            [{ id: 'cycle-1', name: 'First' }],
+            { fromCache: true, hasPendingWrites: false }
+        )).toEqual(current);
+    });
+
+    it('accepts removals confirmed by the server or a local pending write', () => {
+        const current = [{ id: 'cycle-1' }, { id: 'cycle-2' }];
+        const next = [{ id: 'cycle-1' }];
+
+        expect(reconcileAppShellSnapshotItems(
+            current,
+            next,
+            { fromCache: false, hasPendingWrites: false }
+        )).toEqual(next);
+        expect(reconcileAppShellSnapshotItems(
+            current,
+            next,
+            { fromCache: true, hasPendingWrites: true }
+        )).toEqual(next);
+    });
+
+    it('keeps the active selected client link during a stale cache refresh', () => {
+        const current = [{
+            id: 'client-1',
+            name: 'Client',
+            linkedUserUid: 'linked-user',
+            linkStatus: 'active'
+        }];
+        const cached = [{
+            id: 'client-1',
+            name: 'Client',
+            linkedUserUid: 'linked-user',
+            linkStatus: 'pending'
+        }];
+
+        expect(reconcileTrainerClientsSnapshot(
+            current,
+            cached,
+            'client-1',
+            { fromCache: true, hasPendingWrites: false }
+        )[0]).toMatchObject({
+            linkedUserUid: 'linked-user',
+            linkStatus: 'active'
+        });
+        expect(reconcileTrainerClientsSnapshot(
+            current,
+            cached,
+            'client-1',
+            { fromCache: false, hasPendingWrites: false }
+        )[0]).toMatchObject({ linkStatus: 'pending' });
+    });
+
+    it('rejects a delayed trainer callback after switching to own mode', () => {
+        const trainerContext = {
+            dynamicGeneration: 7,
+            cycleGeneration: 11,
+            ownerUid: 'trainer-1',
+            mode: 'personal',
+            clientId: 'client-1',
+            cycleId: 'client-cycle'
+        };
+
+        expect(isAppDataListenerContextCurrent(trainerContext, trainerContext)).toBe(true);
+        expect(isAppDataListenerContextCurrent(trainerContext, {
+            ...trainerContext,
+            dynamicGeneration: 8,
+            mode: 'own',
+            clientId: '',
+            cycleId: 'own-cycle'
+        })).toBe(false);
     });
 });

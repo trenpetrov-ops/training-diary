@@ -103,7 +103,7 @@ import {
     setMealIndexedCacheRecord
 } from '../offline/meal-indexed-cache.js';
 import { listPendingDurableFirestoreMutations } from '../offline/durable-mutation-queue.js';
-import { waitForSessionWriteAccess } from '../offline/session-write-gate.js';
+import { canQueueSessionBoundLocalMutation } from '../offline/session-write-gate.js';
 import {
     buildMealBarcodeSummaryMarkup,
     getGlobalBarcodeCatalogId,
@@ -2854,7 +2854,13 @@ async function syncSharedFoodToGlobalCatalogIfNeeded(foodId, patch) {
 function canAppendItemToSelectedMeal() {
     try {
         const guard = window.__TRAINING_DIARY_WRITE_GUARD__?.();
-        if (!guard?.blocked || guard.reason === 'offline-held') return true;
+        if (
+            !guard?.blocked
+            || guard.reason === 'offline-held'
+            || canQueueSessionBoundLocalMutation(getCurrentAuthUid())
+        ) {
+            return true;
+        }
         showToast(
             guard.message
             || 'Проверяем активную сессию. Попробуйте ещё раз через несколько секунд.'
@@ -2866,19 +2872,8 @@ function canAppendItemToSelectedMeal() {
 }
 
 async function waitForMealWriteAccess() {
-    let guard = null;
-    try {
-        guard = window.__TRAINING_DIARY_WRITE_GUARD__?.() || null;
-    } catch (_) {}
-
-    if (!guard?.blocked || guard.reason === 'offline-held') return true;
-    if (guard.reason === 'checking' || guard.reason === 'session-check') {
-        const allowed = await waitForSessionWriteAccess(getCurrentAuthUid(), {
-            timeoutMs: 8000
-        });
-        if (allowed) return true;
-    }
-
+    // Never keep a button handler alive until a remote session check finishes:
+    // otherwise the product can be added seconds later on another screen.
     return canAppendItemToSelectedMeal();
 }
 
@@ -7161,7 +7156,8 @@ function restoreMealBaseTopBarWithoutBorderFlash() {
 
 /** Закрыть оверлей и показать базовый top-bar. */
 function closeMealOverlayAndShowMealMain() {
-    state.mealView = null;
+    state.mealView = 'main';
+    state.mealBarcodeScannerOpen = false;
     clearMealBottomNavOverlayMode();
 
     const visible = mealOverlayStack.length
@@ -8677,8 +8673,31 @@ function renderMealBurnedSummaryStubPage() {
     let healthWeekLoadToken = 0;
     let contentTransitionTimer = 0;
     let swipeAnimationTimer = 0;
+    let swipeHeightFrame = 0;
+    let swipeWeekSettleFrame = 0;
     const prefetchedDayDetails = new Map();
     const healthRefreshGuard = createAppleHealthRefreshGuard();
+    const healthSwipeResizeObserver = typeof ResizeObserver === 'function'
+        ? new ResizeObserver(() => scheduleHealthSwipeViewportHeightSync())
+        : null;
+
+    function syncHealthSwipeViewportHeight() {
+        swipeHeightFrame = 0;
+        if (!swipeViewport.isConnected) return;
+        const nextHeight = Math.ceil(currentDayBody.scrollHeight || currentDayBody.offsetHeight || 0);
+        if (nextHeight <= 0) return;
+        const currentHeight = Number.parseFloat(swipeViewport.style.height || '0');
+        if (!Number.isFinite(currentHeight) || Math.abs(currentHeight - nextHeight) > 0.5) {
+            swipeViewport.style.height = `${nextHeight}px`;
+        }
+    }
+
+    function scheduleHealthSwipeViewportHeightSync() {
+        if (swipeHeightFrame) cancelAnimationFrame(swipeHeightFrame);
+        swipeHeightFrame = requestAnimationFrame(syncHealthSwipeViewportHeight);
+    }
+
+    healthSwipeResizeObserver?.observe(currentDayBody);
 
     if (!isAppleShortcutsLaunchSupported()) {
         iosHint.style.display = '';
@@ -8932,6 +8951,7 @@ function renderMealBurnedSummaryStubPage() {
         } else {
             renderLoading();
         }
+        scheduleHealthSwipeViewportHeightSync();
         if (options.animateEntry !== false) animateHealthContentEntry(direction);
         void loadDailyHealth();
         prefetchAdjacentHealthSummaryDays();
@@ -9267,6 +9287,7 @@ function renderMealBurnedSummaryStubPage() {
             </div>
         `;
         targetContent.replaceChildren(wrap);
+        if (isPrimaryCard) scheduleHealthSwipeViewportHeightSync();
 
         if (editing) {
             const inputs = [...targetContent.querySelectorAll('[data-health-manual-field]')];
@@ -9608,6 +9629,16 @@ function renderMealBurnedSummaryStubPage() {
         swipeTrack.style.transform = 'translate3d(-100%, 0, 0)';
         clearHealthSwipeTarget();
         resetHealthSwipePageTransforms();
+        weekRow.classList.add('is-swipe-settling');
+        void weekRow.offsetWidth;
+        if (swipeWeekSettleFrame) cancelAnimationFrame(swipeWeekSettleFrame);
+        swipeWeekSettleFrame = requestAnimationFrame(() => {
+            swipeWeekSettleFrame = requestAnimationFrame(() => {
+                swipeWeekSettleFrame = 0;
+                weekRow.classList.remove('is-swipe-settling');
+            });
+        });
+        scheduleHealthSwipeViewportHeightSync();
         swipeIsAnimating = false;
         resetHealthDateSwipe();
     };
@@ -9748,10 +9779,14 @@ function renderMealBurnedSummaryStubPage() {
         swipeViewport.removeEventListener('pointercancel', handleHealthDateSwipeCancel);
         if (contentTransitionTimer) window.clearTimeout(contentTransitionTimer);
         if (swipeAnimationTimer) window.clearTimeout(swipeAnimationTimer);
+        if (swipeHeightFrame) cancelAnimationFrame(swipeHeightFrame);
+        if (swipeWeekSettleFrame) cancelAnimationFrame(swipeWeekSettleFrame);
+        healthSwipeResizeObserver?.disconnect();
         cleanupSticky?.();
     };
 
     openMealOverlay(screen);
+    scheduleHealthSwipeViewportHeightSync();
     renderHealthWeekRow();
     void loadDailyHealth();
     prefetchAdjacentHealthSummaryDays();

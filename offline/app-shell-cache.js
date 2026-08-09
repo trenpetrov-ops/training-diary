@@ -67,6 +67,88 @@ export function writeAppShellSnapshot(kind, ownerUid, scope = '', value, options
     }
 }
 
+export function isTransientAppShellSnapshot(metadata = {}) {
+    return metadata?.fromCache === true && metadata?.hasPendingWrites !== true;
+}
+
+export function isAppDataListenerContextCurrent(expected = {}, current = {}) {
+    const numericKeys = ['dynamicGeneration', 'cycleGeneration'];
+    for (const key of numericKeys) {
+        if (expected[key] == null) continue;
+        if (Number(expected[key]) !== Number(current[key])) return false;
+    }
+
+    const textKeys = ['ownerUid', 'mode', 'clientId', 'cycleId'];
+    for (const key of textKeys) {
+        if (!Object.prototype.hasOwnProperty.call(expected, key)) continue;
+        if (String(expected[key] || '') !== String(current[key] || '')) return false;
+    }
+
+    return true;
+}
+
+export function reconcileAppShellSnapshotItems(currentItems, nextItems, metadata = {}, options = {}) {
+    const current = Array.isArray(currentItems) ? currentItems : [];
+    const next = Array.isArray(nextItems) ? nextItems : [];
+    if (!isTransientAppShellSnapshot(metadata) || current.length === 0) {
+        return next.map((item) => ({ ...item }));
+    }
+
+    const key = String(options.key || 'id');
+    const currentById = new Map(
+        current
+            .filter((item) => item?.[key] != null)
+            .map((item) => [String(item[key]), item])
+    );
+    const seen = new Set();
+    const reconciled = next.map((item) => {
+        const id = item?.[key] == null ? '' : String(item[key]);
+        if (!id) return { ...item };
+        seen.add(id);
+        const previous = currentById.get(id);
+        return previous ? { ...previous, ...item } : { ...item };
+    });
+
+    // An iOS resume can briefly expose an incomplete disk-cache query.
+    // Keep missing in-memory items until a local mutation or server snapshot confirms removal.
+    current.forEach((item) => {
+        const id = item?.[key] == null ? '' : String(item[key]);
+        if (!id || seen.has(id)) return;
+        reconciled.push({ ...item });
+    });
+
+    return reconciled;
+}
+
+export function reconcileTrainerClientsSnapshot(
+    currentClients,
+    nextClients,
+    selectedClientId,
+    metadata = {}
+) {
+    const reconciled = reconcileAppShellSnapshotItems(currentClients, nextClients, metadata);
+    if (!isTransientAppShellSnapshot(metadata)) return reconciled;
+
+    const selectedId = String(selectedClientId || '').trim();
+    if (!selectedId) return reconciled;
+    const previous = (Array.isArray(currentClients) ? currentClients : [])
+        .find((client) => String(client?.id || '') === selectedId);
+    if (!previous?.linkedUserUid || previous.linkStatus !== 'active') return reconciled;
+
+    const selectedIndex = reconciled.findIndex((client) => String(client?.id || '') === selectedId);
+    if (selectedIndex < 0) {
+        reconciled.push({ ...previous });
+        return reconciled;
+    }
+
+    reconciled[selectedIndex] = {
+        ...reconciled[selectedIndex],
+        linkedUserUid: previous.linkedUserUid,
+        linkStatus: 'active'
+    };
+    return reconciled;
+}
+
 export function removeAppShellSnapshot(kind, ownerUid, scope = '', options = {}) {
     const storage = getStorage(options.storage);
     const key = getAppShellCacheKey(kind, ownerUid, scope);

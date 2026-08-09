@@ -356,6 +356,10 @@ import {
 } from "firebase/storage";
 import { initNetworkMonitoring, getNetworkStatusSnapshot, subscribeNetworkStatus, isNetworkOffline } from './offline/network-status.js';
 import {
+    isAppDataListenerContextCurrent,
+    isTransientAppShellSnapshot,
+    reconcileAppShellSnapshotItems,
+    reconcileTrainerClientsSnapshot,
     readAppShellSnapshot,
     writeAppShellSnapshot
 } from './offline/app-shell-cache.js';
@@ -395,6 +399,7 @@ import {
     updatePendingMediaTargetState
 } from './offline/pending-media-queue.js';
 import {
+    cloneProgramExercisesSnapshot,
     createProgram,
     deleteProgram,
     queueProgramExercisesSave as queueProgramExercisesSaveViaRepository,
@@ -967,6 +972,8 @@ let codeLookupTimestamps = [];
 let supplementsUnsubscribe = () => {};
 let reportsUnsubscribe = () => {};
 let supplementListenerGeneration = 0;
+let dynamicListenerGeneration = 0;
+let cycleDataListenerGeneration = 0;
 let networkMonitoringCleanup = () => {};
 let syncStatusUnsubscribe = () => {};
 let networkStatusUnsubscribe = () => {};
@@ -1113,8 +1120,77 @@ let state = {
 };
 window.state = state;
 
+const pendingProgramExercisesById = new Map();
+
+function getProgramExercisesSignature(exercises) {
+    return JSON.stringify(Array.isArray(exercises) ? exercises : []);
+}
+
+function mergePendingProgramExercises(nextPrograms) {
+    const incomingPrograms = Array.isArray(nextPrograms) ? nextPrograms : [];
+    return incomingPrograms.map((program) => {
+        const pending = pendingProgramExercisesById.get(program.id);
+        if (!pending) return program;
+
+        if (getProgramExercisesSignature(program.exercises) === pending.signature) {
+            pendingProgramExercisesById.delete(program.id);
+            return program;
+        }
+
+        return {
+            ...program,
+            exercises: cloneProgramExercisesSnapshot(pending.exercises)
+        };
+    });
+}
+
+function getProgramsRenderSignature(programs) {
+    return JSON.stringify(Array.isArray(programs) ? programs : [], (key, value) => (
+        String(key).startsWith('__td') ? undefined : value
+    ));
+}
+
+function reconcileProgramStateObjects(currentPrograms, nextPrograms) {
+    const currentById = new Map(
+        (Array.isArray(currentPrograms) ? currentPrograms : [])
+            .map((program) => [String(program?.id || ''), program])
+    );
+
+    return (Array.isArray(nextPrograms) ? nextPrograms : []).map((nextProgram) => {
+        const currentProgram = currentById.get(String(nextProgram?.id || ''));
+        if (!currentProgram) return nextProgram;
+
+        const currentExercisesById = new Map(
+            (Array.isArray(currentProgram.exercises) ? currentProgram.exercises : [])
+                .map((exercise) => [String(exercise?.id || ''), exercise])
+        );
+        const reconciledExercises = (Array.isArray(nextProgram.exercises) ? nextProgram.exercises : [])
+            .map((nextExercise) => {
+                const currentExercise = currentExercisesById.get(String(nextExercise?.id || ''));
+                if (!currentExercise) return nextExercise;
+                Object.keys(currentExercise).forEach((key) => {
+                    if (!Object.prototype.hasOwnProperty.call(nextExercise, key)) delete currentExercise[key];
+                });
+                Object.assign(currentExercise, nextExercise);
+                return currentExercise;
+            });
+
+        Object.keys(currentProgram).forEach((key) => {
+            if (!Object.prototype.hasOwnProperty.call(nextProgram, key)) delete currentProgram[key];
+        });
+        Object.assign(currentProgram, nextProgram, { exercises: reconciledExercises });
+        return currentProgram;
+    });
+}
+
 function queueProgramExercisesSave(programId, exercises, options = {}) {
-    return queueProgramExercisesSaveViaRepository(getUserProgramsCollection(), programId, exercises, {
+    const snapshot = cloneProgramExercisesSnapshot(exercises);
+    pendingProgramExercisesById.set(programId, {
+        exercises: snapshot,
+        signature: getProgramExercisesSignature(snapshot)
+    });
+
+    return queueProgramExercisesSaveViaRepository(getUserProgramsCollection(), programId, snapshot, {
         ...options,
         onError: (_error, errorMessage) => {
             showToast(errorMessage);
@@ -4487,14 +4563,20 @@ function mergeCyclesTrainerClientBuffers() {
     return cyclesChanged || wasLoading;
 }
 
-async function syncTrainerClientCardsFromAcceptedInvites() {
-    if (state.currentMode !== 'personal' || !userId) return;
-    for (const c of state.clients || []) {
+async function syncTrainerClientCardsFromAcceptedInvites(options = {}) {
+    const isContextCurrent = typeof options.isContextCurrent === 'function'
+        ? options.isContextCurrent
+        : () => state.currentMode === 'personal' && Boolean(userId);
+    if (!isContextCurrent() || state.currentMode !== 'personal' || !userId) return;
+    const clientsSnapshot = Array.isArray(state.clients) ? [...state.clients] : [];
+    for (const c of clientsSnapshot) {
+        if (!isContextCurrent()) return;
         if (!c.inviteId || !c.linkedUserUid) continue;
         try {
             if (c.linkStatus === 'pending') {
                 const invRef = doc(db, 'artifacts', appId, 'users', c.linkedUserUid, 'trainerInvites', c.inviteId);
                 const inv = await getDoc(invRef);
+                if (!isContextCurrent()) return;
                 if (!inv.exists()) continue;
                 const st = inv.data()?.status;
                 if (st === 'accepted') {
@@ -4508,6 +4590,7 @@ async function syncTrainerClientCardsFromAcceptedInvites() {
             if (c.linkStatus === 'active') {
                 const linkedRef = getLinkedTrainerDocRef(c.linkedUserUid, userId);
                 const linkedSnap = await getDoc(linkedRef);
+                if (!isContextCurrent()) return;
                 const isLinked = linkedSnap.exists() && linkedSnap.data()?.active === true;
                 if (!isLinked) {
                     await deleteClient(getClientsCollection(), c.id);
@@ -6139,6 +6222,7 @@ function openProgramMenuModal(program) {
                     { ownerUid: getCurrentAuthUid() }
                 );
             }
+            pendingProgramExercisesById.delete(program.id);
             state.programs = (state.programs || []).filter((item) => item.id !== program.id);
             if (state.selectedProgramIdForDetails === program.id) {
                 state.selectedProgramIdForDetails = null;
@@ -9354,6 +9438,12 @@ function __createSetReorderPlaceholder(fromEl) {
 function __createSetReorderGhost(fromEl, rect) {
   const ghost = fromEl.cloneNode(true);
   ghost.classList.add('set-reorder-ghost');
+  ghost.classList.remove('open', 'open-left', 'open-right', 'set-row-pressed');
+  const swipeContent = ghost.querySelector('.set-swipe-content');
+  if (swipeContent instanceof HTMLElement) {
+    swipeContent.style.transform = 'translate3d(0, 0, 0)';
+    swipeContent.style.transition = 'none';
+  }
   ghost.style.width = `${Math.round(rect.width)}px`;
   ghost.style.height = `${Math.round(rect.height)}px`;
   ghost.style.left = '0px';
@@ -9530,6 +9620,7 @@ async function finishSetReorder(saveChanges = true) {
   if (!active) return;
 
   __activeSetReorder = null;
+  active.cancelInputListeners?.();
 
   if (active.ghostEl) {
     active.ghostEl.remove();
@@ -9626,6 +9717,7 @@ function attachSetReorderLongPress({ setRow, selectedProgram, exercise }) {
 
   const beginReorder = () => {
     if (__activeSetReorder || __activeExerciseReorder || !setRow.parentElement) return;
+    if (setRow.classList.contains('open') || setRow.classList.contains('open-left') || setRow.classList.contains('open-right')) return;
 
     reorderStarted = true;
 
@@ -9670,7 +9762,8 @@ function attachSetReorderLongPress({ setRow, selectedProgram, exercise }) {
       setStartY: lastY,
       setGhostLiftPx: -6,
       originSlotIndex: __setPlaceholderSlotIndex(parentEl, placeholderEl, setRow),
-      restoreSetStyle
+      restoreSetStyle,
+      cancelInputListeners: cancelSetReorderInput
     };
 
     setRow.classList.add('set-row--reorder-active', 'set-row--dragging-source');
@@ -9689,6 +9782,7 @@ function attachSetReorderLongPress({ setRow, selectedProgram, exercise }) {
     if (e.pointerType === 'touch') return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     if (e.target.closest('.delete-set-btn, .edit-note-btn, .action-btn, input, textarea, select, a, button')) return;
+    if (setRow.classList.contains('open') || setRow.classList.contains('open-left') || setRow.classList.contains('open-right')) return;
     if (__activeSetReorder || __activeExerciseReorder) return;
 
     pointerId = e.pointerId;
@@ -9737,6 +9831,7 @@ function attachSetReorderLongPress({ setRow, selectedProgram, exercise }) {
   const handleTouchStart = (e) => {
     if (e.touches.length !== 1) return;
     if (e.target.closest('.delete-set-btn, .edit-note-btn, .action-btn, input, textarea, select, a, button')) return;
+    if (setRow.classList.contains('open') || setRow.classList.contains('open-left') || setRow.classList.contains('open-right')) return;
     if (__activeSetReorder || __activeExerciseReorder) return;
 
     const touch = e.changedTouches[0];
@@ -9788,6 +9883,15 @@ function attachSetReorderLongPress({ setRow, selectedProgram, exercise }) {
     window.removeEventListener('pointerup', handlePointerEnd);
     window.removeEventListener('pointercancel', handlePointerEnd);
   };
+
+  function cancelSetReorderInput() {
+    clearPressTimer();
+    removeWindowListeners();
+    removeTouchWindowListeners();
+    releasePointer();
+    touchId = null;
+    reorderStarted = false;
+  }
 
   const handlePointerEnd = async () => {
     clearPressTimer();
@@ -10599,6 +10703,21 @@ async function finishExerciseReorder(saveChanges = true) {
   }
 }
 
+function cancelActiveTrainingReorders() {
+  // finish* performs all DOM restoration synchronously before its first await.
+  void finishSetReorder(false);
+  void finishExerciseReorder(false);
+  void finishProgramReorder(false);
+
+  document.querySelectorAll(
+    '.set-reorder-ghost, .exercise-reorder-ghost, .program-reorder-ghost, '
+    + '.set-reorder-placeholder, .exercise-reorder-placeholder, .program-reorder-placeholder'
+  ).forEach((element) => element.remove());
+
+  document.documentElement.classList.remove('exercise-reorder-lock', 'program-reorder-lock');
+  document.body.classList.remove('exercise-reorder-lock', 'program-reorder-lock');
+}
+
 function attachExerciseReorderLongPress({ headerEl, itemEl, swipeRoot, selectedProgram, exercise }) {
   if (!headerEl || headerEl.dataset.exerciseReorderBound === '1') return;
   headerEl.dataset.exerciseReorderBound = '1';
@@ -11011,22 +11130,25 @@ function attachSetSwipeDelete({ setRow, selectedProgram, exercise, groupStart, g
             : 'Удалить этот подход?';
 
         openConfirmModal(deleteMessage, () => {
-            exercise.sets.splice(groupStart, groupLength);
+            const currentProgram = state.programs.find((program) => program.id === selectedProgram.id);
+            const currentExercise = currentProgram?.exercises?.find((item) => item.id === exercise.id);
+            if (!currentProgram || !currentExercise || !Array.isArray(currentExercise.sets)) return;
+            if (groupStart < 0 || groupStart >= currentExercise.sets.length) return;
 
-            if (exercise.sets.length === 0) {
-                const currentProgram = state.programs.find((program) => program.id === selectedProgram.id);
-                if (currentProgram) {
-                    currentProgram.exercises = currentProgram.exercises.filter((item) => item.id !== exercise.id);
-                }
+            const [currentGroupStart, currentGroupEnd] = __getDropSetGroupBounds(currentExercise, groupStart);
+            currentExercise.sets.splice(currentGroupStart, currentGroupEnd - currentGroupStart + 1);
+
+            if (currentExercise.sets.length === 0) {
+                currentProgram.exercises = currentProgram.exercises.filter((item) => item.id !== exercise.id);
             }
 
-            queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, {
+            queueProgramExercisesSave(currentProgram.id, currentProgram.exercises, {
                 errorMessage: 'Не удалось сохранить изменения тренировки'
             });
-            if (exercise.sets.length === 0) {
+            if (currentExercise.sets.length === 0) {
                 render();
             } else {
-                refreshProgramDetailsExerciseSets(selectedProgram.id, exercise.id);
+                refreshProgramDetailsExerciseSets(currentProgram.id, currentExercise.id);
             }
         });
     });
@@ -11776,65 +11898,49 @@ exerciseHeader.addEventListener('click', (event) => {
             addSetBtn.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 14 14"><title>Add-1-solid SVG Icon</title><path fill="currentColor" fill-rule="evenodd" d="M8 1a1 1 0 0 0-2 0v5H1a1 1 0 0 0 0 2h5v5a1 1 0 1 0 2 0V8h5a1 1 0 1 0 0-2H8z" clip-rule="evenodd"></path></svg><span>добавить подход</span>';
 
             addSetBtn.addEventListener('click', (e) => {
-                e.stopImmediatePropagation();
                 e.stopPropagation();
-                const currentExercise = selectedProgram.exercises.find(ex => ex.id === exercise.id);
-                if (!currentExercise) return;
-                currentExercise.sets = currentExercise.sets || [];
-
-                const queueAndRefresh = () => {
-                    queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, { errorMessage: 'Не удалось сохранить изменения тренировки' });
-                    refreshProgramDetailsExerciseSets(selectedProgram.id, currentExercise.id);
+                const getCurrentContext = () => {
+                    const currentProgram = state.programs.find((program) => program.id === selectedProgram.id);
+                    const currentExercise = currentProgram?.exercises?.find((item) => item.id === exercise.id);
+                    return currentProgram && currentExercise
+                        ? { currentProgram, currentExercise }
+                        : null;
                 };
+                const queueAndRefresh = (context) => {
+                    if (!context) return;
+                    queueProgramExercisesSave(context.currentProgram.id, context.currentProgram.exercises, {
+                        errorMessage: 'Не удалось сохранить изменения тренировки'
+                    });
+                    refreshProgramDetailsExerciseSets(context.currentProgram.id, context.currentExercise.id);
+                };
+                const initialContext = getCurrentContext();
+                if (!initialContext) return;
+                initialContext.currentExercise.sets = initialContext.currentExercise.sets || [];
 
-                if (currentExercise.sets.length === 0) {
-                    currentExercise.sets.push({ weight: '', reps: '', isMain: false });
-                    queueAndRefresh();
+                if (initialContext.currentExercise.sets.length === 0) {
+                    initialContext.currentExercise.sets.push({ weight: '', reps: '', isMain: false });
+                    queueAndRefresh(initialContext);
                     return;
                 }
 
                 openDuplicateSetModal('Дублировать предыдущий подход?', async () => {
-                    const lastSet = currentExercise.sets[currentExercise.sets.length - 1];
-                    currentExercise.sets.push({
+                    const context = getCurrentContext();
+                    if (!context) return;
+                    context.currentExercise.sets = context.currentExercise.sets || [];
+                    const lastSet = context.currentExercise.sets[context.currentExercise.sets.length - 1] || {};
+                    context.currentExercise.sets.push({
                         weight: lastSet.weight || '',
                         reps: lastSet.reps || '',
                         isMain: lastSet.isMain || false,
                         continuation: false
                     });
-                    queueAndRefresh();
+                    queueAndRefresh(context);
                 }, async () => {
-                    currentExercise.sets.push({ weight: '', reps: '', isMain: false });
-                    queueAndRefresh();
-                });
-            }, { capture: true });
-
-            addSetBtn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                const currentExercise = selectedProgram.exercises.find(ex => ex.id === exercise.id);
-                currentExercise.sets = currentExercise.sets || [];
-
-                if (currentExercise.sets.length === 0) {
-                    currentExercise.sets.push({ weight: '', reps: '', isMain: false });
-                    queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, { errorMessage: 'Не удалось сохранить изменения тренировки' });
-                    render();
-                    return;
-                }
-
-                // Новая модалка дублирования
-                openDuplicateSetModal("Дублировать предыдущий подход?", async () => {
-                    const lastSet = currentExercise.sets[currentExercise.sets.length - 1];
-                    currentExercise.sets.push({
-                        weight: lastSet.weight || '',
-                        reps: lastSet.reps || '',
-                        isMain: lastSet.isMain || false,
-                        continuation: false
-                    });
-                    queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, { errorMessage: 'Не удалось сохранить изменения тренировки' });
-                    refreshProgramDetailsExerciseSets(selectedProgram.id, currentExercise.id);
-                }, async () => {
-                    currentExercise.sets.push({ weight: '', reps: '', isMain: false });
-                    queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, { errorMessage: 'Не удалось сохранить изменения тренировки' });
-                    render();
+                    const context = getCurrentContext();
+                    if (!context) return;
+                    context.currentExercise.sets = context.currentExercise.sets || [];
+                    context.currentExercise.sets.push({ weight: '', reps: '', isMain: false });
+                    queueAndRefresh(context);
                 });
             });
 
@@ -16344,22 +16450,52 @@ function computeCyclesLinkKey() {
     return `${cx?.linkStatus || 'none'}:${cx?.linkedUserUid || ''}`;
 }
 
-function attachCycleDataListeners(currentSupplementListenerGeneration = supplementListenerGeneration) {
+function attachCycleDataListeners(
+    currentSupplementListenerGeneration = supplementListenerGeneration,
+    currentDynamicListenerGeneration = dynamicListenerGeneration
+) {
+    const currentCycleDataListenerGeneration = ++cycleDataListenerGeneration;
+    const listenerOwnerUid = String(userId || '');
+    const listenerMode = state.currentMode;
+    const listenerClientId = String(state.selectedClientId || '');
     cyclesUnsubscribeTrainer();
     cyclesUnsubscribeClient();
     linkedTrainerAccessUnsubscribe();
     cyclesTrainerBuffer = [];
     cyclesClientBuffer = [];
     hydrateCyclesFromShellCache();
+    const listenerCycleId = String(state.selectedCycleId || '');
+    const cycleListenerContext = {
+        dynamicGeneration: currentDynamicListenerGeneration,
+        cycleGeneration: currentCycleDataListenerGeneration,
+        ownerUid: listenerOwnerUid,
+        mode: listenerMode,
+        clientId: listenerClientId,
+        cycleId: listenerCycleId
+    };
+    const isCurrentCycleDataListener = () => isAppDataListenerContextCurrent(
+        cycleListenerContext,
+        {
+            dynamicGeneration: dynamicListenerGeneration,
+            cycleGeneration: cycleDataListenerGeneration,
+            ownerUid: userId,
+            mode: state.currentMode,
+            clientId: state.selectedClientId,
+            cycleId: state.selectedCycleId
+        }
+    );
+    if (!isCurrentCycleDataListener()) return;
     state.isCyclesLoading = true;
 
     const handleCyclesListenerError = (label, error) => {
+        if (!isCurrentCycleDataListener()) return;
         state.isCyclesLoading = false;
         console.warn(`[cycles] ${label} listener failed:`, error);
         if (state.currentPage === 'programs') render();
     };
 
     const mergeCyclesAndMaybeRender = () => {
+        if (!isCurrentCycleDataListener()) return;
         const cyclesChanged = mergeCyclesTrainerClientBuffers();
         if (cyclesChanged && ['programs', 'programsInCycle', 'programDetails', 'journal', 'meal', 'reports', 'supplements'].includes(state.currentPage)) {
             render();
@@ -16369,7 +16505,12 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
     if (state.currentMode === 'own') {
         const ref = collection(db, `artifacts/${appId}/users/${userId}/cycles`);
         cyclesUnsubscribeTrainer = onSnapshot(ref, { includeMetadataChanges: true }, (snapshot) => {
-            const nextCycles = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+            if (!isCurrentCycleDataListener()) return;
+            const nextCycles = reconcileAppShellSnapshotItems(
+                state.cycles,
+                snapshot.docs.map((d) => ({ id: d.id, ...d.data() })),
+                snapshot.metadata
+            );
             if (shouldKeepAppShellListWhileCacheWarms(snapshot, nextCycles, state.cycles)) return;
             cyclesTrainerBuffer = nextCycles;
             cyclesClientBuffer = [];
@@ -16396,6 +16537,7 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
             let clientCyclesSnapReceived = false;
 
             const mergeLinkedTrainerCyclesAndMaybeRender = () => {
+                if (!isCurrentCycleDataListener()) return;
                 const cyclesChanged = mergeCyclesTrainerClientBuffers();
                 if (
                     cyclesChanged
@@ -16409,12 +16551,14 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
             };
 
             const tryMergeLinkedTrainerCycles = () => {
+                if (!isCurrentCycleDataListener()) return;
                 if (!linkedAccessSnapReceived || !clientCyclesSnapReceived) return;
                 mergeLinkedTrainerCyclesAndMaybeRender();
             };
 
             const linkedAccessRef = getLinkedTrainerDocRef(linkedUid, userId);
             linkedTrainerAccessUnsubscribe = onSnapshot(linkedAccessRef, { includeMetadataChanges: true }, (snapshot) => {
+                if (!isCurrentCycleDataListener()) return;
                 if (
                     !snapshot.exists()
                     && snapshot.metadata?.fromCache
@@ -16422,9 +16566,11 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
                 ) {
                     return;
                 }
-                state.selectedClientTrainerAccess = snapshot.exists()
-                    ? normalizeTrainerCycleAccessSettings(snapshot.data())
-                    : null;
+                if (!isTransientAppShellSnapshot(snapshot.metadata) || !state.selectedClientTrainerAccess) {
+                    state.selectedClientTrainerAccess = snapshot.exists()
+                        ? normalizeTrainerCycleAccessSettings(snapshot.data())
+                        : null;
+                }
                 linkedAccessSnapReceived = true;
                 tryMergeLinkedTrainerCycles();
             }, (error) => {
@@ -16433,7 +16579,12 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
 
             const clientCanonRef = collection(db, `artifacts/${appId}/users/${linkedUid}/cycles`);
             cyclesUnsubscribeClient = onSnapshot(clientCanonRef, { includeMetadataChanges: true }, (snapshot) => {
-                const nextCycles = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+                if (!isCurrentCycleDataListener()) return;
+                const nextCycles = reconcileAppShellSnapshotItems(
+                    state.cycles,
+                    snapshot.docs.map((d) => ({ id: d.id, ...d.data() })),
+                    snapshot.metadata
+                );
                 if (shouldKeepAppShellListWhileCacheWarms(snapshot, nextCycles, state.cycles)) return;
                 cyclesClientBuffer = nextCycles;
                 clientCyclesSnapReceived = true;
@@ -16447,7 +16598,12 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
                 `artifacts/${appId}/users/${userId}/clients/${state.selectedClientId}/cycles`
             );
             cyclesUnsubscribeTrainer = onSnapshot(trainerCardRef, { includeMetadataChanges: true }, (snapshot) => {
-                const nextCycles = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+                if (!isCurrentCycleDataListener()) return;
+                const nextCycles = reconcileAppShellSnapshotItems(
+                    state.cycles,
+                    snapshot.docs.map((d) => ({ id: d.id, ...d.data() })),
+                    snapshot.metadata
+                );
                 if (shouldKeepAppShellListWhileCacheWarms(snapshot, nextCycles, state.cycles)) return;
                 cyclesTrainerBuffer = nextCycles;
                 mergeCyclesAndMaybeRender();
@@ -16473,15 +16629,32 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
     const programsRef = getUserProgramsCollection();
     if (programsRef && state.selectedCycleId) {
         state.isProgramsLoading = true;
-        programsUnsubscribe = onSnapshot(programsRef, (snapshot) => {
-            const nextPrograms = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+        programsUnsubscribe = onSnapshot(programsRef, { includeMetadataChanges: true }, (snapshot) => {
+            if (!isCurrentCycleDataListener()) return;
+            const previousRenderSignature = getProgramsRenderSignature(state.programs);
+            const nextPrograms = mergePendingProgramExercises(
+                reconcileAppShellSnapshotItems(
+                    state.programs,
+                    snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() })),
+                    snapshot.metadata
+                )
+            );
             const hasOrder = nextPrograms.some((p) => typeof p.order === 'number' && Number.isFinite(p.order));
-            state.programs = hasOrder
+            const orderedPrograms = hasOrder
                 ? nextPrograms.sort((a, b) => (a.order ?? Number.POSITIVE_INFINITY) - (b.order ?? Number.POSITIVE_INFINITY))
                 : nextPrograms;
+            const nextRenderSignature = getProgramsRenderSignature(orderedPrograms);
+            state.programs = reconcileProgramStateObjects(state.programs, orderedPrograms);
             state.isProgramsLoading = false;
             warmProgramMediaFromLocalCache(state.programs, 'programs-listener');
-            if (['programsInCycle', 'programDetails', 'supplements', 'journal', 'meal', 'reports'].includes(state.currentPage)) render();
+            const shouldRenderProgramDetails = state.currentPage !== 'programDetails'
+                || previousRenderSignature !== nextRenderSignature;
+            if (
+                ['programsInCycle', 'programDetails', 'supplements', 'journal', 'meal', 'reports'].includes(state.currentPage)
+                && shouldRenderProgramDetails
+            ) {
+                render();
+            }
         });
     } else {
         state.isProgramsLoading = false;
@@ -16490,6 +16663,7 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
     const journalRef = getUserJournalCollection();
     if (journalRef) {
         journalUnsubscribe = onSnapshot(journalRef, (snapshot) => {
+            if (!isCurrentCycleDataListener()) return;
             state.journal = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
             const selectedCycle = state.cycles?.find((cycle) => cycle.id === state.selectedCycleId);
             if (selectedCycle) {
@@ -16536,6 +16710,8 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
             void loadSupplementPageModule()
                 .then((module) => {
                     if (
+                        !isCurrentCycleDataListener()
+                        ||
                         currentSupplementListenerGeneration !== supplementListenerGeneration
                         || listenerCycleId !== state.selectedCycleId
                     ) {
@@ -16546,7 +16722,8 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
                         sanitizeSupplementPlan
                     } = module;
                     const isCurrentSupplementListener = () => (
-                        currentSupplementListenerGeneration === supplementListenerGeneration
+                        isCurrentCycleDataListener()
+                        && currentSupplementListenerGeneration === supplementListenerGeneration
                         && listenerCycleId === state.selectedCycleId
                     );
                     const handleSupplementSnapshotError = (source, error) => {
@@ -16628,7 +16805,10 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
                             return;
                         }
                         delete state._supplementsSkipNextRenderSignature;
-                        if (state.currentPage === 'supplements') render();
+                        if (state.currentPage === 'supplements') {
+                            if (supplementPageModule?.refreshVisibleSupplementsTableFromState?.()) return;
+                            render();
+                        }
                     };
 
                     const cyclePlanUnsubscribe = onSnapshot(
@@ -16689,7 +16869,8 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
                 .catch((error) => {
                     console.error('[supplements] listener module failed:', error);
                     if (
-                        currentSupplementListenerGeneration === supplementListenerGeneration
+                        isCurrentCycleDataListener()
+                        && currentSupplementListenerGeneration === supplementListenerGeneration
                         && listenerCycleId === state.selectedCycleId
                     ) {
                         state.isSupplementPlanLoading = false;
@@ -16704,6 +16885,7 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
         const reportsRef = getReportsCollection();
         if (reportsRef) {
             reportsUnsubscribe = onSnapshot(reportsRef, (snapshot) => {
+                if (!isCurrentCycleDataListener()) return;
                 const nextReports = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
                 const reportsChanged = JSON.stringify(state.reports || []) !== JSON.stringify(nextReports);
                 state.reports = nextReports;
@@ -16724,7 +16906,9 @@ function attachCycleDataListeners(currentSupplementListenerGeneration = suppleme
         }
     }
 
-    cyclesLinkKey = computeCyclesLinkKey();
+    if (isCurrentCycleDataListener()) {
+        cyclesLinkKey = computeCyclesLinkKey();
+    }
 }
 
 function applyPendingAppleHealthSyncReturn() {
@@ -16743,6 +16927,8 @@ function applyPendingAppleHealthSyncReturn() {
 }
 
 function unsubscribeAll() {
+    dynamicListenerGeneration += 1;
+    cycleDataListenerGeneration += 1;
     programsUnsubscribe();
     journalUnsubscribe();
     clientsUnsubscribe();
@@ -16756,7 +16942,26 @@ function unsubscribeAll() {
 
 function setupDynamicListeners() {
     unsubscribeAll();
+    const currentDynamicListenerGeneration = dynamicListenerGeneration;
     const currentSupplementListenerGeneration = ++supplementListenerGeneration;
+    const listenerOwnerUid = String(userId || '');
+    const listenerMode = state.currentMode;
+    const listenerClientId = String(state.selectedClientId || '');
+    const dynamicListenerContext = {
+        dynamicGeneration: currentDynamicListenerGeneration,
+        ownerUid: listenerOwnerUid,
+        mode: listenerMode,
+        clientId: listenerClientId
+    };
+    const isCurrentDynamicListener = () => isAppDataListenerContextCurrent(
+        dynamicListenerContext,
+        {
+            dynamicGeneration: dynamicListenerGeneration,
+            ownerUid: userId,
+            mode: state.currentMode,
+            clientId: state.selectedClientId
+        }
+    );
 
     if (!userId) return;
 
@@ -16764,6 +16969,7 @@ function setupDynamicListeners() {
     if (state.currentMode === 'own') {
         const linkedTrainersRef = collection(db, 'artifacts', appId, 'users', userId, 'linkedTrainers');
         ownLinkedTrainersUnsubscribe = onSnapshot(linkedTrainersRef, (snapshot) => {
+            if (!isCurrentDynamicListener()) return;
             state.ownLinkedTrainersAccess = snapshot.docs
                 .map((item) => normalizeTrainerCycleAccessSettings(item.data()))
                 .filter((access) => access.active);
@@ -16780,7 +16986,13 @@ function setupDynamicListeners() {
         const clientsRef = getClientsCollection();
         if (clientsRef) {
             clientsUnsubscribe = onSnapshot(clientsRef, { includeMetadataChanges: true }, (snapshot) => {
-                const nextClients = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                if (!isCurrentDynamicListener()) return;
+                const nextClients = reconcileTrainerClientsSnapshot(
+                    state.clients,
+                    snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })),
+                    state.selectedClientId,
+                    snapshot.metadata
+                );
                 if (!shouldKeepAppShellListWhileCacheWarms(snapshot, nextClients, state.clients)) {
                     const wasLoading = state.isClientsLoading;
                     const clientsChanged = !areAppShellListsEqual(state.clients, nextClients);
@@ -16791,7 +17003,9 @@ function setupDynamicListeners() {
                         render();
                     }
                 }
-                void syncTrainerClientCardsFromAcceptedInvites().catch((error) => {
+                void syncTrainerClientCardsFromAcceptedInvites({
+                    isContextCurrent: isCurrentDynamicListener
+                }).catch((error) => {
                     console.warn('[clients] invitation reconciliation failed:', error);
                 });
                 const nk = computeCyclesLinkKey();
@@ -16801,12 +17015,16 @@ function setupDynamicListeners() {
                     supplementsUnsubscribe();
                     reportsUnsubscribe();
                     cyclesUnsubscribe();
-                    attachCycleDataListeners(supplementListenerGeneration);
+                    attachCycleDataListeners(
+                        supplementListenerGeneration,
+                        currentDynamicListenerGeneration
+                    );
                     if (['programs', 'programsInCycle', 'programDetails', 'journal', 'meal', 'reports', 'supplements'].includes(state.currentPage)) {
                         render();
                     }
                 }
             }, (error) => {
+                if (!isCurrentDynamicListener()) return;
                 state.isClientsLoading = false;
                 console.warn('[clients] listener failed:', error);
                 if (state.currentPage === 'programs' && !state.selectedClientId) render();
@@ -16817,7 +17035,10 @@ function setupDynamicListeners() {
     }
 
     // 2–6. Циклы, программы, журнал, БАДы, отчёты
-    attachCycleDataListeners(currentSupplementListenerGeneration);
+    attachCycleDataListeners(
+        currentSupplementListenerGeneration,
+        currentDynamicListenerGeneration
+    );
 }
 
 
@@ -17520,6 +17741,7 @@ let rootScrollLockObserver = null;
 let lastKnownNativeStatusBarHeight = 0;
 let authBootstrapRunId = 0;
 let appChromeSyncRevision = 0;
+let nativeStatusBarSyncChain = Promise.resolve();
 let uiLayerCoordinatorReady = false;
 
 function isSupplementsDetailSubpageActive() {
@@ -17579,24 +17801,15 @@ async function syncNativeStatusBarMetrics(StatusBar) {
     document.documentElement.style.setProperty('--native-statusbar-height', `${cssHeight}px`);
 }
 
-async function syncAppChrome() {
-    const syncRevision = ++appChromeSyncRevision;
-    syncAppChromeClasses();
-
-    if (!isCapacitorNativePlatform()) {
-        if (!lastKnownNativeStatusBarHeight) {
-            document.documentElement.style.setProperty('--native-statusbar-height', '0px');
-        }
-        return;
-    }
-
+async function applyNativeStatusBarPolicy(syncRevision) {
     try {
         const StatusBar = window.Capacitor?.Plugins?.StatusBar;
-        if (!StatusBar) return;
+        if (!StatusBar || syncRevision !== appChromeSyncRevision) return;
 
         if (StatusBar.setOverlaysWebView) {
             await StatusBar.setOverlaysWebView({ overlay: true });
         }
+        if (syncRevision !== appChromeSyncRevision) return;
 
         await syncNativeStatusBarMetrics(StatusBar);
         if (syncRevision !== appChromeSyncRevision) return;
@@ -17605,15 +17818,36 @@ async function syncAppChrome() {
             if (StatusBar.setStyle) {
                 await StatusBar.setStyle({ style: 'LIGHT' });
             }
+            if (syncRevision !== appChromeSyncRevision) return;
             await StatusBar.show({ animation: 'NONE' });
         } else {
             await StatusBar.hide({ animation: 'NONE' });
         }
 
-        await syncNativeStatusBarMetrics(StatusBar);
+        if (syncRevision === appChromeSyncRevision) {
+            await syncNativeStatusBarMetrics(StatusBar);
+        }
     } catch (err) {
         console.error('StatusBar error:', err);
     }
+}
+
+function syncAppChrome() {
+    const syncRevision = ++appChromeSyncRevision;
+    syncAppChromeClasses();
+
+    if (!isCapacitorNativePlatform()) {
+        if (!lastKnownNativeStatusBarHeight) {
+            document.documentElement.style.setProperty('--native-statusbar-height', '0px');
+        }
+        return Promise.resolve();
+    }
+
+    const operation = nativeStatusBarSyncChain
+        .catch(() => {})
+        .then(() => applyNativeStatusBarPolicy(syncRevision));
+    nativeStatusBarSyncChain = operation;
+    return operation;
 }
 
 function initUiLayerCoordinator() {
@@ -18452,6 +18686,8 @@ void Promise.resolve()
 applyAppConnectivityState();
 
 export function render() {
+    cancelActiveTrainingReorders();
+
     if ((state.currentPage === 'meal' || state.currentPage === 'mealsReport') && !mealPageModule) {
         deferFullRenderUntilPageModuleReady(state.currentPage, loadMealPageModule);
         return;
@@ -18646,22 +18882,35 @@ function wakePendingMediaAfterForeground() {
 }
 
 window.addEventListener('pageshow', () => {
-    clearStaleAppScrollLocks();
+    cancelActiveTrainingReorders();
+    clearStaleAppScrollLocks({ force: true });
+    requestAppChromeSync();
     wakeDurableMutationsAfterForeground();
     wakePendingMediaAfterForeground();
 });
 window.addEventListener('focus', () => {
     clearStaleAppScrollLocks();
+    requestAppChromeSync();
     wakeDurableMutationsAfterForeground();
     wakePendingMediaAfterForeground();
 });
 document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
-        clearStaleAppScrollLocks();
+        cancelActiveTrainingReorders();
+        clearStaleAppScrollLocks({ force: true });
         scheduleRootScrollLockState();
+        requestAppChromeSync();
         wakeDurableMutationsAfterForeground();
         wakePendingMediaAfterForeground();
+    } else {
+        cancelActiveTrainingReorders();
+        clearStaleAppScrollLocks({ force: true });
     }
+});
+
+window.addEventListener('pagehide', () => {
+    cancelActiveTrainingReorders();
+    clearStaleAppScrollLocks({ force: true });
 });
 
 runBootstrapStep('initBottomNav', initBottomNav);

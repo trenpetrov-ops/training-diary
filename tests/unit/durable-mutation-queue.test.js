@@ -90,6 +90,40 @@ describe('durable mutation queue', () => {
         expect(replay.replayed).toBe(0);
     });
 
+    it('keeps the newest snapshot when the same document is changed rapidly', async () => {
+        const firestore = { id: 'test-db' };
+        const ownerUid = `owner-rapid-${Date.now()}`;
+        const path = `artifacts/app/users/${ownerUid}/cycles/cycle-1/programs/program-1`;
+
+        await Promise.all(Array.from({ length: 12 }, (_item, index) => (
+            queue.scheduleDurableFirestoreMutation({
+                key: `firestore:${path}`,
+                firestore,
+                ownerUid,
+                operation: 'update',
+                path,
+                data: {
+                    exercises: [{
+                        id: 'exercise-1',
+                        sets: Array.from({ length: index + 1 }, (_set, setIndex) => ({
+                            weight: String(setIndex + 1),
+                            reps: '10'
+                        }))
+                    }]
+                },
+                delayMs: 60_000
+            })
+        )));
+
+        const pendingItems = await queue.listPendingDurableFirestoreMutations({ ownerUid });
+        expect(pendingItems).toHaveLength(1);
+
+        await queue.flushDurableFirestoreMutations({ firestore, ownerUid });
+
+        const savedExercises = firestoreMocks.updateDoc.mock.calls.at(-1)[1].exercises;
+        expect(savedExercises[0].sets).toHaveLength(12);
+    });
+
     it('persists and commits an atomic batch', async () => {
         const firestore = { id: 'test-db' };
         await queue.scheduleDurableFirestoreBatch({

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
     beginSessionWriteCheck,
+    canQueueSessionBoundLocalMutationFromSnapshot,
     clearSessionWriteGate,
     evaluateSessionBoundRecord,
     getSessionAdjustedNow,
@@ -57,6 +58,29 @@ describe('exclusive session write gate', () => {
             allowed: false,
             action: 'hold'
         });
+    });
+
+    it('allows an immediate local mutation from a trusted lease while verification runs', () => {
+        const checkingSnapshot = {
+            status: 'checking',
+            ownerUid: 'owner',
+            deviceId: 'phone',
+            deviceHash: 'hash-phone',
+            sessionVersion: 4
+        };
+
+        expect(canQueueSessionBoundLocalMutationFromSnapshot(checkingSnapshot, 'owner')).toBe(true);
+        expect(canQueueSessionBoundLocalMutationFromSnapshot(checkingSnapshot, 'other-owner')).toBe(false);
+    });
+
+    it('does not queue an immediate local mutation before the first verification', () => {
+        expect(canQueueSessionBoundLocalMutationFromSnapshot({
+            status: 'checking',
+            ownerUid: 'new-owner',
+            deviceId: 'new-phone',
+            deviceHash: '',
+            sessionVersion: 0
+        }, 'new-owner')).toBe(false);
     });
 
     it('releases a pending user action as soon as the device is verified', async () => {

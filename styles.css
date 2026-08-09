@@ -21828,6 +21828,7 @@ html.program-reorder-lock #root {
     gap: 12px;
     padding-left: 10px;
     padding-right: 10px;
+    padding-bottom: max(24px, calc(var(--safe-bottom) + 16px));
     touch-action: pan-y;
 }
 .meal-apple-health-week-row {
@@ -21837,13 +21838,18 @@ html.program-reorder-lock #root {
     padding: 0 15px;
 }
 .meal-apple-health-week-row .week-day-item.is-swipe-target .week-day-circle {
-    transform: scale(1.07);
     background: #e6f1ff;
-    box-shadow: 0 0 0 1px rgba(62, 140, 225, 0.2);
+    border-color: rgba(62, 140, 225, 0.48);
+}
+.meal-apple-health-week-row.is-swipe-settling .week-day-circle {
+    transform: none !important;
+    box-shadow: none !important;
+    transition: none !important;
 }
 .meal-apple-health-swipe-viewport {
     position: relative;
     width: 100%;
+    min-height: 1px;
     overflow: hidden;
     touch-action: pan-y;
     user-select: none;
@@ -25951,7 +25957,7 @@ body.report-photo-reorder-lock {
 .sync-history-summary {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    padding: 14px 8px;
+    padding: 8px;
     border: 1px solid #e0e2e7;
     border-radius: 14px;
     background: #fff;
@@ -25960,15 +25966,52 @@ body.report-photo-reorder-lock {
 
 .sync-history-summary__metric {
     min-width: 0;
+    min-height: 50px;
+    padding: 5px 4px;
     display: flex;
     flex-direction: column;
     align-items: center;
+    justify-content: center;
     gap: 3px;
+    border-top: none;
+    border-bottom: none;
+    border-left: none;
     border-right: 1px solid #eceef2;
+    border-radius: 10px;
+    background: transparent;
+    font: inherit;
+    -webkit-appearance: none;
+    appearance: none;
+    -webkit-tap-highlight-color: transparent;
+    transition: transform 0.12s ease, background-color 0.16s ease;
 }
 
 .sync-history-summary__metric:last-child {
     border-right: none;
+}
+
+.sync-history-summary__metric:not(:disabled) {
+    cursor: pointer;
+}
+
+.sync-history-summary__metric:not(:disabled):active {
+    transform: scale(0.97);
+}
+
+.sync-history-summary__metric.is-active {
+    background: #edf5fd;
+}
+
+.sync-history-summary__metric.has-error.is-active {
+    background: #f9eae8;
+}
+
+.sync-history-summary__metric.needs-review.is-active {
+    background: #fff4df;
+}
+
+.sync-history-summary__metric:disabled {
+    opacity: 0.58;
 }
 
 .sync-history-summary__value {
@@ -26329,7 +26372,7 @@ body.report-photo-reorder-lock {
 }
 
 .sync-history-summary {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .sync-history-summary__metric.needs-review .sync-history-summary__value {

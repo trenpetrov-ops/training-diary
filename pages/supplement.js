@@ -40,6 +40,7 @@ import {
 } from '../offline/repositories/supplements-structure-v3.js';
 import { collection, getDocs } from '../offline/firestore-ops.js';
 import { escapeHtml } from '../utils/security.js';
+import { prepareSupplementDoseForPaste } from '../utils/supplement-dose-clipboard.js';
 
 function restoreSupplementsBottomNavForMainPage() {
     if (state.currentPage !== 'supplements' || state.supplementCalendarDetailDate) return;
@@ -252,7 +253,7 @@ function pasteSupplementDoseToCellOrMergeInPlan(plan, dateStr, supplementName, s
         Number.isFinite(slot) && slot >= 0
             ? findSupplementDoseMergeCovering(plan, dateStr, slot, supplementName)
             : null;
-    const val = cloneSupplementDoseValue(clipboardRaw);
+    const val = cloneSupplementDoseForClipboard(clipboardRaw);
     if (merge) {
         const dates = getSupplementDoseMergeDateStrings(plan, merge);
         for (const ds of dates) {
@@ -356,7 +357,7 @@ function pasteSupplementDoseRangeToPlan(plan, dateStr, supplementName, slot, cli
         const dayIndex = ensureSupplementDayRecord(plan, targetDate);
         if (dayIndex < 0) return;
         plan.data[dayIndex].doses = plan.data[dayIndex].doses || {};
-        const nextValue = cloneSupplementDoseValue(values[index] || '');
+        const nextValue = cloneSupplementDoseForClipboard(values[index] || '');
         plan.data[dayIndex].doses[supplementName] = nextValue;
     });
 
@@ -2142,7 +2143,9 @@ function commitSupplementTableSheetDraftPatch(patch, options = {}) {
     if (!options?.skipShellSync) {
         syncSupplementTableEditorShell();
     }
-    syncSupplementTableTopBarMenu();
+    if (!options?.skipTopBarSync) {
+        syncSupplementTableTopBarMenu();
+    }
 }
 
 function normalizeSupplementTableDraftTimes(value) {
@@ -2489,7 +2492,11 @@ function ensureSupplementTableSheetEditorShell() {
     textInput.rows = 1;
     textInput.placeholder = 'Введите текст или дозировку';
     textInput.addEventListener('input', () => {
-        commitSupplementTableSheetDraftPatch({ text: textInput.value });
+        commitSupplementTableSheetDraftPatch(
+            { text: textInput.value },
+            { skipShellSync: true, skipTopBarSync: true }
+        );
+        blurBtn.classList.toggle('is-ready', hasSupplementTablePendingSaveChanges());
     });
     textInput.addEventListener('focus', () => {
         if (Date.now() < Number(supplementTableSheetState.suppressEditorFocusUntil || 0)) {
@@ -4104,10 +4111,15 @@ function refreshSupplementTableWindowInPlace() {
     const tableWrapper = tableState?.tableWrapper;
     if (!tableState || !tableWrapper?.isConnected) return false;
 
+    const nextPlan = state.supplementPlan || tableState.planData;
+    const currentColumnsSignature = getSupplementTableColumnsIdentity(tableState.tableColumns);
+    const nextColumnsSignature = getSupplementTableColumnsIdentity(getSupplementTableColumns(nextPlan));
+    if (currentColumnsSignature !== nextColumnsSignature) return false;
+
     const preservedScrollTop = tableWrapper.scrollTop;
     const preservedScrollLeft = tableWrapper.scrollLeft;
 
-    tableState.planData = state.supplementPlan || tableState.planData;
+    tableState.planData = nextPlan;
     tableState.historyRangesBySlot = buildSupplementHistoryRangesBySlot(tableState.planData, tableState.tableColumns);
     renderSupplementTableWindow(tableState);
 
@@ -5695,8 +5707,26 @@ function commitSupplementTablePendingIntakeMarks({ persistRemotely = true } = {}
     return true;
 }
 
+function getSupplementTableColumnsIdentity(columns) {
+    return JSON.stringify((Array.isArray(columns) ? columns : []).map((column) => ({
+        type: String(column?.type || ''),
+        slot: Number(column?.slot),
+        activeId: String(column?.activeEntry?.id || ''),
+        activeName: String(column?.activeEntry?.name || ''),
+        history: (Array.isArray(column?.entriesWithHistory) ? column.entriesWithHistory : []).map((entry) => ({
+            id: String(entry?.id || ''),
+            name: String(entry?.name || ''),
+            archived: Boolean(entry?.archived)
+        }))
+    })));
+}
+
+export function refreshVisibleSupplementsTableFromState() {
+    return refreshSupplementTableWindowInPlace();
+}
+
 function cloneSupplementDoseForClipboard(rawDose) {
-    const dose = parseSupplementDoseValue(rawDose);
+    const dose = parseSupplementDoseValue(prepareSupplementDoseForPaste(rawDose));
     return buildSupplementDoseValue({
         text: dose.text,
         dosage: dose.dosage,
@@ -6117,6 +6147,10 @@ async function runSupplementDoseCellAction(tableWrapper, button, action) {
             if (doesSupplementTableSelectionMatchCell(dateStr, supplementName, slot)) {
                 syncSupplementTableSelectionCommittedRawDose('');
             }
+        } else if (scope === 'merge' || scope === 'block') {
+            if (!refreshSupplementTableWindowInPlace()) {
+                await renderSupplementsPage();
+            }
         }
 
         const saved = await updateSupplementPlanInFirestore(plan, { previousPlanOverride: previousPlan });
@@ -6130,14 +6164,13 @@ async function runSupplementDoseCellAction(tableWrapper, button, action) {
                     syncSupplementTableSelectionCommittedRawDose(previousRawDose);
                 }
             } else if (scope === 'merge' || scope === 'block') {
-                await renderSupplementsPage();
+                if (!refreshSupplementTableWindowInPlace()) {
+                    await renderSupplementsPage();
+                }
             }
             return;
         }
         showToast('Вырезано');
-        if (scope === 'merge') {
-            renderSupplementsPage();
-        }
         return;
     }
 
@@ -6159,6 +6192,10 @@ async function runSupplementDoseCellAction(tableWrapper, button, action) {
             if (doesSupplementTableSelectionMatchCell(dateStr, supplementName, slot)) {
                 syncSupplementTableSelectionCommittedRawDose('');
             }
+        } else if (scope === 'merge' || scope === 'block') {
+            if (!refreshSupplementTableWindowInPlace()) {
+                await renderSupplementsPage();
+            }
         }
 
         const saved = await updateSupplementPlanInFirestore(plan, { previousPlanOverride: previousPlan });
@@ -6171,13 +6208,14 @@ async function runSupplementDoseCellAction(tableWrapper, button, action) {
                 if (doesSupplementTableSelectionMatchCell(dateStr, supplementName, slot)) {
                     syncSupplementTableSelectionCommittedRawDose(previousRawDose);
                 }
+            } else if (scope === 'merge' || scope === 'block') {
+                if (!refreshSupplementTableWindowInPlace()) {
+                    await renderSupplementsPage();
+                }
             }
             return;
         }
         showToast('Удалено');
-        if (scope === 'merge') {
-            renderSupplementsPage();
-        }
         return;
     }
 

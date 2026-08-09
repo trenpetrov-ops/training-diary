@@ -764,6 +764,8 @@ function wireRouteHandlers() {
         }
         if (shouldBlockBottomNavPageSwitch('meal', state)) return;
         state.currentPage = 'meal';
+        state.mealView = 'main';
+        state.mealBarcodeScannerOpen = false;
         renderApp();
     });
 

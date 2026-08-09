@@ -12,11 +12,17 @@ import {
 } from '../offline/sync-journal.js';
 import { listPendingDurableFirestoreMutations } from '../offline/durable-mutation-queue.js';
 import { listPendingMediaUploads } from '../offline/pending-media-queue.js';
+import {
+    filterSyncHistoryEntries,
+    getSyncHistoryCounts,
+    mergeSyncHistoryEntries
+} from '../offline/sync-history-model.js';
 
 let journalUnsubscribe = () => {};
 let diagnosticsListener = null;
 let renderGeneration = 0;
 let activeDetailsOverlay = null;
+let activeHistoryFilter = 'all';
 
 const FIELD_LABELS = {
     activeCalories: 'активные калории',
@@ -333,7 +339,7 @@ function createRetryIcon() {
     return button;
 }
 
-function createConflictActions(entry, list, generation) {
+function createConflictActions(entry, list, summaryHost, generation) {
     const actions = createElement('div', 'sync-history-item__conflict-actions');
     const keepServer = createElement(
         'button',
@@ -375,7 +381,7 @@ function createConflictActions(entry, list, generation) {
             button.classList.remove('is-loading');
             keepServer.disabled = false;
             restoreLocal.disabled = false;
-            void renderEntries(list, generation);
+            void renderEntries(list, summaryHost, generation);
         }
     };
 
@@ -393,35 +399,52 @@ function createConflictActions(entry, list, generation) {
     return actions;
 }
 
-function createSummaryCard(diagnostics = {}) {
+function createSummaryCard(entries = [], onFilterChange = () => {}) {
     const card = createElement('section', 'sync-history-summary');
-    const pendingCount = Number(diagnostics.dataPendingCount || 0)
-        + Number(diagnostics.mediaPendingCount || 0);
-    const errorCount = Number(diagnostics.dataErrorCount || 0)
-        + Number(diagnostics.mediaErrorCount || 0);
-    const quarantinedCount = Number(diagnostics.quarantinedCount || 0);
+    const counts = getSyncHistoryCounts(entries);
 
-    const createMetric = (label, value, modifier = '') => {
-        const item = createElement('div', `sync-history-summary__metric ${modifier}`.trim());
+    const createMetric = (filter, label, value, modifier = '') => {
+        const isActive = activeHistoryFilter === filter;
+        const item = createElement(
+            'button',
+            `sync-history-summary__metric ${modifier}${isActive ? ' is-active' : ''}`.trim()
+        );
+        item.type = 'button';
+        item.disabled = value === 0;
+        item.setAttribute('aria-pressed', String(isActive));
+        item.setAttribute('aria-label', `${label}: ${value}. ${isActive ? 'Показать всю историю' : 'Показать только эти записи'}`);
         item.append(
             createElement('strong', 'sync-history-summary__value', String(value)),
             createElement('span', 'sync-history-summary__label', label)
         );
+        item.onclick = () => onFilterChange(isActive ? 'all' : filter);
         return item;
     };
 
     card.append(
-        createMetric('в очереди', pendingCount),
-        createMetric('ошибки', errorCount, errorCount ? 'has-error' : ''),
-        createMetric('проверить', quarantinedCount, quarantinedCount ? 'needs-review' : ''),
-        createMetric('сеть', diagnostics.online === false ? 'нет' : 'есть')
+        createMetric('pending', 'в очереди', counts.pending),
+        createMetric('error', 'ошибки', counts.error, counts.error ? 'has-error' : ''),
+        createMetric('review', 'проверить', counts.review, counts.review ? 'needs-review' : '')
     );
     return card;
 }
 
-async function renderEntries(list, generation) {
+function getFilteredEmptyCopy(filter) {
+    switch (filter) {
+        case 'pending':
+            return ['Очередь пуста', 'Все ожидавшие изменения уже сохранены.'];
+        case 'error':
+            return ['Ошибок нет', 'Неудачных операций синхронизации сейчас нет.'];
+        case 'review':
+            return ['Проверять нечего', 'Нет изменений, для которых требуется ваше решение.'];
+        default:
+            return ['История пока пуста', 'Здесь появятся сохранённые изменения, загрузки фото и возможные ошибки.'];
+    }
+}
+
+async function renderEntries(list, summaryHost, generation) {
     const ownerUid = getCurrentAuthUid();
-    const [entries, dataRecords, mediaRecords] = await Promise.all([
+    const [journalEntries, dataRecords, mediaRecords] = await Promise.all([
         listSyncJournalEntries({ ownerUid, limit: 300 }),
         listPendingDurableFirestoreMutations({ ownerUid }).catch(() => []),
         listPendingMediaUploads({ ownerUid }).catch(() => [])
@@ -434,25 +457,38 @@ async function renderEntries(list, generation) {
         return;
     }
 
-    list.replaceChildren();
-    if (!entries.length) {
-        const empty = createElement('div', 'sync-history-empty');
-        empty.append(
-            createElement('strong', '', 'История пока пуста'),
-            createElement(
-                'p',
-                '',
-                'Здесь появятся сохранённые изменения, загрузки фото и возможные ошибки.'
-            )
-        );
-        list.append(empty);
-        return;
+    const entries = mergeSyncHistoryEntries({ journalEntries, dataRecords, mediaRecords });
+    const counts = getSyncHistoryCounts(entries);
+    if (activeHistoryFilter !== 'all' && counts[activeHistoryFilter] === 0) {
+        activeHistoryFilter = 'all';
     }
+    const renderCurrentEntries = () => {
+        summaryHost.replaceChildren(createSummaryCard(entries, (nextFilter) => {
+            activeHistoryFilter = nextFilter;
+            renderCurrentEntries();
+        }));
+
+        const visibleEntries = filterSyncHistoryEntries(entries, activeHistoryFilter);
+        list.replaceChildren();
+        if (!visibleEntries.length) {
+            const [emptyTitle, emptyDetail] = getFilteredEmptyCopy(activeHistoryFilter);
+            const empty = createElement('div', 'sync-history-empty');
+            empty.append(
+                createElement('strong', '', emptyTitle),
+                createElement('p', '', emptyDetail)
+            );
+            list.append(empty);
+            return;
+        }
+
+        renderEntryCards(visibleEntries);
+    };
 
     const dataByKey = new Map(dataRecords.map((record) => [record.key, record]));
     const mediaByKey = new Map(mediaRecords.map((record) => [record.pendingUrl, record]));
-
-    entries.forEach((entry) => {
+    const renderEntryCards = (visibleEntries) => {
+        list.replaceChildren();
+        visibleEntries.forEach((entry) => {
         const liveRecord = entry.kind === 'media'
             ? mediaByKey.get(entry.queueKey)
             : dataByKey.get(entry.queueKey);
@@ -512,7 +548,7 @@ async function renderEntries(list, generation) {
             && entry.kind === 'data'
             && entry.queueKey
         ) {
-            copy.append(createConflictActions(entry, list, generation));
+            copy.append(createConflictActions(entry, list, summaryHost, generation));
         }
         if (['error', 'retrying'].includes(entry.status) && entry.queueKey) {
             const retry = createRetryIcon();
@@ -532,7 +568,7 @@ async function renderEntries(list, generation) {
                 } finally {
                     retry.classList.remove('is-loading');
                     retry.disabled = false;
-                    void renderEntries(list, generation);
+                    void renderEntries(list, summaryHost, generation);
                 }
             };
             item.append(retry);
@@ -549,8 +585,11 @@ async function renderEntries(list, generation) {
             event.preventDefault();
             openDetails(event);
         });
-        list.append(item);
-    });
+            list.append(item);
+        });
+    };
+
+    renderCurrentEntries();
 }
 
 export function teardownSyncHistoryPage() {
@@ -565,6 +604,7 @@ export function teardownSyncHistoryPage() {
 
 export function renderSyncHistoryPage() {
     teardownSyncHistoryPage();
+    activeHistoryFilter = 'all';
     const generation = ++renderGeneration;
     const root = document.getElementById('root');
     const page = createElement('main', 'sync-history-page');
@@ -572,22 +612,20 @@ export function renderSyncHistoryPage() {
     const summaryHost = createElement('div', 'sync-history-summary-host');
     const list = createElement('div', 'sync-history-list');
 
-    const renderSummary = () => {
-        summaryHost.replaceChildren(createSummaryCard(window.state?.syncDiagnostics || {}));
-    };
-
     page.append(title, summaryHost, list);
     root.append(page);
-    renderSummary();
-    void renderEntries(list, generation);
+    summaryHost.replaceChildren(createSummaryCard());
+    void renderEntries(list, summaryHost, generation);
 
     journalUnsubscribe = subscribeSyncJournal(() => {
         if (window.state?.currentPage === 'syncHistory') {
-            void renderEntries(list, generation);
+            void renderEntries(list, summaryHost, generation);
         }
     });
     diagnosticsListener = () => {
-        if (window.state?.currentPage === 'syncHistory') renderSummary();
+        if (window.state?.currentPage === 'syncHistory') {
+            void renderEntries(list, summaryHost, generation);
+        }
     };
     window.addEventListener('training-diary:sync-diagnostics', diagnosticsListener);
 }

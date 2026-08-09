@@ -295,6 +295,37 @@ export function isSessionWriteSyncAllowed(ownerUid = '') {
     );
 }
 
+export function canQueueSessionBoundLocalMutationFromSnapshot(snapshot = {}, ownerUid = '') {
+    const status = normalizeString(snapshot.status);
+    if (status === 'unmanaged') return true;
+
+    const uid = normalizeString(ownerUid);
+    const ownerMatches = (
+        !uid
+        || !normalizeString(snapshot.ownerUid)
+        || uid === normalizeString(snapshot.ownerUid)
+    );
+    if (!ownerMatches) return false;
+
+    const hasTrustedSession = (
+        Boolean(normalizeString(snapshot.deviceHash))
+        && normalizeVersion(snapshot.sessionVersion) > 0
+    );
+    if (status === 'verified' || status === 'offline-held') {
+        return hasTrustedSession;
+    }
+    return status === 'checking'
+        && Boolean(normalizeString(snapshot.deviceId))
+        && hasTrustedSession;
+}
+
+export function canQueueSessionBoundLocalMutation(ownerUid = '') {
+    // A trusted lease may be used for an immediate local write while the
+    // server check runs. The durable queue holds it until the same session is
+    // verified and quarantines it if the device was revoked in the meantime.
+    return canQueueSessionBoundLocalMutationFromSnapshot(gateState, ownerUid);
+}
+
 export function getSessionWriteRecordContext(ownerUid = '') {
     const uid = normalizeString(ownerUid || gateState.ownerUid);
     const status = gateState.status;
