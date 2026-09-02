@@ -103,6 +103,11 @@ import {
     setMealIndexedCacheRecord
 } from '../offline/meal-indexed-cache.js';
 import { listPendingDurableFirestoreMutations } from '../offline/durable-mutation-queue.js';
+import {
+    areMealSnapshotsEqual,
+    rememberOptimisticMealSnapshot,
+    resolveIncomingMealSnapshot
+} from '../offline/meal-write-coordinator.js';
 import { canQueueSessionBoundLocalMutation } from '../offline/session-write-gate.js';
 import {
     buildMealBarcodeSummaryMarkup,
@@ -270,7 +275,9 @@ function readMealDaySnapshotCache(dateStr = state.selectedDate, cycleId = state.
 
         return {
             hit: true,
-            data: normalizeMealsDataForMealUi(parsed?.data || {})
+            data: normalizeMealsDataForMealUi(parsed?.data || {}),
+            pendingWrite: parsed?.pendingWrite === true,
+            updatedAt: Number(parsed?.updatedAt || 0) || 0
         };
     } catch (error) {
         console.warn('meal day snapshot cache read failed', error);
@@ -282,14 +289,20 @@ function writeMealDaySnapshotCache(dateStr = state.selectedDate, mealsData = {},
     const key = getMealDaySnapshotCacheKey(dateStr, cycleId);
     if (!key) return;
 
+    const indexedKey = `day:${String(cycleId || '')}:${String(dateStr || '')}`;
+    const previous = getMealIndexedCacheRecordSync(indexedKey);
+    const pendingWrite = typeof options.pendingWrite === 'boolean'
+        ? options.pendingWrite
+        : previous?.pendingWrite === true;
     const snapshot = {
         cycleId: String(cycleId || ''),
         dateStr: String(dateStr || ''),
         updatedAt: Date.now(),
+        pendingWrite,
         data: normalizeMealsDataForMealUi(mealsData || {}, options)
     };
     void setMealIndexedCacheRecord(
-        `day:${String(cycleId || '')}:${String(dateStr || '')}`,
+        indexedKey,
         snapshot
     );
     try {
@@ -1042,13 +1055,33 @@ function queueMealsDataSave(cycleRef, dateStr, mealsData, options = {}) {
         ...getExtraMealKeysFromData(mealsData || {}),
         ...(Array.isArray(options.preserveEmptyMealIds) ? options.preserveEmptyMealIds : [])
     ]));
+    const normalizedMealsData = normalizeMealsDataForMealUi(mealsData || {}, {
+        preserveEmptyMealIds
+    });
+    const mealPath = cycleRef?.path && dateStr
+        ? `${cycleRef.path}/meals/${dateStr}`
+        : '';
+    const cycleId = String(cycleRef?.id || options.cycleId || state.selectedCycleId || '').trim();
 
-    return queueMealsDataSaveViaRepository(cycleRef, dateStr, mealsData, {
+    if (mealPath) {
+        rememberOptimisticMealSnapshot(mealPath, normalizedMealsData);
+    }
+    if (cycleId && dateStr) {
+        writeMealDaySnapshotCache(dateStr, normalizedMealsData, cycleId, {
+            preserveEmptyMealIds,
+            pendingWrite: true
+        });
+    }
+
+    return queueMealsDataSaveViaRepository(cycleRef, dateStr, normalizedMealsData, {
         ...options,
         preserveEmptyMealIds,
-        onError: (error, errorMessage) => {
+        onError: (error) => {
             console.error('[meal-save] failed:', error);
-            showToast(errorMessage);
+            showToast(
+                options.localFallbackMessage
+                || 'Изменение сохранено на устройстве. Синхронизация повторится автоматически.'
+            );
         }
     });
 }
@@ -1099,9 +1132,6 @@ async function saveMealSectionNote(mealId, note) {
     if (!cycleRef || !dateStr || !mealId) return;
 
     const preserveEmptyMealIds = getMealKeysFromData(state.mealsData || {}).filter((mealKey) => !['meal1', 'meal2', 'meal3'].includes(mealKey));
-    const previousMealsData = normalizeMealsDataForMealUi(state.mealsData || {}, {
-        preserveEmptyMealIds
-    });
     const nextMealsData = setMealSectionNoteInSnapshot(state.mealsData || {}, mealId, note);
 
     applySelectedDateMealsData(nextMealsData, dateStr, {
@@ -1109,17 +1139,11 @@ async function saveMealSectionNote(mealId, note) {
     });
     syncMealSectionNoteDom(mealId, note);
 
-    try {
-        await saveSelectedDateMealsData(cycleRef, dateStr, nextMealsData, {
-            preserveEmptyMealIds
-        });
-    } catch (error) {
-        applySelectedDateMealsData(previousMealsData, dateStr, {
-            preserveEmptyMealIds
-        });
-        syncMealSectionNoteDom(mealId, getMealSectionNote(previousMealsData, mealId));
-        throw error;
-    }
+    return queueMealsDataSave(cycleRef, dateStr, nextMealsData, {
+        preserveEmptyMealIds,
+        delayMs: 0,
+        localFallbackMessage: 'Комментарий сохранен на устройстве. Выгрузим его автоматически.'
+    });
 }
 
 function openMealSectionNoteModal(meal) {
@@ -2877,20 +2901,59 @@ async function waitForMealWriteAccess() {
     return canAppendItemToSelectedMeal();
 }
 
-function appendItemToSelectedMeal(item, mealId = state.currentMealId, options = {}) {
+function captureMealWriteTarget(mealId = state.currentMealId) {
     const cycleRef = getCycleDocRef();
-    const dateStr = options.dateStr || state.selectedDate;
-    if (!cycleRef || !mealId || !dateStr || !item) return false;
+    return {
+        cycleRef,
+        cycleId: String(cycleRef?.id || state.selectedCycleId || '').trim(),
+        dateStr: String(state.selectedDate || '').trim(),
+        mealId: String(mealId || '').trim()
+    };
+}
+
+function isCurrentMealWriteTarget(target = {}) {
+    return Boolean(
+        target.cycleId
+        && target.dateStr
+        && target.cycleId === String(state.selectedCycleId || '')
+        && target.dateStr === String(state.selectedDate || '')
+    );
+}
+
+function getMealsDataForWriteTarget(target = {}) {
+    if (isCurrentMealWriteTarget(target)) {
+        return normalizeMealsDataForMealUi(state.mealsData || {});
+    }
+
+    const cached = readMealDaySnapshotCache(target.dateStr, target.cycleId);
+    return normalizeMealsDataForMealUi(cached.hit ? cached.data || {} : {});
+}
+
+function appendItemToSelectedMeal(item, mealId = state.currentMealId, options = {}) {
+    const target = options.target || captureMealWriteTarget(mealId);
+    const cycleRef = options.cycleRef || target.cycleRef;
+    const cycleId = String(options.cycleId || target.cycleId || cycleRef?.id || '').trim();
+    const dateStr = String(options.dateStr || target.dateStr || '').trim();
+    const targetMealId = String(mealId || target.mealId || '').trim();
+    if (!cycleRef || !cycleId || !targetMealId || !dateStr || !item) return false;
     if (!canAppendItemToSelectedMeal()) return false;
 
-    const nextMealsData = normalizeMealsDataForMealUi(state.mealsData || {});
-    const currentItems = cloneMealItemsArray(nextMealsData[mealId]);
+    const resolvedTarget = { ...target, cycleRef, cycleId, dateStr, mealId: targetMealId };
+    const nextMealsData = getMealsDataForWriteTarget(resolvedTarget);
+    const currentItems = cloneMealItemsArray(nextMealsData[targetMealId]);
     currentItems.push({ ...item });
-    nextMealsData[mealId] = currentItems;
-    applySelectedDateMealsData(nextMealsData, dateStr);
-    rememberMealHistoryIndexItem(item);
+    nextMealsData[targetMealId] = currentItems;
+    if (isCurrentMealWriteTarget(resolvedTarget)) {
+        applySelectedDateMealsData(nextMealsData, dateStr);
+    } else {
+        updateMealLocalIndexesForDate(dateStr, nextMealsData, { cycleId });
+    }
+    rememberMealHistoryIndexItem(item, cycleId);
     invalidateMealHistoryPreviewCache();
-    queueMealsDataSave(cycleRef, dateStr, nextMealsData, options);
+    queueMealsDataSave(cycleRef, dateStr, nextMealsData, {
+        ...options,
+        cycleId
+    });
     return true;
 }
 
@@ -2952,12 +3015,15 @@ function buildMealFoodItemSnapshot(food = {}, options = {}) {
     };
 }
 
-async function addFoodSnapshotToCurrentMeal(food, grams) {
+async function addFoodSnapshotToCurrentMeal(food, grams, options = {}) {
+    const target = options.target || captureMealWriteTarget();
+    const foodId = String(options.foodId || food?.id || state.currentFoodId || '').trim();
     if (!(await waitForMealWriteAccess())) return false;
     return appendItemToSelectedMeal(buildMealFoodItemSnapshot(food, {
-        foodId: state.currentFoodId,
+        foodId,
         grams
-    }), state.currentMealId, {
+    }), target.mealId, {
+        target,
         delayMs: 260,
         errorMessage: 'Не удалось сохранить продукт в приёме'
     });
@@ -3457,12 +3523,12 @@ function createGlobalCatalogFoodCard(catalogId, row = {}, { allowAdd = true } = 
         addBtn.onclick = async (e) => {
             e.stopPropagation();
             if (addBtn.disabled) return;
+            const target = captureMealWriteTarget();
             try {
                 addBtn.disabled = true;
                 const foodId = await ensureGlobalCatalogFoodSaved(row, catalogId);
                 if (!foodId) return;
-                await getFoodsMap(true);
-                const saved = await addFoodToMeal(foodId);
+                const saved = await addFoodToMeal({ id: foodId, ...pseudoFood }, { target });
                 if (!saved) return;
                 showToast('Продукт добавлен в прием');
                 await showMealSearchAddButtonConfirm(addBtn);
@@ -12807,11 +12873,13 @@ function openMealGoalSheet(targetKey) {
 
 // ================================ КОНЕЦ СТРАНИЦА ЦЕЛЬ
 
-async function addFoodToMealFromDetails(food, grams) {
+async function addFoodToMealFromDetails(food, grams, options = {}) {
+    const target = options.target || captureMealWriteTarget();
+    const foodId = String(options.foodId || food?.id || state.currentFoodId || '').trim();
     if (!(await waitForMealWriteAccess())) return false;
     return appendItemToSelectedMeal({
         id: crypto.randomUUID(),
-        foodId: state.currentFoodId,
+        foodId,
         addedAt: Date.now(),
         grams: Number(grams || food.defaultAmount || food.baseAmount || 100),
         name: food.name || '',
@@ -12822,7 +12890,8 @@ async function addFoodToMealFromDetails(food, grams) {
         fat: Number(food.fat || 0),
         carbs: Number(food.carbs || 0),
         calories: Number(food.calories || 0)
-    }, state.currentMealId, {
+    }, target.mealId, {
+        target,
         delayMs: 260,
         errorMessage: 'Не удалось сохранить продукт в приёме'
     });
@@ -13860,6 +13929,8 @@ async function renderFoodDetails() {
        if (saveBtn.disabled) return;
 
        const newAmount = Number(amountInput.value || 0);
+       const mealWriteTarget = captureMealWriteTarget();
+       const selectedFoodId = String(state.currentFoodId || '').trim();
 
        if (!newAmount || newAmount <= 0) {
            showToast('Введите корректное количество');
@@ -13871,20 +13942,17 @@ async function renderFoodDetails() {
 
         try {
             if (isFoodsSource) {
-                if (!isGlobalImportedFood) {
-                    await updateFoodDefaultAmount(state.currentFoodId, newAmount);
-                }
-
                 const updatedFood = {
-                    ...(foodsMapCache?.[state.currentFoodId] || food || {}),
+                    ...(foodsMapCache?.[selectedFoodId] || food || {}),
+                    id: selectedFoodId,
                     defaultAmount: isGlobalImportedFood
                         ? Number(food?.defaultAmount || food?.baseAmount || 100)
                         : Number(newAmount)
                 };
 
                 if (foodsMapCache && foodsMapLibraryKey === getMealLibraryContextKey()) {
-                    foodsMapCache[state.currentFoodId] = {
-                        ...(foodsMapCache[state.currentFoodId] || {}),
+                    foodsMapCache[selectedFoodId] = {
+                        ...(foodsMapCache[selectedFoodId] || {}),
                         ...updatedFood
                     };
                 }
@@ -13894,8 +13962,17 @@ async function renderFoodDetails() {
                     return;
                 }
 
-               const saved = await addFoodSnapshotToCurrentMeal(updatedFood, newAmount);
+               const saved = await addFoodSnapshotToCurrentMeal(updatedFood, newAmount, {
+                   target: mealWriteTarget,
+                   foodId: selectedFoodId
+               });
                if (!saved) return;
+
+               if (!isGlobalImportedFood) {
+                   void updateFoodDefaultAmount(selectedFoodId, newAmount).catch((error) => {
+                       console.error('Не удалось сохранить размер порции:', error);
+                   });
+               }
 
                showToast('Продукт добавлен в прием');
 
@@ -13906,7 +13983,7 @@ async function renderFoodDetails() {
                state._mealSearchRestoreSkipCarouselSyncOnce = true;
                if (hasUnderlyingMealSearch()) {
                    popMealOverlay();
-                   patchSearchCardSubtitle(state.currentFoodId);
+                   patchSearchCardSubtitle(selectedFoodId);
                    requestActiveMealSearchRefresh();
                } else {
                    state.mealView = 'search';
@@ -13951,9 +14028,12 @@ async function renderFoodDetails() {
                    externalId: String(state.fatsecretDetails?.foodId || '')
                };
                const foodId = await addFood(payload);
+               if (!foodId) return;
                state.currentFoodId = foodId;
-               await getFoodsMap(true);
-               const saved = await addFoodSnapshotToCurrentMeal(payload, newAmount);
+               const saved = await addFoodSnapshotToCurrentMeal({ id: foodId, ...payload }, newAmount, {
+                   target: mealWriteTarget,
+                   foodId
+               });
                if (!saved) return;
                showToast('Продукт добавлен в прием');
                if (state.mealSearchReturnTab) {
@@ -13986,8 +14066,10 @@ async function renderFoodDetails() {
                );
                if (!foodId) return;
                state.currentFoodId = foodId;
-               await getFoodsMap(true);
-               const saved = await addFoodSnapshotToCurrentMeal(payload, newAmount);
+               const saved = await addFoodSnapshotToCurrentMeal({ id: foodId, ...payload }, newAmount, {
+                   target: mealWriteTarget,
+                   foodId
+               });
                if (!saved) return;
                showToast('Продукт добавлен в прием');
                if (state.mealSearchReturnTab) {
@@ -18556,6 +18638,7 @@ function renderMealSearch() {
 
             addBtn.onclick = async (e) => {
                 e.stopPropagation();
+                const target = captureMealWriteTarget();
                 try {
                     addBtn.disabled = true;
                     if (isOfflineModeActive()) {
@@ -18570,8 +18653,7 @@ function renderMealSearch() {
                     const d = snapRow.data() || {};
                     const foodId = await ensureGlobalCatalogFoodSaved(d, catalogId);
                     if (!foodId) return;
-                    await getFoodsMap(true);
-                    const saved = await addFoodToMeal(foodId);
+                    const saved = await addFoodToMeal({ id: foodId, ...pseudoFood }, { target });
                     if (!saved) return;
                     showToast('Продукт добавлен в прием');
                     await showMealSearchAddButtonConfirm(addBtn);
@@ -18773,11 +18855,12 @@ function renderMealSearch() {
 
             addBtn.onclick = async (e) => {
                 e.stopPropagation();
+                const target = captureMealWriteTarget();
                 try {
                     addBtn.disabled = true;
                     const foodId = await ensureFatSecretFoodSaved(it);
                     if (!foodId) return;
-                    const saved = await addFoodToMeal(foodId);
+                    const saved = await addFoodToMeal(foodId, { target });
                     if (!saved) return;
                     showToast('Продукт добавлен в прием');
                     await showMealSearchAddButtonConfirm(addBtn);
@@ -18904,7 +18987,6 @@ function renderMealSearch() {
         }
 
         const foodId = await addFood(payload);
-        await getFoodsMap(true);
         return foodId;
     }
 
@@ -21831,9 +21913,6 @@ async function updateFoodDefaultAmount(foodId, defaultAmount) {
     if (!foodRef) return;
 
     const patch = { defaultAmount: Number(defaultAmount || 0) };
-    await updateMealLibraryFood(foodRef, patch);
-    await syncSharedFoodToGlobalCatalogIfNeeded(foodId, patch);
-
     if (foodsMapCache && foodsMapLibraryKey === getMealLibraryContextKey() && foodsMapCache[foodId]) {
         foodsMapCache[foodId].defaultAmount = Number(defaultAmount || 0);
     }
@@ -21842,6 +21921,9 @@ async function updateFoodDefaultAmount(foodId, defaultAmount) {
     foodsPreviewCacheKey = null;
     historyPreviewCache = null;
     historyPreviewCacheKey = null;
+
+    await updateMealLibraryFood(foodRef, patch);
+    void syncSharedFoodToGlobalCatalogIfNeeded(foodId, patch);
 }
 
 function patchSearchCardSubtitle(foodId) {
@@ -21942,7 +22024,8 @@ function prependRecipeCardToSearchDOM(recipe) {
     setTimeout(() => initMealSwipe(), 0);
 }
 
-async function addFoodToMeal(foodOrId) {
+async function addFoodToMeal(foodOrId, options = {}) {
+    const target = options.target || captureMealWriteTarget();
     const directFood = foodOrId && typeof foodOrId === 'object' ? foodOrId : null;
     const foodId = String(directFood?.id || foodOrId || '').trim();
     let food = directFood;
@@ -21964,7 +22047,8 @@ async function addFoodToMeal(foodOrId) {
     if (!(await waitForMealWriteAccess())) return false;
     return appendItemToSelectedMeal(buildMealFoodItemSnapshot(food, {
         foodId
-    }), state.currentMealId, {
+    }), target.mealId, {
+        target,
         delayMs: 260,
         errorMessage: 'Не удалось сохранить продукт в приёме'
     });
@@ -22015,8 +22099,45 @@ async function subscribeMeals() {
     if (!cycleRef) return;
 
     const mealRef = doc(cycleRef, 'meals', selectedDateAtSubscribe);
+    const cycleIdAtSubscribe = String(cycleRef.id || state.selectedCycleId || '').trim();
+    const pendingLocalSnapshot = readMealDaySnapshotCache(
+        selectedDateAtSubscribe,
+        cycleIdAtSubscribe
+    );
+    if (pendingLocalSnapshot.hit && pendingLocalSnapshot.pendingWrite) {
+        rememberOptimisticMealSnapshot(mealRef.path, pendingLocalSnapshot.data || {});
+    }
 
     resetMealsListener();
+
+    const applySubscribedSnapshot = async (incomingData) => {
+        if (selectedDateAtSubscribe !== state.selectedDate) return;
+
+        const resolved = resolveIncomingMealSnapshot(mealRef.path, incomingData);
+        const data = normalizeMealsDataForMealUi(resolved.data || {}, {
+            preserveEmptyMealIds: getExtraMealKeysFromData(state.mealsData || {})
+        });
+        const keepExistingRender = (
+            mealsDataLoadedDate === selectedDateAtSubscribe
+            && (resolved.pending || resolved.acknowledged)
+            && areMealSnapshotsEqual(state.mealsData || {}, data)
+        );
+        state.mealsData = data;
+        mealsDataLoadedDate = selectedDateAtSubscribe;
+        const hasFoodForSelectedDate = hasAnyFoodInDoc(data);
+        updateMealLocalIndexesForDate(selectedDateAtSubscribe, data, {
+            cycleId: cycleIdAtSubscribe,
+            pendingWrite: resolved.pending
+        });
+        applyWeekRowPresence({ [selectedDateAtSubscribe]: hasFoodForSelectedDate });
+        if (!keepExistingRender) {
+            initOpenStateForCurrentDay(data);
+            syncMealSectionStructure(data);
+            await renderMeals(data);
+        }
+        setMealMainLoadingState(false);
+        scheduleMealRootScrollAvailabilitySync();
+    };
 
     try {
         const cachedSnap = await getDocFromCache(mealRef);
@@ -22024,18 +22145,7 @@ async function subscribeMeals() {
             const cachedData = normalizeMealsDataForMealUi(cachedSnap.data() || {}, {
                 preserveEmptyMealIds: getExtraMealKeysFromData(state.mealsData || {})
             });
-            state.mealsData = cachedData;
-            mealsDataLoadedDate = selectedDateAtSubscribe;
-            initOpenStateForCurrentDay(cachedData);
-            const hasFoodForSelectedDate = hasAnyFoodInDoc(cachedData);
-            updateMealLocalIndexesForDate(selectedDateAtSubscribe, cachedData, {
-                emit: false
-            });
-            applyWeekRowPresence({ [selectedDateAtSubscribe]: hasFoodForSelectedDate });
-            syncMealSectionStructure(cachedData);
-            await renderMeals(cachedData);
-            setMealMainLoadingState(false);
-            scheduleMealRootScrollAvailabilitySync();
+            await applySubscribedSnapshot(cachedData);
         }
     } catch (_) { /* no cache hit */ }
 
@@ -22045,16 +22155,7 @@ async function subscribeMeals() {
         const data = normalizeMealsDataForMealUi(docSnap.exists() ? docSnap.data() : {}, {
             preserveEmptyMealIds: getExtraMealKeysFromData(state.mealsData || {})
         });
-        state.mealsData = data;
-        mealsDataLoadedDate = selectedDateAtSubscribe;
-        initOpenStateForCurrentDay(data);
-        const hasFoodForSelectedDate = hasAnyFoodInDoc(data);
-        updateMealLocalIndexesForDate(selectedDateAtSubscribe, data);
-        applyWeekRowPresence({ [selectedDateAtSubscribe]: hasFoodForSelectedDate });
-        syncMealSectionStructure(data);
-        await renderMeals(data);
-        setMealMainLoadingState(false);
-        scheduleMealRootScrollAvailabilitySync();
+        await applySubscribedSnapshot(data);
     });
 }
 

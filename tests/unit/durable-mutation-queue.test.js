@@ -124,6 +124,54 @@ describe('durable mutation queue', () => {
         expect(savedExercises[0].sets).toHaveLength(12);
     });
 
+    it('keeps immediate exercise edits when a new program has not been uploaded yet', async () => {
+        const firestore = { id: 'test-db' };
+        const ownerUid = `owner-new-program-${Date.now()}`;
+        const path = `artifacts/app/users/${ownerUid}/cycles/cycle-1/programs/program-new`;
+        const key = `firestore:${path}`;
+
+        await queue.scheduleDurableFirestoreMutation({
+            key,
+            firestore,
+            ownerUid,
+            operation: 'set',
+            path,
+            data: {
+                name: 'New training',
+                exercises: []
+            },
+            reconcileMode: 'create-if-absent',
+            delayMs: 60_000
+        });
+        await queue.scheduleDurableFirestoreMutation({
+            key,
+            firestore,
+            ownerUid,
+            operation: 'update',
+            path,
+            data: {
+                exercises: [{
+                    id: 'exercise-1',
+                    sets: [{ weight: '100', reps: '10' }]
+                }]
+            },
+            delayMs: 60_000
+        });
+
+        const pendingItems = await queue.listPendingDurableFirestoreMutations({ ownerUid });
+        expect(pendingItems).toHaveLength(1);
+        await queue.flushDurableFirestoreMutations({ firestore, ownerUid });
+
+        expect(firestoreMocks.setDoc).toHaveBeenCalledOnce();
+        expect(firestoreMocks.setDoc.mock.calls[0][1]).toMatchObject({
+            name: 'New training',
+            exercises: [{
+                id: 'exercise-1',
+                sets: [{ weight: '100', reps: '10' }]
+            }]
+        });
+    });
+
     it('persists and commits an atomic batch', async () => {
         const firestore = { id: 'test-db' };
         await queue.scheduleDurableFirestoreBatch({
@@ -397,5 +445,43 @@ describe('durable mutation queue', () => {
             ownerUid
         });
         expect(settledState.state).toBe('settled');
+    });
+
+    it('keeps a mutation in fallback storage when IndexedDB is temporarily unavailable', async () => {
+        const storageValues = new Map();
+        vi.stubGlobal('localStorage', {
+            getItem: vi.fn((key) => storageValues.get(String(key)) ?? null),
+            setItem: vi.fn((key, value) => storageValues.set(String(key), String(value))),
+            removeItem: vi.fn((key) => storageValues.delete(String(key)))
+        });
+        const transactionSpy = vi.spyOn(IDBDatabase.prototype, 'transaction')
+            .mockImplementation(() => {
+                throw new Error('database connection is closing');
+            });
+        const firestore = { id: 'test-db' };
+        const ownerUid = `owner-idb-fallback-${Date.now()}`;
+
+        try {
+            const queued = await queue.scheduleDurableFirestoreMutation({
+                key: 'meals:idb-fallback',
+                firestore,
+                ownerUid,
+                operation: 'set',
+                path: `artifacts/app/users/${ownerUid}/cycles/cycle-1/meals/2026-09-02`,
+                data: { mealNotes: { meal1: '16.00' } },
+                delayMs: 60_000
+            });
+
+            expect(queued.persisted).toBe(true);
+            expect([...storageValues.values()].join('')).toContain('meals:idb-fallback');
+        } finally {
+            transactionSpy.mockRestore();
+        }
+
+        const pending = await queue.listPendingDurableFirestoreMutations({ ownerUid });
+        expect(pending).toHaveLength(1);
+        await queue.flushDurableFirestoreMutations({ firestore, ownerUid });
+        expect(await queue.listPendingDurableFirestoreMutations({ ownerUid })).toHaveLength(0);
+        vi.unstubAllGlobals();
     });
 });

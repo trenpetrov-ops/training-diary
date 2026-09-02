@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
     getMealIndexedCacheRecordSync,
     reconcileMealCycleDaySnapshots,
@@ -38,5 +38,27 @@ describe('meal IndexedDB reconciliation', () => {
 
         expect(removed).toEqual([]);
         expect(getMealIndexedCacheRecordSync('day:cycle-b:2026-07-04')).toBeTruthy();
+    });
+
+    it('reopens IndexedDB when a cached connection becomes invalid', async () => {
+        const originalTransaction = IDBDatabase.prototype.transaction;
+        const transactionSpy = vi.spyOn(IDBDatabase.prototype, 'transaction')
+            .mockImplementationOnce(() => {
+                throw new Error('database connection is closing');
+            })
+            .mockImplementation(function (...args) {
+                return originalTransaction.apply(this, args);
+            });
+
+        try {
+            const saved = await setMealIndexedCacheRecord('day:cycle-c:2026-09-02', {
+                meal1: [{ id: 'saved-after-reopen' }]
+            });
+            expect(saved).toBe(true);
+            expect(getMealIndexedCacheRecordSync('day:cycle-c:2026-09-02'))
+                .toEqual({ meal1: [{ id: 'saved-after-reopen' }] });
+        } finally {
+            transactionSpy.mockRestore();
+        }
     });
 });

@@ -36,6 +36,8 @@ import { buildDurableMutationChangeSummary } from './sync-change-summary.js';
 
 const DB_NAME = 'training-diary-durable-mutations-v1';
 const STORE_NAME = 'mutations';
+const FALLBACK_STORAGE_KEY = 'training-diary-durable-mutations-fallback-v1';
+const INDEXED_DB_TIMEOUT_MS = 4_000;
 
 const timers = new Map();
 const reconciliationTimers = new Map();
@@ -44,11 +46,13 @@ const mutationScheduleChains = new Map();
 const errorHandlers = new Map();
 const queueListeners = new Set();
 let dbPromise = null;
+let activeDb = null;
 let activeFirestore = null;
 let activeOwnerUid = '';
 let revisionCounter = 0;
 const TRANSFORM_MARKER = '__tdFirestoreTransform';
 const TIMESTAMP_MARKER = '__tdFirestoreTimestamp';
+const DATE_MARKER = '__tdFirestoreDate';
 const RETRY_DELAYS_MS = Object.freeze([
     5_000,
     15_000,
@@ -159,7 +163,12 @@ function encodeFirestoreValue(value) {
         };
     }
 
-    if (value instanceof Date) return value;
+    if (value instanceof Date) {
+        return {
+            [DATE_MARKER]: true,
+            value: value.toISOString()
+        };
+    }
     return Object.fromEntries(
         Object.entries(value).map(([key, item]) => [key, encodeFirestoreValue(item)])
     );
@@ -170,12 +179,18 @@ function decodeFirestoreValue(value) {
         return value.map((item) => decodeFirestoreValue(item));
     }
     if (!value || typeof value !== 'object') return value;
+    if (value instanceof Date) return value;
 
     if (value[TIMESTAMP_MARKER] === true) {
         return new Timestamp(
             Number(value.seconds) || 0,
             Number(value.nanoseconds) || 0
         );
+    }
+
+    if (value[DATE_MARKER] === true) {
+        const parsed = new Date(String(value.value || ''));
+        return Number.isNaN(parsed.getTime()) ? null : parsed;
     }
 
     const method = String(value[TRANSFORM_MARKER] || '');
@@ -372,11 +387,41 @@ function getRecordRetryDelayMs(record = {}, options = {}) {
     return Math.max(0, nextRetryAt - Date.now());
 }
 
-function wrapRequest(request) {
+function createIndexedDbTimeoutError(context = 'request') {
+    const error = new Error(`durable_mutation_indexeddb_${context}_timeout`);
+    error.code = 'indexeddb/timeout';
+    return error;
+}
+
+function wrapRequest(request, timeoutMs = INDEXED_DB_TIMEOUT_MS) {
     return new Promise((resolve, reject) => {
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error || new Error('durable_mutation_request_failed'));
+        let settled = false;
+        const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            reject(createIndexedDbTimeoutError('request'));
+        }, timeoutMs);
+        const finish = (callback) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            callback();
+        };
+        request.onsuccess = () => finish(() => resolve(request.result));
+        request.onerror = () => finish(() => reject(
+            request.error || new Error('durable_mutation_request_failed')
+        ));
     });
+}
+
+function invalidateDbConnection(db = null) {
+    if (!db || activeDb === db) {
+        dbPromise = null;
+        activeDb = null;
+    }
+    try {
+        db?.close?.();
+    } catch (_) {}
 }
 
 function openDb() {
@@ -384,6 +429,19 @@ function openDb() {
     if (!dbPromise) {
         dbPromise = new Promise((resolve, reject) => {
             const request = indexedDB.open(DB_NAME, 1);
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                resolve(null);
+            }, INDEXED_DB_TIMEOUT_MS);
+            const finish = (callback) => {
+                if (settled) return false;
+                settled = true;
+                clearTimeout(timer);
+                callback();
+                return true;
+            };
             request.onupgradeneeded = () => {
                 const db = request.result;
                 if (!db.objectStoreNames.contains(STORE_NAME)) {
@@ -391,15 +449,93 @@ function openDb() {
                     store.createIndex('byOwnerUid', 'ownerUid', { unique: false });
                 }
             };
-            request.onsuccess = () => resolve(request.result);
-            request.onerror = () => reject(request.error || new Error('durable_mutation_db_failed'));
+            request.onsuccess = () => {
+                const db = request.result;
+                if (!finish(() => resolve(db))) {
+                    try { db.close(); } catch (_) {}
+                    return;
+                }
+                activeDb = db;
+                db.onversionchange = () => invalidateDbConnection(db);
+                db.onclose = () => {
+                    if (activeDb === db) {
+                        dbPromise = null;
+                        activeDb = null;
+                    }
+                };
+            };
+            request.onerror = () => finish(() => reject(
+                request.error || new Error('durable_mutation_db_failed')
+            ));
+            request.onblocked = () => finish(() => resolve(null));
         }).catch((error) => {
             console.warn('[durable-mutations] IndexedDB unavailable:', error);
             dbPromise = null;
             return null;
+        }).then((db) => {
+            if (!db) dbPromise = null;
+            return db;
         });
     }
     return dbPromise;
+}
+
+function canUseFallbackStorage() {
+    try {
+        return typeof localStorage !== 'undefined';
+    } catch (_) {
+        return false;
+    }
+}
+
+function readFallbackMutations() {
+    if (!canUseFallbackStorage()) return {};
+    try {
+        const parsed = JSON.parse(localStorage.getItem(FALLBACK_STORAGE_KEY) || '{}');
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch (_) {
+        return {};
+    }
+}
+
+function writeFallbackMutations(records) {
+    if (!canUseFallbackStorage()) return false;
+    try {
+        const keys = Object.keys(records || {});
+        if (keys.length === 0) {
+            localStorage.removeItem(FALLBACK_STORAGE_KEY);
+        } else {
+            localStorage.setItem(FALLBACK_STORAGE_KEY, JSON.stringify(records));
+        }
+        return true;
+    } catch (error) {
+        console.warn('[durable-mutations] fallback storage unavailable:', error);
+        return false;
+    }
+}
+
+function putFallbackMutation(record) {
+    if (!record?.key) return false;
+    const records = readFallbackMutations();
+    records[String(record.key)] = record;
+    return writeFallbackMutations(records);
+}
+
+function deleteFallbackMutation(key) {
+    const normalizedKey = String(key || '');
+    if (!normalizedKey) return false;
+    const records = readFallbackMutations();
+    if (!Object.prototype.hasOwnProperty.call(records, normalizedKey)) return true;
+    delete records[normalizedKey];
+    return writeFallbackMutations(records);
+}
+
+function getFallbackMutation(key) {
+    return readFallbackMutations()[String(key || '')] || null;
+}
+
+function listFallbackMutations() {
+    return Object.values(readFallbackMutations()).filter((record) => record?.key);
 }
 
 function extractOwnerUid(path) {
@@ -567,27 +703,79 @@ function coalesceMutation(previous, next) {
     };
 }
 
+async function runIndexedDbRequest(mode, createRequest, retries = 1) {
+    let lastError = null;
+    for (let attempt = 0; attempt <= retries; attempt += 1) {
+        const db = await openDb();
+        if (!db) {
+            lastError = new Error('durable_mutation_indexeddb_unavailable');
+            lastError.code = 'indexeddb/unavailable';
+            break;
+        }
+        try {
+            const tx = db.transaction(STORE_NAME, mode);
+            return await wrapRequest(createRequest(tx.objectStore(STORE_NAME)));
+        } catch (error) {
+            lastError = error;
+            invalidateDbConnection(db);
+        }
+    }
+    if (lastError) throw lastError;
+    return null;
+}
+
+function pickNewestMutation(left, right) {
+    if (!left) return right || null;
+    if (!right) return left;
+    const leftUpdatedAt = Number(left.updatedAt || left.createdAt || 0);
+    const rightUpdatedAt = Number(right.updatedAt || right.createdAt || 0);
+    if (rightUpdatedAt !== leftUpdatedAt) return rightUpdatedAt > leftUpdatedAt ? right : left;
+    return String(right.revision || '') > String(left.revision || '') ? right : left;
+}
+
 async function putMutation(record) {
-    const db = await openDb();
-    if (!db) return false;
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    await wrapRequest(tx.objectStore(STORE_NAME).put(record));
-    emitQueueChange('upserted', record);
-    return true;
+    try {
+        await runIndexedDbRequest('readwrite', (store) => store.put(record));
+        deleteFallbackMutation(record?.key);
+        emitQueueChange('upserted', record);
+        return true;
+    } catch (error) {
+        console.warn('[durable-mutations] IndexedDB write failed, using fallback:', error);
+    }
+
+    const persisted = putFallbackMutation(record);
+    if (persisted) emitQueueChange('upserted', record);
+    return persisted;
 }
 
 async function getMutation(key) {
-    const db = await openDb();
-    if (!db) return null;
-    const tx = db.transaction(STORE_NAME, 'readonly');
-    return wrapRequest(tx.objectStore(STORE_NAME).get(String(key))).catch(() => null);
+    let indexedRecord = null;
+    try {
+        indexedRecord = await runIndexedDbRequest(
+            'readonly',
+            (store) => store.get(String(key))
+        );
+    } catch (error) {
+        console.warn('[durable-mutations] IndexedDB read failed, using fallback:', error);
+    }
+    const resolved = pickNewestMutation(indexedRecord, getFallbackMutation(key));
+    return resolved?.__deleted === true ? null : resolved;
 }
 
 async function listMutations() {
-    const db = await openDb();
-    if (!db) return [];
-    const tx = db.transaction(STORE_NAME, 'readonly');
-    return wrapRequest(tx.objectStore(STORE_NAME).getAll()).catch(() => []);
+    let indexedRecords = [];
+    try {
+        indexedRecords = await runIndexedDbRequest('readonly', (store) => store.getAll()) || [];
+    } catch (error) {
+        console.warn('[durable-mutations] IndexedDB list failed, using fallback:', error);
+    }
+
+    const merged = new Map();
+    [...indexedRecords, ...listFallbackMutations()].forEach((record) => {
+        if (!record?.key) return;
+        merged.set(record.key, pickNewestMutation(merged.get(record.key), record));
+    });
+    return [...merged.values()].filter((record) => record?.__deleted !== true);
 }
 
 function mutationTouchesPath(record = {}, path = '') {
@@ -672,13 +860,29 @@ export async function getDurableMutationDependencyState(dependency = null, optio
 }
 
 async function deleteMutationIfCurrent(key, revision) {
-    const db = await openDb();
-    if (!db) return;
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    const store = tx.objectStore(STORE_NAME);
-    const current = await wrapRequest(store.get(String(key))).catch(() => null);
+    const normalizedKey = String(key);
+    const current = await getMutation(normalizedKey);
     if (current?.revision !== revision) return;
-    await wrapRequest(store.delete(String(key)));
+
+    let indexedDbDeleted = false;
+    try {
+        await runIndexedDbRequest('readwrite', (store) => store.delete(normalizedKey));
+        indexedDbDeleted = true;
+    } catch (error) {
+        console.warn('[durable-mutations] IndexedDB delete failed, keeping tombstone:', error);
+    }
+
+    if (indexedDbDeleted) {
+        deleteFallbackMutation(normalizedKey);
+    } else {
+        putFallbackMutation({
+            key: normalizedKey,
+            revision: `deleted-${Date.now()}`,
+            __deleted: true,
+            createdAt: Number(current.createdAt || 0),
+            updatedAt: Date.now()
+        });
+    }
     emitQueueChange('deleted', current);
 }
 

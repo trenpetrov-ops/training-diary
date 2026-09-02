@@ -1,10 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     getAppShellCacheKey,
+    getProgramExercisesDraftSignature,
     isAppDataListenerContextCurrent,
+    isProgramExercisesDraftSessionCurrent,
+    readProgramExercisesDraft,
     readAppShellSnapshot,
     reconcileAppShellSnapshotItems,
     reconcileTrainerClientsSnapshot,
+    removeProgramExercisesDraft,
+    writeProgramExercisesDraft,
     writeAppShellSnapshot
 } from '../../offline/app-shell-cache.js';
 
@@ -57,6 +62,65 @@ describe('app shell cache', () => {
         };
 
         expect(writeAppShellSnapshot('profile', 'user-1', '', { firstName: 'Иван' }, { storage })).toBe(false);
+    });
+
+    it('keeps the latest program exercises across an immediate app restart', () => {
+        const storage = createStorage();
+        const path = 'artifacts/app/users/user-1/cycles/cycle-1/programs/program-1';
+        const initialExercises = [{
+            id: 'exercise-1',
+            sets: [{ weight: '', reps: '' }]
+        }];
+        const latestExercises = [{
+            id: 'exercise-1',
+            sets: [
+                { weight: '100', reps: '10' },
+                { weight: '105', reps: '8' }
+            ]
+        }];
+
+        expect(writeProgramExercisesDraft(
+            'user-1',
+            path,
+            initialExercises,
+            { sessionVersion: 7, originDeviceId: 'phone-1' },
+            { storage }
+        )).toBe(true);
+        expect(writeProgramExercisesDraft(
+            'user-1',
+            path,
+            latestExercises,
+            { sessionVersion: 7, originDeviceId: 'phone-1' },
+            { storage }
+        )).toBe(true);
+
+        const restored = readProgramExercisesDraft('user-1', path, { storage });
+        expect(restored.exercises).toEqual(latestExercises);
+        expect(restored.signature).toBe(getProgramExercisesDraftSignature(latestExercises));
+        expect(isProgramExercisesDraftSessionCurrent(restored, {
+            sessionVersion: 7,
+            originDeviceId: 'phone-1'
+        })).toBe(true);
+
+        removeProgramExercisesDraft('user-1', path, { storage });
+        expect(readProgramExercisesDraft('user-1', path, { storage })).toBeNull();
+    });
+
+    it('does not restore a program draft from a transferred session', () => {
+        const draft = {
+            sessionVersion: 7,
+            originDeviceId: 'phone-1',
+            exercises: []
+        };
+
+        expect(isProgramExercisesDraftSessionCurrent(draft, {
+            sessionVersion: 8,
+            originDeviceId: 'phone-1'
+        })).toBe(false);
+        expect(isProgramExercisesDraftSessionCurrent(draft, {
+            sessionVersion: 7,
+            originDeviceId: 'pc-1'
+        })).toBe(false);
     });
 
     it('does not remove an open item because of an incomplete cache snapshot', () => {

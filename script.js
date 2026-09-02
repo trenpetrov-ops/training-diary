@@ -13,6 +13,10 @@ import {
 import { resolveSwipePanAxis } from './gestures.js';
 import { deriveAppViewPolicy } from './ui/app-view-policy.js';
 import {
+    isTrainingReorderDomCurrent,
+    TRAINING_REORDER_SAFETY_TIMEOUT_MS
+} from './ui/training-reorder-lifecycle.js';
+import {
     attachSwipeRow,
     closeSwipeRowVisual,
     SWIPE_SPRING_EASE,
@@ -356,11 +360,16 @@ import {
 } from "firebase/storage";
 import { initNetworkMonitoring, getNetworkStatusSnapshot, subscribeNetworkStatus, isNetworkOffline } from './offline/network-status.js';
 import {
+    getProgramExercisesDraftSignature,
     isAppDataListenerContextCurrent,
+    isProgramExercisesDraftSessionCurrent,
     isTransientAppShellSnapshot,
+    readProgramExercisesDraft,
     reconcileAppShellSnapshotItems,
     reconcileTrainerClientsSnapshot,
     readAppShellSnapshot,
+    removeProgramExercisesDraft,
+    writeProgramExercisesDraft,
     writeAppShellSnapshot
 } from './offline/app-shell-cache.js';
 import { getSyncStatusSnapshot, subscribeSyncStatus } from './offline/sync-status.js';
@@ -1128,20 +1137,114 @@ let state = {
 };
 window.state = state;
 
-const pendingProgramExercisesById = new Map();
+const pendingProgramExercisesByPath = new Map();
+const restoredProgramExerciseDraftSaves = new Set();
 
 function getProgramExercisesSignature(exercises) {
-    return JSON.stringify(Array.isArray(exercises) ? exercises : []);
+    return getProgramExercisesDraftSignature(exercises);
 }
 
-function mergePendingProgramExercises(nextPrograms) {
+function getProgramExercisesDocumentPath(programsCollection, programId) {
+    const collectionPath = String(programsCollection?.path || '').trim();
+    const normalizedProgramId = String(programId || '').trim();
+    return collectionPath && normalizedProgramId
+        ? `${collectionPath}/${normalizedProgramId}`
+        : '';
+}
+
+function getProgramExercisesPendingKey(programsCollection, programId) {
+    return getProgramExercisesDocumentPath(programsCollection, programId)
+        || `${String(getCurrentAuthUid() || '')}:${String(programId || '')}`;
+}
+
+function getCurrentProgramDraftSessionContext() {
+    const ownerUid = getCurrentAuthUid();
+    return {
+        ownerUid,
+        ...getSessionWriteRecordContext(ownerUid)
+    };
+}
+
+function restoreProgramExercisesDraft(programsCollection, program) {
+    const documentPath = getProgramExercisesDocumentPath(programsCollection, program?.id);
+    const context = getCurrentProgramDraftSessionContext();
+    if (!documentPath || !context.ownerUid) return null;
+
+    const draft = readProgramExercisesDraft(context.ownerUid, documentPath);
+    if (!isProgramExercisesDraftSessionCurrent(draft, context)) return null;
+
+    const pendingKey = getProgramExercisesPendingKey(programsCollection, program.id);
+    const pending = {
+        documentPath,
+        exercises: cloneProgramExercisesSnapshot(draft.exercises),
+        signature: draft.signature || getProgramExercisesSignature(draft.exercises)
+    };
+    pendingProgramExercisesByPath.set(pendingKey, pending);
+
+    const restoreKey = `${documentPath}:${pending.signature}`;
+    if (!restoredProgramExerciseDraftSaves.has(restoreKey)) {
+        restoredProgramExerciseDraftSaves.add(restoreKey);
+        void queueProgramExercisesSaveViaRepository(
+            programsCollection,
+            program.id,
+            pending.exercises,
+            {
+                delayMs: 0,
+                errorMessage: 'Не удалось восстановить изменения тренировки',
+                onError: (_error, errorMessage) => showToast(errorMessage)
+            }
+        );
+    }
+
+    return pending;
+}
+
+function confirmProgramExercisesDrafts(snapshot, programsCollection) {
+    if (!snapshot || snapshot.metadata?.fromCache === true) return;
+    const ownerUid = getCurrentAuthUid();
+    if (!ownerUid) return;
+
+    snapshot.docs.forEach((programSnapshot) => {
+        if (programSnapshot.metadata?.hasPendingWrites === true) return;
+        const documentPath = getProgramExercisesDocumentPath(programsCollection, programSnapshot.id);
+        const pendingKey = getProgramExercisesPendingKey(programsCollection, programSnapshot.id);
+        const draft = readProgramExercisesDraft(ownerUid, documentPath);
+        const pending = pendingProgramExercisesByPath.get(pendingKey);
+        const expectedSignature = String(draft?.signature || pending?.signature || '');
+        if (!expectedSignature) return;
+
+        const serverSignature = getProgramExercisesSignature(programSnapshot.data()?.exercises);
+        if (serverSignature !== expectedSignature) return;
+
+        pendingProgramExercisesByPath.delete(pendingKey);
+        removeProgramExercisesDraft(ownerUid, documentPath);
+        restoredProgramExerciseDraftSaves.delete(`${documentPath}:${expectedSignature}`);
+    });
+}
+
+function clearProgramExercisesDraft(programsCollection, programId) {
+    const documentPath = getProgramExercisesDocumentPath(programsCollection, programId);
+    const pendingKey = getProgramExercisesPendingKey(programsCollection, programId);
+    const ownerUid = getCurrentAuthUid();
+    const pending = pendingProgramExercisesByPath.get(pendingKey);
+    pendingProgramExercisesByPath.delete(pendingKey);
+    if (ownerUid && documentPath) {
+        removeProgramExercisesDraft(ownerUid, documentPath);
+    }
+    if (pending?.signature && documentPath) {
+        restoredProgramExerciseDraftSaves.delete(`${documentPath}:${pending.signature}`);
+    }
+}
+
+function mergePendingProgramExercises(nextPrograms, programsCollection) {
     const incomingPrograms = Array.isArray(nextPrograms) ? nextPrograms : [];
     return incomingPrograms.map((program) => {
-        const pending = pendingProgramExercisesById.get(program.id);
+        const pendingKey = getProgramExercisesPendingKey(programsCollection, program.id);
+        const pending = pendingProgramExercisesByPath.get(pendingKey)
+            || restoreProgramExercisesDraft(programsCollection, program);
         if (!pending) return program;
 
         if (getProgramExercisesSignature(program.exercises) === pending.signature) {
-            pendingProgramExercisesById.delete(program.id);
             return program;
         }
 
@@ -1193,12 +1296,29 @@ function reconcileProgramStateObjects(currentPrograms, nextPrograms) {
 
 function queueProgramExercisesSave(programId, exercises, options = {}) {
     const snapshot = cloneProgramExercisesSnapshot(exercises);
-    pendingProgramExercisesById.set(programId, {
+    const programsCollection = getUserProgramsCollection();
+    const documentPath = getProgramExercisesDocumentPath(programsCollection, programId);
+    const pendingKey = getProgramExercisesPendingKey(programsCollection, programId);
+    const context = getCurrentProgramDraftSessionContext();
+    const signature = getProgramExercisesSignature(snapshot);
+    pendingProgramExercisesByPath.set(pendingKey, {
+        documentPath,
         exercises: snapshot,
-        signature: getProgramExercisesSignature(snapshot)
+        signature
     });
+    if (context.ownerUid && documentPath) {
+        const persisted = writeProgramExercisesDraft(
+            context.ownerUid,
+            documentPath,
+            snapshot,
+            context
+        );
+        if (!persisted) {
+            console.warn('[program-exercises-draft] local snapshot could not be persisted:', documentPath);
+        }
+    }
 
-    return queueProgramExercisesSaveViaRepository(getUserProgramsCollection(), programId, snapshot, {
+    return queueProgramExercisesSaveViaRepository(programsCollection, programId, snapshot, {
         ...options,
         onError: (_error, errorMessage) => {
             showToast(errorMessage);
@@ -6230,7 +6350,7 @@ function openProgramMenuModal(program) {
                     { ownerUid: getCurrentAuthUid() }
                 );
             }
-            pendingProgramExercisesById.delete(program.id);
+            clearProgramExercisesDraft(programsCollection, program.id);
             state.programs = (state.programs || []).filter((item) => item.id !== program.id);
             if (state.selectedProgramIdForDetails === program.id) {
                 state.selectedProgramIdForDetails = null;
@@ -6626,6 +6746,10 @@ export function prepareKeyboardDockedModal(overlay, host) {
 export function presentKeyboardDockedModal(overlay, host, options = {}) {
     if (!overlay || !host) return;
 
+    // A modal and a drag preview must never coexist. On iOS a delayed click can
+    // otherwise open the editor before the long-press cleanup receives touchend.
+    cancelActiveTrainingReorders();
+
     const focusTarget = options.focusTarget || null;
     const focusDelayMs = Math.max(0, Number(options.focusDelayMs) || 0);
     const selectText = Boolean(options.selectText);
@@ -6647,6 +6771,8 @@ export function presentKeyboardDockedModal(overlay, host, options = {}) {
 }
 
 function openEditSetModal(programId, exerciseId, setIndex, currentSet) {
+    cancelActiveTrainingReorders();
+
     const overlay = document.createElement('div');
     overlay.className = 'modal-overlay';
 
@@ -9358,8 +9484,8 @@ async function saveExerciseNote(programId, exerciseId, note, media = []) {
     const programDocPath = programsCollection ? doc(programsCollection, programId).path : '';
 
     try {
-        await updateProgramDocument(programsCollection, programId, {
-            exercises: cleanedExercises
+        await queueProgramExercisesSave(programId, cleanedExercises, {
+            errorMessage: 'Не удалось сохранить комментарий'
         });
         await attachPendingMediaTargetsByUrls(media.map(getTrainingMediaItemUrl), {
             type: 'program-exercise-media',
@@ -9385,8 +9511,29 @@ async function saveExerciseNote(programId, exerciseId, note, media = []) {
 let __openSwipeRoot = null;
 let __activeExerciseReorder = null;
 let __activeSetReorder = null;
+const __pendingTrainingReorderCancels = new Set();
 
 let __activeProgramReorder = null;
+
+function clearTrainingReorderSafetyTimer(active) {
+  if (!active?.safetyTimerId) return;
+  window.clearTimeout(active.safetyTimerId);
+  active.safetyTimerId = 0;
+}
+
+function armTrainingReorderSafetyTimer(active) {
+  if (!active) return;
+  clearTrainingReorderSafetyTimer(active);
+  active.safetyTimerId = window.setTimeout(() => {
+    if (
+      __activeSetReorder === active
+      || __activeExerciseReorder === active
+      || __activeProgramReorder === active
+    ) {
+      cancelActiveTrainingReorders();
+    }
+  }, TRAINING_REORDER_SAFETY_TIMEOUT_MS);
+}
 
 function __createExerciseReorderPlaceholder(fromEl) {
   const ph = document.createElement('div');
@@ -9447,6 +9594,8 @@ function __createSetReorderGhost(fromEl, rect) {
   const ghost = fromEl.cloneNode(true);
   ghost.classList.add('set-reorder-ghost');
   ghost.classList.remove('open', 'open-left', 'open-right', 'set-row-pressed');
+  ghost.setAttribute('aria-hidden', 'true');
+  ghost.querySelector('.set-swipe-actions')?.remove();
   const swipeContent = ghost.querySelector('.set-swipe-content');
   if (swipeContent instanceof HTMLElement) {
     swipeContent.style.transform = 'translate3d(0, 0, 0)';
@@ -9628,6 +9777,7 @@ async function finishSetReorder(saveChanges = true) {
   if (!active) return;
 
   __activeSetReorder = null;
+  clearTrainingReorderSafetyTimer(active);
   active.cancelInputListeners?.();
 
   if (active.ghostEl) {
@@ -9716,6 +9866,7 @@ function attachSetReorderLongPress({ setRow, selectedProgram, exercise }) {
   let startY = 0;
   let lastY = 0;
   let reorderStarted = false;
+  const longPressDelayMs = 500;
 
   const clearPressTimer = () => {
     if (!pressTimer) return;
@@ -9724,10 +9875,26 @@ function attachSetReorderLongPress({ setRow, selectedProgram, exercise }) {
   };
 
   const beginReorder = () => {
-    if (__activeSetReorder || __activeExerciseReorder || !setRow.parentElement) return;
-    if (setRow.classList.contains('open') || setRow.classList.contains('open-left') || setRow.classList.contains('open-right')) return;
+    pressTimer = null;
+    const parentEl = setRow.parentElement;
+    if (document.querySelector(`.${MODAL_TEXT_INPUT_CLASS}`)) {
+      cancelSetReorderInput();
+      return;
+    }
+    if (
+      __activeSetReorder
+      || __activeExerciseReorder
+      || !isTrainingReorderDomCurrent({ itemEl: setRow, parentEl, handleEl: setRow })
+      || setRow.classList.contains('open')
+      || setRow.classList.contains('open-left')
+      || setRow.classList.contains('open-right')
+    ) {
+      cancelSetReorderInput();
+      return;
+    }
 
     reorderStarted = true;
+    setRow._preventClick = true;
 
     try {
       if (pointerId != null) setRow.setPointerCapture?.(pointerId);
@@ -9735,7 +9902,6 @@ function attachSetReorderLongPress({ setRow, selectedProgram, exercise }) {
       /* noop */
     }
 
-    const parentEl = setRow.parentElement;
     const rect = setRow.getBoundingClientRect();
     const placeholderEl = __createSetReorderPlaceholder(setRow);
     parentEl.insertBefore(placeholderEl, setRow);
@@ -9773,6 +9939,7 @@ function attachSetReorderLongPress({ setRow, selectedProgram, exercise }) {
       restoreSetStyle,
       cancelInputListeners: cancelSetReorderInput
     };
+    armTrainingReorderSafetyTimer(__activeSetReorder);
 
     setRow.classList.add('set-row--reorder-active', 'set-row--dragging-source');
     setRow.dataset.setReorderLock = '1';
@@ -9799,10 +9966,11 @@ function attachSetReorderLongPress({ setRow, selectedProgram, exercise }) {
     lastY = e.clientY;
     reorderStarted = false;
     clearPressTimer();
-    pressTimer = setTimeout(beginReorder, 320);
+    __pendingTrainingReorderCancels.add(cancelSetReorderInput);
+    pressTimer = setTimeout(beginReorder, longPressDelayMs);
     window.addEventListener('pointermove', handlePointerMove, { passive: false });
     window.addEventListener('pointerup', handlePointerEnd);
-    window.addEventListener('pointercancel', handlePointerEnd);
+    window.addEventListener('pointercancel', handlePointerCancel);
   };
 
   const handlePointerMove = (e) => {
@@ -9828,7 +9996,7 @@ function attachSetReorderLongPress({ setRow, selectedProgram, exercise }) {
   const removeTouchWindowListeners = () => {
     window.removeEventListener('touchmove', handleTouchMove);
     window.removeEventListener('touchend', handleTouchEnd);
-    window.removeEventListener('touchcancel', handleTouchEnd);
+    window.removeEventListener('touchcancel', handleTouchCancel);
   };
 
   const getTrackedTouch = (touchList) => {
@@ -9849,10 +10017,11 @@ function attachSetReorderLongPress({ setRow, selectedProgram, exercise }) {
     lastY = touch.clientY;
     reorderStarted = false;
     clearPressTimer();
-    pressTimer = setTimeout(beginReorder, 320);
+    __pendingTrainingReorderCancels.add(cancelSetReorderInput);
+    pressTimer = setTimeout(beginReorder, longPressDelayMs);
     window.addEventListener('touchmove', handleTouchMove, { passive: false });
     window.addEventListener('touchend', handleTouchEnd);
-    window.addEventListener('touchcancel', handleTouchEnd);
+    window.addEventListener('touchcancel', handleTouchCancel);
   };
 
   const handleTouchMove = (e) => {
@@ -9889,10 +10058,11 @@ function attachSetReorderLongPress({ setRow, selectedProgram, exercise }) {
   const removeWindowListeners = () => {
     window.removeEventListener('pointermove', handlePointerMove);
     window.removeEventListener('pointerup', handlePointerEnd);
-    window.removeEventListener('pointercancel', handlePointerEnd);
+    window.removeEventListener('pointercancel', handlePointerCancel);
   };
 
   function cancelSetReorderInput() {
+    __pendingTrainingReorderCancels.delete(cancelSetReorderInput);
     clearPressTimer();
     removeWindowListeners();
     removeTouchWindowListeners();
@@ -9902,6 +10072,7 @@ function attachSetReorderLongPress({ setRow, selectedProgram, exercise }) {
   }
 
   const handlePointerEnd = async () => {
+    __pendingTrainingReorderCancels.delete(cancelSetReorderInput);
     clearPressTimer();
     removeWindowListeners();
     releasePointer();
@@ -9914,10 +10085,25 @@ function attachSetReorderLongPress({ setRow, selectedProgram, exercise }) {
     }
   };
 
+  const handlePointerCancel = async () => {
+    __pendingTrainingReorderCancels.delete(cancelSetReorderInput);
+    clearPressTimer();
+    removeWindowListeners();
+    releasePointer();
+
+    const didReorder = reorderStarted;
+    reorderStarted = false;
+
+    if (didReorder) {
+      await finishSetReorder(false);
+    }
+  };
+
   const handleTouchEnd = async (e) => {
     const trackedTouchEnded = touchId != null && [...e.changedTouches].some((touch) => touch.identifier === touchId);
     if (!trackedTouchEnded) return;
 
+    __pendingTrainingReorderCancels.delete(cancelSetReorderInput);
     clearPressTimer();
     removeTouchWindowListeners();
     touchId = null;
@@ -9927,6 +10113,24 @@ function attachSetReorderLongPress({ setRow, selectedProgram, exercise }) {
 
     if (didReorder) {
       await finishSetReorder(true);
+    }
+  };
+
+  const handleTouchCancel = async (e) => {
+    const trackedTouchCancelled = touchId != null
+      && [...e.changedTouches].some((touch) => touch.identifier === touchId);
+    if (!trackedTouchCancelled) return;
+
+    __pendingTrainingReorderCancels.delete(cancelSetReorderInput);
+    clearPressTimer();
+    removeTouchWindowListeners();
+    touchId = null;
+
+    const didReorder = reorderStarted;
+    reorderStarted = false;
+
+    if (didReorder) {
+      await finishSetReorder(false);
     }
   };
 
@@ -10177,6 +10381,8 @@ async function finishProgramReorder(saveChanges = true) {
     if (!active) return;
 
     __activeProgramReorder = null;
+    clearTrainingReorderSafetyTimer(active);
+    active.cancelInputListeners?.();
     __stopProgramReorderAutoScroll();
 
     if (active.ghostEl) {
@@ -10260,9 +10466,11 @@ function attachProgramReorderLongPress({ itemEl, parentEl }) {
     const DRAG_START_MOVE_PX = 6;
 
     const clearPressTimer = () => {
-        if (!pressTimer) return;
-        clearTimeout(pressTimer);
-        pressTimer = null;
+        if (pressTimer) {
+            clearTimeout(pressTimer);
+            pressTimer = null;
+        }
+        __pendingTrainingReorderCancels.delete(cancelProgramReorderInput);
     };
 
     const bindWindowListeners = () => {
@@ -10277,7 +10485,16 @@ function attachProgramReorderLongPress({ itemEl, parentEl }) {
     };
 
     const beginReorder = () => {
-        if (__activeProgramReorder || !parentEl) return;
+        pressTimer = null;
+        __pendingTrainingReorderCancels.delete(cancelProgramReorderInput);
+        if (
+            document.querySelector(`.${MODAL_TEXT_INPUT_CLASS}`)
+            || __activeProgramReorder
+            || !isTrainingReorderDomCurrent({ itemEl, parentEl, handleEl: itemEl })
+        ) {
+            cancelProgramReorderInput();
+            return;
+        }
         reorderStarted = true;
         itemEl.dataset.suppressClick = '1';
         clearModalButtonPressedState(itemEl);
@@ -10323,8 +10540,10 @@ function attachProgramReorderLongPress({ itemEl, parentEl }) {
             slotIndex: originIndex,
             lastGridStepAt: 0,
             ghostLiftPx: -6,
-            restoreStyle
+            restoreStyle,
+            cancelInputListeners: cancelProgramReorderInput
         };
+        armTrainingReorderSafetyTimer(__activeProgramReorder);
 
         document.documentElement.classList.add('program-reorder-lock');
         document.body.classList.add('program-reorder-lock');
@@ -10343,6 +10562,15 @@ function attachProgramReorderLongPress({ itemEl, parentEl }) {
         window.removeEventListener('touchend', handleTouchEnd);
         window.removeEventListener('touchcancel', handleTouchCancel);
     };
+
+    function cancelProgramReorderInput() {
+        __pendingTrainingReorderCancels.delete(cancelProgramReorderInput);
+        clearPressTimer();
+        removeWindowListeners();
+        pointerId = null;
+        touchId = null;
+        reorderStarted = false;
+    }
 
     const handlePointerMove = (e) => {
         if (pointerId == null) return;
@@ -10447,6 +10675,7 @@ function attachProgramReorderLongPress({ itemEl, parentEl }) {
         lastY = startY;
         reorderStarted = false;
         clearPressTimer();
+        __pendingTrainingReorderCancels.add(cancelProgramReorderInput);
         pressTimer = setTimeout(beginReorder, 360);
         bindWindowListeners();
     }, { passive: true });
@@ -10464,6 +10693,7 @@ function attachProgramReorderLongPress({ itemEl, parentEl }) {
         pointerId = null;
         reorderStarted = false;
         clearPressTimer();
+        __pendingTrainingReorderCancels.add(cancelProgramReorderInput);
         pressTimer = setTimeout(beginReorder, 360);
         bindWindowListeners();
     }, { passive: true });
@@ -10654,6 +10884,8 @@ async function finishExerciseReorder(saveChanges = true) {
   if (!active) return;
 
   __activeExerciseReorder = null;
+  clearTrainingReorderSafetyTimer(active);
+  active.cancelInputListeners?.();
 
   if (active.ghostEl) {
     active.ghostEl.remove();
@@ -10712,6 +10944,13 @@ async function finishExerciseReorder(saveChanges = true) {
 }
 
 function cancelActiveTrainingReorders() {
+  [...__pendingTrainingReorderCancels].forEach((cancelPendingInput) => {
+    try {
+      cancelPendingInput();
+    } catch (_) {}
+  });
+  __pendingTrainingReorderCancels.clear();
+
   // finish* performs all DOM restoration synchronously before its first await.
   void finishSetReorder(false);
   void finishExerciseReorder(false);
@@ -10777,9 +11016,11 @@ function attachExerciseReorderLongPress({ headerEl, itemEl, swipeRoot, selectedP
   };
 
   const clearPressTimer = () => {
-    if (!pressTimer) return;
-    clearTimeout(pressTimer);
-    pressTimer = null;
+    if (pressTimer) {
+      clearTimeout(pressTimer);
+      pressTimer = null;
+    }
+    __pendingTrainingReorderCancels.delete(cancelExerciseReorderInput);
   };
 
   const suppressNextClick = () => {
@@ -10787,7 +11028,18 @@ function attachExerciseReorderLongPress({ headerEl, itemEl, swipeRoot, selectedP
   };
 
   const beginReorder = () => {
-    if (__activeExerciseReorder || !itemEl.parentElement) return;
+    pressTimer = null;
+    __pendingTrainingReorderCancels.delete(cancelExerciseReorderInput);
+    const parentEl = itemEl.parentElement;
+    if (
+      document.querySelector(`.${MODAL_TEXT_INPUT_CLASS}`)
+      || __activeExerciseReorder
+      || !swipeRoot.isConnected
+      || !isTrainingReorderDomCurrent({ itemEl, parentEl, handleEl: headerEl })
+    ) {
+      cancelExerciseReorderInput();
+      return;
+    }
 
     reorderStarted = true;
     suppressNextClick();
@@ -10799,7 +11051,6 @@ function attachExerciseReorderLongPress({ headerEl, itemEl, swipeRoot, selectedP
       /* noop */
     }
 
-    const parentEl = itemEl.parentElement;
     const rect = itemEl.getBoundingClientRect();
     const originIndex = [...parentEl.querySelectorAll('.exercise-item')].indexOf(itemEl);
     const placeholderEl = __createExerciseReorderPlaceholder(itemEl);
@@ -10829,8 +11080,10 @@ function attachExerciseReorderLongPress({ headerEl, itemEl, swipeRoot, selectedP
       exerciseStartY: lastY,
       exerciseGhostLiftPx: -6,
       restoreExerciseStyle,
-      originIndex
+      originIndex,
+      cancelInputListeners: cancelExerciseReorderInput
     };
+    armTrainingReorderSafetyTimer(__activeExerciseReorder);
 
     itemEl.classList.add('exercise-item--reorder-active', 'exercise-item--dragging-source');
     itemEl.style.opacity = '0';
@@ -10856,10 +11109,11 @@ function attachExerciseReorderLongPress({ headerEl, itemEl, swipeRoot, selectedP
     lastY = e.clientY;
     reorderStarted = false;
     clearPressTimer();
+    __pendingTrainingReorderCancels.add(cancelExerciseReorderInput);
     pressTimer = setTimeout(beginReorder, 320);
     window.addEventListener('pointermove', handlePointerMove, { passive: false });
     window.addEventListener('pointerup', handlePointerEnd);
-    window.addEventListener('pointercancel', handlePointerEnd);
+    window.addEventListener('pointercancel', handlePointerCancel);
   };
 
   const handlePointerMove = (e) => {
@@ -10889,7 +11143,7 @@ function attachExerciseReorderLongPress({ headerEl, itemEl, swipeRoot, selectedP
   const removeTouchWindowListeners = () => {
     window.removeEventListener('touchmove', handleTouchMove);
     window.removeEventListener('touchend', handleTouchEnd);
-    window.removeEventListener('touchcancel', handleTouchEnd);
+    window.removeEventListener('touchcancel', handleTouchCancel);
   };
 
   const getTrackedTouch = (touchList) => {
@@ -10910,10 +11164,11 @@ function attachExerciseReorderLongPress({ headerEl, itemEl, swipeRoot, selectedP
     lastY = touch.clientY;
     reorderStarted = false;
     clearPressTimer();
+    __pendingTrainingReorderCancels.add(cancelExerciseReorderInput);
     pressTimer = setTimeout(beginReorder, 320);
     window.addEventListener('touchmove', handleTouchMove, { passive: false });
     window.addEventListener('touchend', handleTouchEnd);
-    window.addEventListener('touchcancel', handleTouchEnd);
+    window.addEventListener('touchcancel', handleTouchCancel);
   };
 
   const handleTouchMove = (e) => {
@@ -10954,8 +11209,18 @@ function attachExerciseReorderLongPress({ headerEl, itemEl, swipeRoot, selectedP
   const removeWindowListeners = () => {
     window.removeEventListener('pointermove', handlePointerMove);
     window.removeEventListener('pointerup', handlePointerEnd);
-    window.removeEventListener('pointercancel', handlePointerEnd);
+    window.removeEventListener('pointercancel', handlePointerCancel);
   };
+
+  function cancelExerciseReorderInput() {
+    __pendingTrainingReorderCancels.delete(cancelExerciseReorderInput);
+    clearPressTimer();
+    removeWindowListeners();
+    removeTouchWindowListeners();
+    releasePointer();
+    touchId = null;
+    reorderStarted = false;
+  }
 
   const handlePointerEnd = async () => {
     clearPressTimer();
@@ -10967,6 +11232,19 @@ function attachExerciseReorderLongPress({ headerEl, itemEl, swipeRoot, selectedP
 
     if (didReorder) {
       await finishExerciseReorder(true);
+    }
+  };
+
+  const handlePointerCancel = async () => {
+    clearPressTimer();
+    removeWindowListeners();
+    releasePointer();
+
+    const didReorder = reorderStarted;
+    reorderStarted = false;
+
+    if (didReorder) {
+      await finishExerciseReorder(false);
     }
   };
 
@@ -10983,6 +11261,23 @@ function attachExerciseReorderLongPress({ headerEl, itemEl, swipeRoot, selectedP
 
     if (didReorder) {
       await finishExerciseReorder(true);
+    }
+  };
+
+  const handleTouchCancel = async (e) => {
+    const trackedTouchCancelled = touchId != null
+      && [...e.changedTouches].some((touch) => touch.identifier === touchId);
+    if (!trackedTouchCancelled) return;
+
+    clearPressTimer();
+    removeTouchWindowListeners();
+    touchId = null;
+
+    const didReorder = reorderStarted;
+    reorderStarted = false;
+
+    if (didReorder) {
+      await finishExerciseReorder(false);
     }
   };
 
@@ -16648,12 +16943,14 @@ function attachCycleDataListeners(
         programsUnsubscribe = onSnapshot(programsRef, { includeMetadataChanges: true }, (snapshot) => {
             if (!isCurrentSelectedCycleListener()) return;
             const previousRenderSignature = getProgramsRenderSignature(state.programs);
+            confirmProgramExercisesDrafts(snapshot, programsRef);
             const nextPrograms = mergePendingProgramExercises(
                 reconcileAppShellSnapshotItems(
                     state.programs,
                     snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() })),
                     snapshot.metadata
-                )
+                ),
+                programsRef
             );
             const hasOrder = nextPrograms.some((p) => typeof p.order === 'number' && Number.isFinite(p.order));
             const orderedPrograms = hasOrder
@@ -18544,12 +18841,47 @@ function ensureRootScrollLockBinding() {
 }
 
 function hasActiveScrollLockGesture() {
-    return Boolean(document.querySelector(
-        '.program-reorder-ghost, .exercise-reorder-ghost, .set-reorder-ghost, .meal-reorder-ghost, .supplement-column-drag-chip, .supplement-column-drag-dose-overlay'
+    const hasLiveTrainingReorder = [
+        __activeProgramReorder,
+        __activeExerciseReorder,
+        __activeSetReorder
+    ].some((active) => Boolean(
+        active?.ghostEl?.isConnected
+        && active?.placeholderEl?.isConnected
+        && active?.itemEl?.isConnected
+        && active?.parentEl?.isConnected
+    ));
+
+    return hasLiveTrainingReorder || Boolean(document.querySelector(
+        '.meal-reorder-ghost, .supplement-column-drag-chip, '
+        + '.supplement-column-drag-dose-overlay, .report-photo-reorder-ghost'
     ));
 }
 
 function clearStaleAppScrollLocks(options = {}) {
+    const hasLiveTrainingReorder = [
+        __activeProgramReorder,
+        __activeExerciseReorder,
+        __activeSetReorder
+    ].some((active) => Boolean(
+        active?.ghostEl?.isConnected
+        && active?.placeholderEl?.isConnected
+        && active?.itemEl?.isConnected
+        && active?.parentEl?.isConnected
+    ));
+
+    if (!hasLiveTrainingReorder) {
+        if (__activeProgramReorder || __activeExerciseReorder || __activeSetReorder) {
+            cancelActiveTrainingReorders();
+        }
+        document.querySelectorAll(
+            '.program-reorder-ghost, .exercise-reorder-ghost, .set-reorder-ghost, '
+            + '.program-reorder-placeholder, .exercise-reorder-placeholder, .set-reorder-placeholder'
+        ).forEach((element) => element.remove());
+        document.documentElement.classList.remove('program-reorder-lock', 'exercise-reorder-lock');
+        document.body.classList.remove('program-reorder-lock', 'exercise-reorder-lock');
+    }
+
     if (options.force !== true && hasActiveScrollLockGesture()) return;
 
     const root = document.getElementById('root');
@@ -18559,7 +18891,8 @@ function clearStaleAppScrollLocks(options = {}) {
         'program-reorder-lock',
         'exercise-reorder-lock',
         'meal-reorder-lock',
-        'supplement-column-drag-lock'
+        'supplement-column-drag-lock',
+        'report-photo-reorder-lock'
     ];
     document.documentElement.classList.remove(...lockClasses);
     document.body.classList.remove(...lockClasses);

@@ -1,5 +1,6 @@
 const APP_SHELL_CACHE_PREFIX = 'trainingDiary:appShell:v1';
 const DEFAULT_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
+const PROGRAM_EXERCISES_DRAFT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_SERIALIZED_BYTES = 1_500_000;
 
 function normalizeKeyPart(value) {
@@ -159,4 +160,87 @@ export function removeAppShellSnapshot(kind, ownerUid, scope = '', options = {})
     } catch (_) {
         return false;
     }
+}
+
+export function getProgramExercisesDraftSignature(exercises = []) {
+    return JSON.stringify(Array.isArray(exercises) ? exercises : []);
+}
+
+export function writeProgramExercisesDraft(
+    ownerUid,
+    documentPath,
+    exercises,
+    context = {},
+    options = {}
+) {
+    const normalizedPath = String(documentPath || '').trim();
+    if (!normalizedPath) return false;
+
+    const snapshot = JSON.parse(JSON.stringify(Array.isArray(exercises) ? exercises : []));
+    return writeAppShellSnapshot(
+        'program-exercises-draft',
+        ownerUid,
+        normalizedPath,
+        {
+            documentPath: normalizedPath,
+            exercises: snapshot,
+            signature: getProgramExercisesDraftSignature(snapshot),
+            sessionVersion: Math.max(0, Number(context.sessionVersion) || 0),
+            originDeviceId: String(context.originDeviceId || '').trim(),
+            savedAt: Date.now()
+        },
+        options
+    );
+}
+
+export function readProgramExercisesDraft(ownerUid, documentPath, options = {}) {
+    const normalizedPath = String(documentPath || '').trim();
+    if (!normalizedPath) return null;
+
+    const draft = readAppShellSnapshot(
+        'program-exercises-draft',
+        ownerUid,
+        normalizedPath,
+        {
+            ...options,
+            maxAgeMs: Number.isFinite(options.maxAgeMs)
+                ? Math.max(0, Number(options.maxAgeMs))
+                : PROGRAM_EXERCISES_DRAFT_MAX_AGE_MS
+        }
+    );
+    if (!draft || !Array.isArray(draft.exercises)) return null;
+
+    const exercises = JSON.parse(JSON.stringify(draft.exercises));
+    return {
+        ...draft,
+        documentPath: normalizedPath,
+        exercises,
+        signature: String(draft.signature || getProgramExercisesDraftSignature(exercises))
+    };
+}
+
+export function isProgramExercisesDraftSessionCurrent(draft, context = {}) {
+    if (!draft) return false;
+    const savedSessionVersion = Math.max(0, Number(draft.sessionVersion) || 0);
+    const currentSessionVersion = Math.max(0, Number(context.sessionVersion) || 0);
+    if (
+        savedSessionVersion
+        && currentSessionVersion
+        && savedSessionVersion !== currentSessionVersion
+    ) {
+        return false;
+    }
+
+    const savedDeviceId = String(draft.originDeviceId || '').trim();
+    const currentDeviceId = String(context.originDeviceId || '').trim();
+    return !savedDeviceId || !currentDeviceId || savedDeviceId === currentDeviceId;
+}
+
+export function removeProgramExercisesDraft(ownerUid, documentPath, options = {}) {
+    return removeAppShellSnapshot(
+        'program-exercises-draft',
+        ownerUid,
+        String(documentPath || '').trim(),
+        options
+    );
 }
