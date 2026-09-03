@@ -423,6 +423,8 @@ import {
     getDurableMutationDependencyForPath,
     getDurableMutationDependencyState,
     listPendingDurableFirestoreMutations,
+    projectPendingDurableCollectionSnapshot,
+    projectPendingDurableDocumentSnapshot,
     quarantineDurableFirestoreMutations,
     replayDurableFirestoreMutations,
     resolveQuarantinedDurableMutation,
@@ -981,6 +983,7 @@ let cyclesClientBuffer = [];
 let cyclesLinkKey = '';
 let activeCyclesShellCacheScope = '';
 let activeClientsShellCacheOwner = '';
+let activeProgramsShellCacheScope = '';
 
 const CODE_LOOKUP_WINDOW_MS = 60_000;
 const CODE_LOOKUP_MAX = 20;
@@ -1317,6 +1320,7 @@ function queueProgramExercisesSave(programId, exercises, options = {}) {
             console.warn('[program-exercises-draft] local snapshot could not be persisted:', documentPath);
         }
     }
+    persistProgramsShellCache(state.programs, programsCollection);
 
     return queueProgramExercisesSaveViaRepository(programsCollection, programId, snapshot, {
         ...options,
@@ -1815,6 +1819,29 @@ function persistCyclesShellCache(cycles = state.cycles) {
     const scope = getCyclesShellCacheScope();
     if (!ownerUid || !scope || !Array.isArray(cycles)) return false;
     return writeAppShellSnapshot('cycles', ownerUid, scope, cycles);
+}
+
+function hydrateProgramsFromShellCache(programsCollection) {
+    const ownerUid = String(userId || '').trim();
+    const scope = String(programsCollection?.path || '').trim();
+    if (!ownerUid || !scope) return false;
+    const scopeKey = `${ownerUid}:${scope}`;
+    if (activeProgramsShellCacheScope === scopeKey && state.programs.length > 0) return false;
+    activeProgramsShellCacheScope = scopeKey;
+    const cached = readAppShellSnapshot('programs', ownerUid, scope);
+    if (!Array.isArray(cached)) return false;
+    state.programs = cached;
+    return state.programs.length > 0;
+}
+
+function persistProgramsShellCache(
+    programs = state.programs,
+    programsCollection = getUserProgramsCollection()
+) {
+    const ownerUid = String(userId || '').trim();
+    const scope = String(programsCollection?.path || '').trim();
+    if (!ownerUid || !scope || !Array.isArray(programs)) return false;
+    return writeAppShellSnapshot('programs', ownerUid, scope, programs);
 }
 
 function shouldKeepAppShellListWhileCacheWarms(snapshot, nextItems, currentItems) {
@@ -2829,12 +2856,20 @@ export function getCurrentUserPrivateDocRef(docId, uid = getCurrentAuthUid()) {
     return getUserPrivateDocRef(uid, docId);
 }
 
+let exclusiveSessionDeviceIdMemory = '';
+
 function readExclusiveSessionDeviceId() {
+    let stored = '';
     try {
-        return String(window.localStorage?.getItem?.(EXCLUSIVE_SESSION_DEVICE_ID_KEY) || '').trim();
-    } catch (_) {
-        return '';
+        stored = String(window.localStorage?.getItem?.(EXCLUSIVE_SESSION_DEVICE_ID_KEY) || '').trim();
+    } catch (_) {}
+    if (!stored) {
+        try {
+            stored = String(window.sessionStorage?.getItem?.(EXCLUSIVE_SESSION_DEVICE_ID_KEY) || '').trim();
+        } catch (_) {}
     }
+    exclusiveSessionDeviceIdMemory = stored || exclusiveSessionDeviceIdMemory;
+    return exclusiveSessionDeviceIdMemory;
 }
 
 function createExclusiveSessionDeviceId() {
@@ -2854,9 +2889,9 @@ function getOrCreateExclusiveSessionDeviceId() {
     const existing = readExclusiveSessionDeviceId();
     if (existing) return existing;
     const next = createExclusiveSessionDeviceId();
-    try {
-        window.localStorage?.setItem?.(EXCLUSIVE_SESSION_DEVICE_ID_KEY, next);
-    } catch (_) {}
+    exclusiveSessionDeviceIdMemory = next;
+    try { window.localStorage?.setItem?.(EXCLUSIVE_SESSION_DEVICE_ID_KEY, next); } catch (_) {}
+    try { window.sessionStorage?.setItem?.(EXCLUSIVE_SESSION_DEVICE_ID_KEY, next); } catch (_) {}
     return next;
 }
 
@@ -5096,6 +5131,7 @@ function openAddClientByNameModal() {
                 ...(Array.isArray(state.clients) ? state.clients : []),
                 { id: clientRef.id, name, createdAt }
             ];
+            persistClientsShellCache(state.clients);
             showToast('Клиент добавлен');
             close();
             render();
@@ -5263,8 +5299,18 @@ export async function refreshUserProfileFromServer() {
     if (userId !== profileUid || auth.currentUser?.uid !== profileUid) {
         return state.userProfile || null;
     }
-    if (snap.exists()) {
-        state.userProfile = snap.data();
+    const projected = await projectPendingDurableDocumentSnapshot(
+        ref.path,
+        snap.exists() ? snap.data() : null,
+        { ownerUid: profileUid, exists: snap.exists() }
+    );
+    if (userId !== profileUid || auth.currentUser?.uid !== profileUid) {
+        return state.userProfile || null;
+    }
+    if (projected.exists) {
+        state.userProfile = projected.pendingCount > 0 && state.userProfile
+            ? { ...state.userProfile, ...(projected.data || {}) }
+            : projected.data;
         writeAppShellSnapshot('profile', profileUid, 'account', state.userProfile);
     } else if (snap.metadata?.fromCache !== true) {
         state.userProfile = null;
@@ -5287,8 +5333,15 @@ async function loadUserProfileFromCache(uid = userId) {
     try {
         const ref = getUserAccountSettingsRef(uid);
         const snap = await getDocFromCache(ref);
-        if (snap.exists()) {
-            state.userProfile = snap.data();
+        const projected = await projectPendingDurableDocumentSnapshot(
+            ref.path,
+            snap.exists() ? snap.data() : null,
+            { ownerUid: uid, exists: snap.exists() }
+        );
+        if (projected.exists) {
+            state.userProfile = projected.pendingCount > 0 && state.userProfile
+                ? { ...state.userProfile, ...(projected.data || {}) }
+                : projected.data;
             writeAppShellSnapshot('profile', uid, 'account', state.userProfile);
         }
         return state.userProfile;
@@ -5656,6 +5709,7 @@ function openClientMenuModal(client) {
             });
             state.clients = (Array.isArray(state.clients) ? state.clients : [])
                 .filter((item) => item.id !== client.id);
+            persistClientsShellCache(state.clients);
             if (state.selectedClientId === client.id) {
                 resetClientScopedState();
                 setupDynamicListeners();
@@ -5710,6 +5764,7 @@ function openEditClientModal(client) {
             client.name = newName;
             state.clients = (Array.isArray(state.clients) ? state.clients : [])
                 .map((item) => item.id === client.id ? { ...item, name: newName } : item);
+            persistClientsShellCache(state.clients);
             document.body.removeChild(modal);
             render();
         } catch (error) {
@@ -5943,20 +5998,35 @@ function renderCyclesPage() {
                 newCycle.trainerAccess = { [userId]: true };
             }
             try {
+                let cycleRef = null;
                 if (state.currentMode === 'personal' && linkedUid) {
                     if (isOfflineModeActive()) {
                         showToast(getOnlineOnlyFeatureMessage('Создание цикла у привязанного клиента'));
                         return false;
                     }
-                    await createCycle(db, getUserCyclesCollection(), newCycle, {
+                    cycleRef = await createCycle(db, getUserCyclesCollection(), newCycle, {
                         linkedTrainerAccessRef: getLinkedTrainerDocRef(linkedUid, userId)
                     });
                 } else {
-                    createCycle(db, getUserCyclesCollection(), newCycle);
+                    cycleRef = await createCycle(db, getUserCyclesCollection(), newCycle);
                 }
+                const createdCycle = {
+                    id: cycleRef.id,
+                    ...newCycle,
+                    ...(linkedUid ? { _firesAtClient: true } : {})
+                };
+                state.cycles = sortCyclesForAccessUi([
+                    ...(Array.isArray(state.cycles) ? state.cycles : [])
+                        .filter((cycle) => cycle.id !== cycleRef.id),
+                    createdCycle
+                ]);
+                persistCyclesShellCache(state.cycles);
+                render();
+                return true;
             } catch (error) {
                 console.error("Ошибка при добавлении цикла:", error);
                 showToast('Ошибка сохранения. Проверьте правила Firebase!');
+                return false;
             }
         });
     });
@@ -6013,6 +6083,7 @@ function openCycleMenuModal(cycle) {
             }
             state.cycles = (Array.isArray(state.cycles) ? state.cycles : [])
                 .filter((item) => item.id !== cycle.id);
+            persistCyclesShellCache(state.cycles);
             void clearMealCycleIndexedCache(cycle.id);
 
             if (state.selectedCycleId === cycle.id) {
@@ -6089,6 +6160,7 @@ function openEditCycleModal(cycle) {
             cycle.name = newName;
             state.cycles = (Array.isArray(state.cycles) ? state.cycles : [])
                 .map((item) => item.id === cycle.id ? { ...item, name: newName } : item);
+            persistCyclesShellCache(state.cycles);
             if (state.selectedCycleId === cycle.id && state.selectedJournalCategory === previousName) {
                 state.selectedJournalCategory = newName;
             }
@@ -6292,7 +6364,15 @@ function renderProgramsInCyclePage() {
                     trainingNote: ''
                 };
                 try {
-                    createProgram(getUserProgramsCollection(), newProgram);
+                    const programsCollection = getUserProgramsCollection();
+                    const programRef = await createProgram(programsCollection, newProgram);
+                    state.programs = [
+                        ...(Array.isArray(state.programs) ? state.programs : [])
+                            .filter((program) => program.id !== programRef.id),
+                        { id: programRef.id, ...newProgram }
+                    ];
+                    persistProgramsShellCache(state.programs, programsCollection);
+                    render();
                 } catch (error) {
                     console.error("Ошибка при добавлении программы:", error);
                     showToast('Ошибка сохранения. Проверьте правила Firebase!');
@@ -6300,7 +6380,15 @@ function renderProgramsInCyclePage() {
             },
             async (programCopy) => {
                 try {
-                    createProgram(getUserProgramsCollection(), programCopy);
+                    const programsCollection = getUserProgramsCollection();
+                    const programRef = await createProgram(programsCollection, programCopy);
+                    state.programs = [
+                        ...(Array.isArray(state.programs) ? state.programs : [])
+                            .filter((program) => program.id !== programRef.id),
+                        { id: programRef.id, ...programCopy }
+                    ];
+                    persistProgramsShellCache(state.programs, programsCollection);
+                    render();
                     showToast('Программа скопирована');
                 } catch (error) {
                     console.error("Ошибка при копировании программы:", error);
@@ -6352,6 +6440,7 @@ function openProgramMenuModal(program) {
             }
             clearProgramExercisesDraft(programsCollection, program.id);
             state.programs = (state.programs || []).filter((item) => item.id !== program.id);
+            persistProgramsShellCache(state.programs, programsCollection);
             if (state.selectedProgramIdForDetails === program.id) {
                 state.selectedProgramIdForDetails = null;
             }
@@ -6410,6 +6499,9 @@ function openEditProgramModal(program) {
         try {
             updateProgramDocument(getUserProgramsCollection(), program.id, { name: newName });
             program.name = newName;
+            state.programs = (Array.isArray(state.programs) ? state.programs : [])
+                .map((item) => item.id === program.id ? { ...item, name: newName } : item);
+            persistProgramsShellCache(state.programs);
             document.body.removeChild(modal);
             render();
         } catch (error) {
@@ -10431,6 +10523,7 @@ async function finishProgramReorder(saveChanges = true) {
     const programById = new Map(active.programs.map((p) => [p.id, p]));
     const nextPrograms = orderedIds.map((id) => programById.get(id)).filter(Boolean);
     state.programs = nextPrograms;
+    persistProgramsShellCache(state.programs);
 
     try {
         // UI уже перестроен локально; порядок в Firestore сохраняем фоном, без ожидания сети.
@@ -11368,20 +11461,6 @@ function cloneExercisesWithoutSetDoneFlags(exercises = []) {
         });
     });
     return snapshot;
-}
-
-function clearSetDoneFlagsFromExercises(exercises = []) {
-    let changed = false;
-    (Array.isArray(exercises) ? exercises : []).forEach((exercise) => {
-        if (!Array.isArray(exercise?.sets)) return;
-        exercise.sets.forEach((set) => {
-            if (set && typeof set === 'object' && Object.prototype.hasOwnProperty.call(set, 'done')) {
-                delete set.done;
-                changed = true;
-            }
-        });
-    });
-    return changed;
 }
 
 function queueProgramSetDoneStateSave(programId, exercises) {
@@ -12553,8 +12632,8 @@ contentContainer.append(commentWrapper);
   completeTrainingBtn.addEventListener('click', () => {
     openConfirmModal('Завершить и сохранить тренировку в дневник?', async () => {
 
-      const exercisesForJournal = cloneExercisesWithoutSetDoneFlags(selectedProgram.exercises || []);
-      const exercisesToSave = exercisesForJournal
+      const completedProgramExercises = cloneExercisesWithoutSetDoneFlags(selectedProgram.exercises || []);
+      const exercisesToSave = completedProgramExercises
         .filter(ex => {
           const hasSets = ex.sets && ex.sets.some(set => set.weight || set.reps);
           const hasDescription = String(ex.description || '').trim() !== '';
@@ -12614,12 +12693,11 @@ contentContainer.append(commentWrapper);
           }).catch((error) => {
               console.warn('[journal-complete-training] pending media target bind failed:', error);
           });
-          if (clearSetDoneFlagsFromExercises(selectedProgram.exercises)) {
-              queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, {
-                  delayMs: 0,
-                  errorMessage: 'Не удалось сбросить отметки подходов'
-              });
-          }
+          selectedProgram.exercises = cloneProgramExercisesSnapshot(completedProgramExercises);
+          await queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, {
+              delayMs: 0,
+              errorMessage: 'Не удалось сохранить итоговую версию тренировки'
+          });
           showToast('Тренировка сохранена в дневнике!');
           const legacyOrigin = state.programDetailsOrigin;
           state.programDetailsOrigin = null;
@@ -16753,6 +16831,19 @@ function computeCyclesLinkKey() {
     return `${cx?.linkStatus || 'none'}:${cx?.linkedUserUid || ''}`;
 }
 
+function createAsyncSnapshotRevisionGuard(isContextCurrent) {
+    let revision = 0;
+    return {
+        begin() {
+            revision += 1;
+            return revision;
+        },
+        isCurrent(candidate) {
+            return candidate === revision && isContextCurrent();
+        }
+    };
+}
+
 function attachCycleDataListeners(
     currentSupplementListenerGeneration = supplementListenerGeneration,
     currentDynamicListenerGeneration = dynamicListenerGeneration
@@ -16795,6 +16886,12 @@ function attachCycleDataListeners(
         selectedCycleListenerContext,
         getCurrentCycleListenerContext()
     );
+    const ownCyclesProjectionGuard = createAsyncSnapshotRevisionGuard(isCurrentCycleCatalogListener);
+    const linkedCyclesProjectionGuard = createAsyncSnapshotRevisionGuard(isCurrentCycleCatalogListener);
+    const trainerCyclesProjectionGuard = createAsyncSnapshotRevisionGuard(isCurrentCycleCatalogListener);
+    const programsProjectionGuard = createAsyncSnapshotRevisionGuard(isCurrentSelectedCycleListener);
+    const journalProjectionGuard = createAsyncSnapshotRevisionGuard(isCurrentCycleCatalogListener);
+    const reportsProjectionGuard = createAsyncSnapshotRevisionGuard(isCurrentSelectedCycleListener);
     if (!isCurrentCycleCatalogListener()) return;
     state.isCyclesLoading = true;
 
@@ -16815,11 +16912,18 @@ function attachCycleDataListeners(
 
     if (state.currentMode === 'own') {
         const ref = collection(db, `artifacts/${appId}/users/${userId}/cycles`);
-        cyclesUnsubscribeTrainer = onSnapshot(ref, { includeMetadataChanges: true }, (snapshot) => {
+        cyclesUnsubscribeTrainer = onSnapshot(ref, { includeMetadataChanges: true }, async (snapshot) => {
             if (!isCurrentCycleCatalogListener()) return;
+            const projectionRevision = ownCyclesProjectionGuard.begin();
+            const projectedCycles = await projectPendingDurableCollectionSnapshot(
+                ref.path,
+                snapshot.docs.map((d) => ({ id: d.id, ...d.data() })),
+                { ownerUid: listenerOwnerUid }
+            );
+            if (!ownCyclesProjectionGuard.isCurrent(projectionRevision)) return;
             const nextCycles = reconcileAppShellSnapshotItems(
                 state.cycles,
-                snapshot.docs.map((d) => ({ id: d.id, ...d.data() })),
+                projectedCycles,
                 snapshot.metadata
             );
             if (shouldKeepAppShellListWhileCacheWarms(snapshot, nextCycles, state.cycles)) return;
@@ -16889,11 +16993,18 @@ function attachCycleDataListeners(
             });
 
             const clientCanonRef = collection(db, `artifacts/${appId}/users/${linkedUid}/cycles`);
-            cyclesUnsubscribeClient = onSnapshot(clientCanonRef, { includeMetadataChanges: true }, (snapshot) => {
+            cyclesUnsubscribeClient = onSnapshot(clientCanonRef, { includeMetadataChanges: true }, async (snapshot) => {
                 if (!isCurrentCycleCatalogListener()) return;
+                const projectionRevision = linkedCyclesProjectionGuard.begin();
+                const projectedCycles = await projectPendingDurableCollectionSnapshot(
+                    clientCanonRef.path,
+                    snapshot.docs.map((d) => ({ id: d.id, ...d.data() })),
+                    { ownerUid: listenerOwnerUid }
+                );
+                if (!linkedCyclesProjectionGuard.isCurrent(projectionRevision)) return;
                 const nextCycles = reconcileAppShellSnapshotItems(
                     state.cycles,
-                    snapshot.docs.map((d) => ({ id: d.id, ...d.data() })),
+                    projectedCycles,
                     snapshot.metadata
                 );
                 if (shouldKeepAppShellListWhileCacheWarms(snapshot, nextCycles, state.cycles)) return;
@@ -16908,11 +17019,18 @@ function attachCycleDataListeners(
                 db,
                 `artifacts/${appId}/users/${userId}/clients/${state.selectedClientId}/cycles`
             );
-            cyclesUnsubscribeTrainer = onSnapshot(trainerCardRef, { includeMetadataChanges: true }, (snapshot) => {
+            cyclesUnsubscribeTrainer = onSnapshot(trainerCardRef, { includeMetadataChanges: true }, async (snapshot) => {
                 if (!isCurrentCycleCatalogListener()) return;
+                const projectionRevision = trainerCyclesProjectionGuard.begin();
+                const projectedCycles = await projectPendingDurableCollectionSnapshot(
+                    trainerCardRef.path,
+                    snapshot.docs.map((d) => ({ id: d.id, ...d.data() })),
+                    { ownerUid: listenerOwnerUid }
+                );
+                if (!trainerCyclesProjectionGuard.isCurrent(projectionRevision)) return;
                 const nextCycles = reconcileAppShellSnapshotItems(
                     state.cycles,
-                    snapshot.docs.map((d) => ({ id: d.id, ...d.data() })),
+                    projectedCycles,
                     snapshot.metadata
                 );
                 if (shouldKeepAppShellListWhileCacheWarms(snapshot, nextCycles, state.cycles)) return;
@@ -16939,15 +17057,23 @@ function attachCycleDataListeners(
 
     const programsRef = getUserProgramsCollection();
     if (programsRef && state.selectedCycleId) {
+        hydrateProgramsFromShellCache(programsRef);
         state.isProgramsLoading = true;
-        programsUnsubscribe = onSnapshot(programsRef, { includeMetadataChanges: true }, (snapshot) => {
+        programsUnsubscribe = onSnapshot(programsRef, { includeMetadataChanges: true }, async (snapshot) => {
             if (!isCurrentSelectedCycleListener()) return;
+            const projectionRevision = programsProjectionGuard.begin();
             const previousRenderSignature = getProgramsRenderSignature(state.programs);
             confirmProgramExercisesDrafts(snapshot, programsRef);
+            const projectedPrograms = await projectPendingDurableCollectionSnapshot(
+                programsRef.path,
+                snapshot.docs.map((programDoc) => ({ id: programDoc.id, ...programDoc.data() })),
+                { ownerUid: listenerOwnerUid }
+            );
+            if (!programsProjectionGuard.isCurrent(projectionRevision)) return;
             const nextPrograms = mergePendingProgramExercises(
                 reconcileAppShellSnapshotItems(
                     state.programs,
-                    snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() })),
+                    projectedPrograms,
                     snapshot.metadata
                 ),
                 programsRef
@@ -16958,6 +17084,7 @@ function attachCycleDataListeners(
                 : nextPrograms;
             const nextRenderSignature = getProgramsRenderSignature(orderedPrograms);
             state.programs = reconcileProgramStateObjects(state.programs, orderedPrograms);
+            persistProgramsShellCache(state.programs, programsRef);
             state.isProgramsLoading = false;
             warmProgramMediaFromLocalCache(state.programs, 'programs-listener');
             const shouldRenderProgramDetails = state.currentPage !== 'programDetails'
@@ -16975,9 +17102,16 @@ function attachCycleDataListeners(
 
     const journalRef = getUserJournalCollection();
     if (journalRef) {
-        journalUnsubscribe = onSnapshot(journalRef, (snapshot) => {
+        journalUnsubscribe = onSnapshot(journalRef, async (snapshot) => {
             if (!isCurrentCycleCatalogListener()) return;
-            state.journal = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+            const projectionRevision = journalProjectionGuard.begin();
+            const projectedJournal = await projectPendingDurableCollectionSnapshot(
+                journalRef.path,
+                snapshot.docs.map((journalDoc) => ({ id: journalDoc.id, ...journalDoc.data() })),
+                { ownerUid: listenerOwnerUid }
+            );
+            if (!journalProjectionGuard.isCurrent(projectionRevision)) return;
+            state.journal = projectedJournal;
             const selectedCycle = state.cycles?.find((cycle) => cycle.id === state.selectedCycleId);
             if (selectedCycle) {
                 warmJournalMediaFromLocalCache(
@@ -17039,6 +17173,8 @@ function attachCycleDataListeners(
                         && currentSupplementListenerGeneration === supplementListenerGeneration
                         && listenerCycleId === state.selectedCycleId
                     );
+                    const cyclePlanProjectionGuard = createAsyncSnapshotRevisionGuard(isCurrentSupplementListener);
+                    const doseDaysProjectionGuard = createAsyncSnapshotRevisionGuard(isCurrentSupplementListener);
                     const handleSupplementSnapshotError = (source, error) => {
                         console.error(`[supplements] ${source} snapshot failed:`, error);
                         if (!isCurrentSupplementListener()) return;
@@ -17126,9 +17262,16 @@ function attachCycleDataListeners(
 
                     const cyclePlanUnsubscribe = onSnapshot(
                         cycleRef,
-                        (docSnap) => {
+                        async (docSnap) => {
                             if (!isCurrentSupplementListener()) return;
-                            const docData = docSnap.exists() ? docSnap.data() : {};
+                            const projectionRevision = cyclePlanProjectionGuard.begin();
+                            const projectedCycle = await projectPendingDurableDocumentSnapshot(
+                                cycleRef.path,
+                                docSnap.exists() ? docSnap.data() : null,
+                                { ownerUid: listenerOwnerUid, exists: docSnap.exists() }
+                            );
+                            if (!cyclePlanProjectionGuard.isCurrent(projectionRevision)) return;
+                            const docData = projectedCycle.exists ? projectedCycle.data || {} : {};
                             const supplementPlan = docData.supplementPlan || {};
                             const supplementIntake = docData.supplementIntake && typeof docData.supplementIntake === 'object'
                                 ? docData.supplementIntake
@@ -17150,20 +17293,29 @@ function attachCycleDataListeners(
                     const doseDaysRef = collection(cycleRef, 'supplements');
                     const doseDaysUnsubscribe = onSnapshot(
                         doseDaysRef,
-                        (snapshot) => {
+                        async (snapshot) => {
                             if (!isCurrentSupplementListener()) return;
+                            const projectionRevision = doseDaysProjectionGuard.begin();
+                            const projectedDoseDays = await projectPendingDurableCollectionSnapshot(
+                                doseDaysRef.path,
+                                snapshot.docs.map((doseDayDoc) => ({
+                                    id: doseDayDoc.id,
+                                    ...doseDayDoc.data()
+                                })),
+                                { ownerUid: listenerOwnerUid }
+                            );
+                            if (!doseDaysProjectionGuard.isCurrent(projectionRevision)) return;
                             const nextDoseEdits = {};
                             const nextStructureDocs = [];
-                            snapshot.docs.forEach((doseDayDoc) => {
-                                const doseDay = doseDayDoc.data() || {};
+                            projectedDoseDays.forEach((doseDay) => {
                                 if (doseDay.kind === 'dose-day-v2') {
-                                    nextDoseEdits[doseDayDoc.id] = doseDay;
+                                    nextDoseEdits[doseDay.id] = doseDay;
                                 } else if ([
                                     'structure-v2',
                                     'structure-op-v3',
                                     'structure-base-v3'
                                 ].includes(doseDay.kind)) {
-                                    nextStructureDocs.push({ id: doseDayDoc.id, ...doseDay });
+                                    nextStructureDocs.push(doseDay);
                                 }
                             });
                             state.supplementDoseEdits = nextDoseEdits;
@@ -17197,9 +17349,15 @@ function attachCycleDataListeners(
     if (state.selectedCycleId) {
         const reportsRef = getReportsCollection();
         if (reportsRef) {
-            reportsUnsubscribe = onSnapshot(reportsRef, (snapshot) => {
+            reportsUnsubscribe = onSnapshot(reportsRef, async (snapshot) => {
                 if (!isCurrentSelectedCycleListener()) return;
-                const nextReports = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+                const projectionRevision = reportsProjectionGuard.begin();
+                const nextReports = await projectPendingDurableCollectionSnapshot(
+                    reportsRef.path,
+                    snapshot.docs.map((reportDoc) => ({ id: reportDoc.id, ...reportDoc.data() })),
+                    { ownerUid: listenerOwnerUid }
+                );
+                if (!reportsProjectionGuard.isCurrent(projectionRevision)) return;
                 const reportsChanged = JSON.stringify(state.reports || []) !== JSON.stringify(nextReports);
                 state.reports = nextReports;
                 const reportMediaUrls = collectReportMediaUrls(state.reports);
@@ -17298,11 +17456,19 @@ function setupDynamicListeners() {
         state.isClientsLoading = true;
         const clientsRef = getClientsCollection();
         if (clientsRef) {
-            clientsUnsubscribe = onSnapshot(clientsRef, { includeMetadataChanges: true }, (snapshot) => {
+            const clientsProjectionGuard = createAsyncSnapshotRevisionGuard(isCurrentDynamicListener);
+            clientsUnsubscribe = onSnapshot(clientsRef, { includeMetadataChanges: true }, async (snapshot) => {
                 if (!isCurrentDynamicListener()) return;
+                const projectionRevision = clientsProjectionGuard.begin();
+                const projectedClients = await projectPendingDurableCollectionSnapshot(
+                    clientsRef.path,
+                    snapshot.docs.map((clientDoc) => ({ id: clientDoc.id, ...clientDoc.data() })),
+                    { ownerUid: listenerOwnerUid }
+                );
+                if (!clientsProjectionGuard.isCurrent(projectionRevision)) return;
                 const nextClients = reconcileTrainerClientsSnapshot(
                     state.clients,
-                    snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })),
+                    projectedClients,
                     state.selectedClientId,
                     snapshot.metadata
                 );

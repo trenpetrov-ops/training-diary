@@ -284,6 +284,188 @@ describe('durable mutation reconciliation', () => {
         });
     });
 
+    it('clears a manual activity mutation that is already stored on the server', () => {
+        const result = reconcileDurableMutation(
+            record({
+                operation: 'set',
+                merge: true,
+                baseSnapshot: {
+                    captured: false,
+                    exists: false,
+                    data: null
+                },
+                data: {
+                    date: '2026-08-02',
+                    activeKcal: 640,
+                    restingKcal: 1780,
+                    steps: 8400,
+                    totalBurned: 2420,
+                    updatedAt: { __tdFirestoreTransform: 'serverTimestamp' }
+                }
+            }),
+            remote({
+                date: '2026-08-02',
+                activeKcal: 640,
+                restingKcal: 1780,
+                steps: 8400,
+                totalBurned: 2420,
+                updatedAt: { seconds: 1_788_000_000, nanoseconds: 0 }
+            })
+        );
+
+        expect(result).toMatchObject({
+            resolution: 'skip',
+            reason: 'local-change-already-reflected'
+        });
+    });
+
+    it('keeps a manual activity conflict when the server contains different values', () => {
+        const result = reconcileDurableMutation(
+            record({
+                operation: 'set',
+                merge: true,
+                baseSnapshot: {
+                    captured: false,
+                    exists: false,
+                    data: null
+                },
+                data: {
+                    activeKcal: 640,
+                    restingKcal: 1780,
+                    updatedAt: { __tdFirestoreTransform: 'serverTimestamp' }
+                }
+            }),
+            remote({
+                activeKcal: 720,
+                restingKcal: 1780,
+                updatedAt: { seconds: 1_788_000_000, nanoseconds: 0 }
+            })
+        );
+
+        expect(result).toMatchObject({
+            resolution: 'conflict',
+            reason: 'base-snapshot-missing'
+        });
+    });
+
+    it('clears a delete acknowledgement when the document is already absent', () => {
+        const result = reconcileDurableMutation(
+            record({
+                operation: 'delete',
+                baseSnapshot: {
+                    captured: false,
+                    exists: false,
+                    data: null
+                }
+            }),
+            { exists: false, data: null }
+        );
+
+        expect(result).toMatchObject({
+            resolution: 'skip',
+            reason: 'already-deleted'
+        });
+    });
+
+    it('discards an older snapshot when the same device saved a newer session version', () => {
+        const result = reconcileDurableMutation(
+            record({
+                operation: 'update',
+                sessionVersion: 7,
+                originDeviceHash: 'phone-hash',
+                mutationAt: 4_000,
+                clockTrusted: false,
+                baseSnapshot: {
+                    captured: false,
+                    exists: false,
+                    data: null
+                },
+                data: {
+                    exercises: [{ id: 'exercise-1', sets: [{ weight: '70', reps: '10' }] }]
+                }
+            }),
+            remote(
+                {
+                    exercises: [{ id: 'exercise-1', sets: [{ weight: '90', reps: '8' }] }]
+                },
+                {
+                    mutationAt: 5_000,
+                    sessionVersion: 8,
+                    originSessionVersion: 8,
+                    deviceHash: 'phone-hash',
+                    clockTrusted: false,
+                    operation: 'update',
+                    changedFields: ['exercises']
+                }
+            )
+        );
+
+        expect(result).toMatchObject({
+            resolution: 'skip',
+            reason: 'newer-same-device-version'
+        });
+    });
+
+    it('does not discard exercises when the newer same-device write changed another field', () => {
+        const result = reconcileDurableMutation(
+            record({
+                operation: 'update',
+                sessionVersion: 7,
+                originDeviceHash: 'phone-hash',
+                baseSnapshot: {
+                    captured: false,
+                    exists: false,
+                    data: null
+                },
+                data: { exercises: [{ id: 'exercise-1' }] }
+            }),
+            remote(
+                { name: 'Новое название', exercises: [] },
+                {
+                    sessionVersion: 8,
+                    originSessionVersion: 8,
+                    deviceHash: 'phone-hash',
+                    operation: 'update',
+                    changedFields: ['name']
+                }
+            )
+        );
+
+        expect(result).toMatchObject({
+            resolution: 'conflict',
+            reason: 'base-snapshot-missing'
+        });
+    });
+
+    it('still asks for a decision when an unknown-base change came from another device', () => {
+        const result = reconcileDurableMutation(
+            record({
+                operation: 'update',
+                sessionVersion: 7,
+                originDeviceHash: 'phone-hash',
+                baseSnapshot: {
+                    captured: false,
+                    exists: false,
+                    data: null
+                },
+                data: { exercises: [] }
+            }),
+            remote(
+                { exercises: [{ id: 'exercise-from-pc' }] },
+                {
+                    sessionVersion: 8,
+                    originSessionVersion: 8,
+                    deviceHash: 'pc-hash'
+                }
+            )
+        );
+
+        expect(result).toMatchObject({
+            resolution: 'conflict',
+            reason: 'base-snapshot-missing'
+        });
+    });
+
     it('safely creates a generated document only when it does not exist', () => {
         const mutation = record({
             reconcileMode: 'create-if-absent',

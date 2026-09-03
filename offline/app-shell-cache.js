@@ -2,18 +2,24 @@ const APP_SHELL_CACHE_PREFIX = 'trainingDiary:appShell:v1';
 const DEFAULT_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
 const PROGRAM_EXERCISES_DRAFT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_SERIALIZED_BYTES = 1_500_000;
+const memorySnapshots = new Map();
 
 function normalizeKeyPart(value) {
     return encodeURIComponent(String(value || '').trim());
 }
 
-function getStorage(storage) {
-    if (storage) return storage;
+function getStorages(storage) {
+    if (storage) return [storage];
+    const storages = [];
     try {
-        return globalThis.localStorage || null;
-    } catch (_) {
-        return null;
-    }
+        if (globalThis.localStorage) storages.push(globalThis.localStorage);
+    } catch (_) {}
+    try {
+        if (globalThis.sessionStorage && !storages.includes(globalThis.sessionStorage)) {
+            storages.push(globalThis.sessionStorage);
+        }
+    } catch (_) {}
+    return storages;
 }
 
 export function getAppShellCacheKey(kind, ownerUid, scope = '') {
@@ -25,35 +31,50 @@ export function getAppShellCacheKey(kind, ownerUid, scope = '') {
 }
 
 export function readAppShellSnapshot(kind, ownerUid, scope = '', options = {}) {
-    const storage = getStorage(options.storage);
     const key = getAppShellCacheKey(kind, ownerUid, scope);
-    if (!storage || !key) return null;
-
-    try {
-        const raw = storage.getItem(key);
-        if (!raw) return null;
-        const record = JSON.parse(raw);
-        const updatedAt = Number(record?.updatedAt || 0);
-        const maxAgeMs = Number.isFinite(options.maxAgeMs)
-            ? Math.max(0, Number(options.maxAgeMs))
-            : DEFAULT_MAX_AGE_MS;
-        if (!updatedAt || (maxAgeMs > 0 && Date.now() - updatedAt > maxAgeMs)) {
-            storage.removeItem(key);
-            return null;
-        }
-        return record?.value ?? null;
-    } catch (_) {
+    if (!key) return null;
+    const storages = getStorages(options.storage);
+    const serializedCandidates = [];
+    storages.forEach((storage) => {
         try {
-            storage.removeItem(key);
+            const raw = storage.getItem(key);
+            if (raw) serializedCandidates.push({ raw, storage });
         } catch (_) {}
+    });
+    if (!options.storage && memorySnapshots.has(key)) {
+        serializedCandidates.push({ raw: memorySnapshots.get(key), storage: null });
+    }
+
+    let newestRecord = null;
+    serializedCandidates.forEach(({ raw, storage }) => {
+        try {
+            const record = JSON.parse(raw);
+            if (!newestRecord || Number(record?.updatedAt || 0) > Number(newestRecord?.updatedAt || 0)) {
+                newestRecord = record;
+            }
+        } catch (_) {
+            try { storage?.removeItem?.(key); } catch (_) {}
+        }
+    });
+    if (!newestRecord) return null;
+
+    const updatedAt = Number(newestRecord.updatedAt || 0);
+    const maxAgeMs = Number.isFinite(options.maxAgeMs)
+        ? Math.max(0, Number(options.maxAgeMs))
+        : DEFAULT_MAX_AGE_MS;
+    if (!updatedAt || (maxAgeMs > 0 && Date.now() - updatedAt > maxAgeMs)) {
+        storages.forEach((storage) => {
+            try { storage.removeItem(key); } catch (_) {}
+        });
+        if (!options.storage) memorySnapshots.delete(key);
         return null;
     }
+    return newestRecord.value ?? null;
 }
 
 export function writeAppShellSnapshot(kind, ownerUid, scope = '', value, options = {}) {
-    const storage = getStorage(options.storage);
     const key = getAppShellCacheKey(kind, ownerUid, scope);
-    if (!storage || !key || value === undefined) return false;
+    if (!key || value === undefined) return false;
 
     try {
         const serialized = JSON.stringify({
@@ -61,8 +82,15 @@ export function writeAppShellSnapshot(kind, ownerUid, scope = '', value, options
             value
         });
         if (serialized.length > MAX_SERIALIZED_BYTES) return false;
-        storage.setItem(key, serialized);
-        return true;
+        if (!options.storage) memorySnapshots.set(key, serialized);
+        let persisted = false;
+        getStorages(options.storage).forEach((storage) => {
+            try {
+                storage.setItem(key, serialized);
+                persisted = true;
+            } catch (_) {}
+        });
+        return persisted;
     } catch (_) {
         return false;
     }
@@ -151,15 +179,17 @@ export function reconcileTrainerClientsSnapshot(
 }
 
 export function removeAppShellSnapshot(kind, ownerUid, scope = '', options = {}) {
-    const storage = getStorage(options.storage);
     const key = getAppShellCacheKey(kind, ownerUid, scope);
-    if (!storage || !key) return false;
-    try {
-        storage.removeItem(key);
-        return true;
-    } catch (_) {
-        return false;
-    }
+    if (!key) return false;
+    if (!options.storage) memorySnapshots.delete(key);
+    let removed = false;
+    getStorages(options.storage).forEach((storage) => {
+        try {
+            storage.removeItem(key);
+            removed = true;
+        } catch (_) {}
+    });
+    return removed;
 }
 
 export function getProgramExercisesDraftSignature(exercises = []) {

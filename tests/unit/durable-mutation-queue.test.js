@@ -51,9 +51,13 @@ vi.mock('firebase/firestore', () => ({
 }));
 
 let queue;
+let sessionGate;
 
 beforeAll(async () => {
-    queue = await import('../../offline/durable-mutation-queue.js');
+    [queue, sessionGate] = await Promise.all([
+        import('../../offline/durable-mutation-queue.js'),
+        import('../../offline/session-write-gate.js')
+    ]);
 });
 
 describe('durable mutation queue', () => {
@@ -200,6 +204,11 @@ describe('durable mutation queue', () => {
         expect(firestoreMocks.batchDelete).toHaveBeenCalled();
         expect(firestoreMocks.batchSet).toHaveBeenCalled();
         expect(firestoreMocks.batchCommit).toHaveBeenCalled();
+        expect(firestoreMocks.batchSet.mock.calls[0][1].__tdSync).toMatchObject({
+            operation: 'set',
+            merge: false,
+            changedFields: ['isPlanned']
+        });
     });
 
     it('restores Firestore transforms after IndexedDB persistence', async () => {
@@ -380,6 +389,267 @@ describe('durable mutation queue', () => {
 
         await queue.flushDurableFirestoreMutations({ firestore, ownerUid });
         expect(firestoreMocks.updateDoc.mock.calls.at(-1)[1]).toMatchObject({ weight: 103 });
+    });
+
+    it('does not restore an old quarantined program snapshot over a newer same-device version', async () => {
+        const firestore = { id: 'test-db' };
+        const ownerUid = `owner-program-successor-${Date.now()}`;
+        const device = {
+            ownerUid,
+            deviceId: 'phone-device',
+            deviceHash: 'phone-hash',
+            serverNowMs: Date.now()
+        };
+        const path = `artifacts/app/users/${ownerUid}/cycles/cycle-1/programs/program-1`;
+        const logicalKey = `firestore:${path}`;
+
+        try {
+            sessionGate.markSessionWriteGateVerified({ ...device, sessionVersion: 7 });
+            const oldSnapshot = await queue.scheduleDurableFirestoreMutation({
+                key: logicalKey,
+                firestore,
+                ownerUid,
+                operation: 'update',
+                path,
+                data: {
+                    exercises: [{ id: 'exercise-1', sets: [{ weight: '70', reps: '10' }] }]
+                },
+                delayMs: 60_000
+            });
+
+            sessionGate.markSessionWriteGateVerified({ ...device, sessionVersion: 8 });
+            await queue.replayDurableFirestoreMutations({
+                firestore,
+                ownerUid,
+                reconcileQuarantined: false
+            });
+
+            await queue.scheduleDurableFirestoreMutation({
+                key: logicalKey,
+                firestore,
+                ownerUid,
+                operation: 'update',
+                path,
+                data: {
+                    exercises: [{ id: 'exercise-1', sets: [{ weight: '90', reps: '8' }] }]
+                },
+                delayMs: 60_000
+            });
+
+            const resolution = await queue.resolveQuarantinedDurableMutation(
+                oldSnapshot.key,
+                'apply-local'
+            );
+            expect(resolution).toMatchObject({
+                ok: true,
+                resolution: 'keep-server',
+                reason: 'newer-same-device-version',
+                superseded: true
+            });
+            expect(firestoreMocks.updateDoc).not.toHaveBeenCalled();
+
+            await queue.flushDurableFirestoreMutations({ firestore, ownerUid });
+            expect(firestoreMocks.updateDoc).toHaveBeenCalledOnce();
+            expect(firestoreMocks.updateDoc.mock.calls[0][1].exercises).toEqual([
+                { id: 'exercise-1', sets: [{ weight: '90', reps: '8' }] }
+            ]);
+            expect(await queue.listPendingDurableFirestoreMutations({ ownerUid })).toHaveLength(0);
+        } finally {
+            queue.clearDurableMutationQueueSession();
+            sessionGate.clearSessionWriteGate();
+        }
+    });
+
+    it('collapses repeated quarantined snapshots from the same device to the newest one', async () => {
+        const firestore = { id: 'test-db' };
+        const ownerUid = `owner-quarantined-successor-${Date.now()}`;
+        const device = {
+            ownerUid,
+            deviceId: 'phone-device',
+            deviceHash: 'phone-hash',
+            serverNowMs: Date.now()
+        };
+        const path = `artifacts/app/users/${ownerUid}/healthDaily/2026-08-02`;
+        const logicalKey = `firestore:${path}`;
+
+        try {
+            sessionGate.markSessionWriteGateVerified({ ...device, sessionVersion: 7 });
+            await queue.scheduleDurableFirestoreMutation({
+                key: logicalKey,
+                firestore,
+                ownerUid,
+                operation: 'set',
+                merge: true,
+                path,
+                data: { activeKcal: 600, restingKcal: 1700 },
+                delayMs: 60_000
+            });
+
+            sessionGate.markSessionWriteGateVerified({ ...device, sessionVersion: 8 });
+            await queue.replayDurableFirestoreMutations({
+                firestore,
+                ownerUid,
+                reconcileQuarantined: false
+            });
+            await queue.scheduleDurableFirestoreMutation({
+                key: logicalKey,
+                firestore,
+                ownerUid,
+                operation: 'set',
+                merge: true,
+                path,
+                data: { activeKcal: 640, restingKcal: 1780 },
+                delayMs: 60_000
+            });
+
+            sessionGate.markSessionWriteGateVerified({ ...device, sessionVersion: 9 });
+            await queue.replayDurableFirestoreMutations({
+                firestore,
+                ownerUid,
+                reconcileQuarantined: false
+            });
+
+            const result = await queue.reconcileQuarantinedDurableFirestoreMutations({
+                firestore,
+                ownerUid,
+                force: true
+            });
+            const remaining = await queue.listPendingDurableFirestoreMutations({ ownerUid });
+
+            expect(result).toMatchObject({ resolved: 1, skipped: 1, conflicts: 1 });
+            expect(remaining).toHaveLength(1);
+            expect(remaining[0]).toMatchObject({
+                sessionVersion: 8,
+                status: 'quarantined',
+                changedFields: ['activeKcal', 'restingKcal']
+            });
+        } finally {
+            queue.clearDurableMutationQueueSession();
+            sessionGate.clearSessionWriteGate();
+        }
+    });
+
+    it('projects current-device offline mutations over a stale collection snapshot', async () => {
+        const firestore = { id: 'test-db' };
+        const ownerUid = `owner-projection-${Date.now()}`;
+        const device = {
+            ownerUid,
+            deviceId: 'phone-device',
+            deviceHash: 'phone-hash',
+            sessionVersion: 12,
+            serverNowMs: Date.now()
+        };
+        const collectionPath = `artifacts/app/users/${ownerUid}/cycles`;
+
+        try {
+            sessionGate.markSessionWriteGateVerified(device);
+            await queue.scheduleDurableFirestoreMutation({
+                key: 'projection:update',
+                firestore,
+                ownerUid,
+                operation: 'update',
+                path: `${collectionPath}/cycle-1`,
+                data: { name: 'Локальное название' },
+                delayMs: 60_000
+            });
+            await queue.scheduleDurableFirestoreMutation({
+                key: 'projection:create',
+                firestore,
+                ownerUid,
+                operation: 'set',
+                path: `${collectionPath}/cycle-2`,
+                data: { name: 'Новый цикл' },
+                delayMs: 60_000
+            });
+            await queue.scheduleDurableFirestoreMutation({
+                key: 'projection:delete',
+                firestore,
+                ownerUid,
+                operation: 'delete',
+                path: `${collectionPath}/cycle-3`,
+                delayMs: 60_000
+            });
+            sessionGate.markSessionWriteGateOffline(device);
+
+            const projected = await queue.projectPendingDurableCollectionSnapshot(
+                collectionPath,
+                [
+                    { id: 'cycle-1', name: 'Старое название' },
+                    { id: 'cycle-3', name: 'Удаляемый цикл' }
+                ],
+                { ownerUid }
+            );
+
+            expect(projected).toEqual([
+                { id: 'cycle-1', name: 'Локальное название' },
+                { id: 'cycle-2', name: 'Новый цикл' }
+            ]);
+        } finally {
+            queue.clearDurableMutationQueueSession();
+            sessionGate.clearSessionWriteGate();
+        }
+    });
+
+    it('clears an acknowledged atomic batch after a session change', async () => {
+        const firestore = { id: 'test-db' };
+        const ownerUid = `owner-batch-ack-${Date.now()}`;
+        const device = {
+            ownerUid,
+            deviceId: 'phone-device',
+            deviceHash: 'phone-hash',
+            serverNowMs: Date.now()
+        };
+        const updatedPath = `artifacts/app/users/${ownerUid}/journal/completed`;
+        const deletedPath = `artifacts/app/users/${ownerUid}/journal/planned`;
+
+        try {
+            sessionGate.markSessionWriteGateVerified({ ...device, sessionVersion: 4 });
+            await queue.scheduleDurableFirestoreBatch({
+                key: 'batch:acknowledged',
+                firestore,
+                ownerUid,
+                actions: [
+                    { operation: 'update', path: updatedPath, data: { isPlanned: false } },
+                    { operation: 'delete', path: deletedPath }
+                ],
+                delayMs: 60_000
+            });
+            sessionGate.markSessionWriteGateVerified({ ...device, sessionVersion: 5 });
+            await queue.replayDurableFirestoreMutations({
+                firestore,
+                ownerUid,
+                reconcileQuarantined: false
+            });
+
+            firestoreMocks.runTransaction.mockImplementationOnce(async (_db, callback) => callback({
+                get: vi.fn(async (reference) => (
+                    reference.path === updatedPath
+                        ? {
+                            exists: () => true,
+                            data: () => ({ isPlanned: false })
+                        }
+                        : {
+                            exists: () => false,
+                            data: () => ({})
+                        }
+                )),
+                set: vi.fn(),
+                update: vi.fn(),
+                delete: vi.fn()
+            }));
+
+            const result = await queue.reconcileQuarantinedDurableFirestoreMutations({
+                firestore,
+                ownerUid,
+                force: true
+            });
+
+            expect(result).toMatchObject({ resolved: 1, skipped: 1, conflicts: 0 });
+            expect(await queue.listPendingDurableFirestoreMutations({ ownerUid })).toHaveLength(0);
+        } finally {
+            queue.clearDurableMutationQueueSession();
+            sessionGate.clearSessionWriteGate();
+        }
     });
 
     it('runs the first automatic retry without a restart or manual action', async () => {

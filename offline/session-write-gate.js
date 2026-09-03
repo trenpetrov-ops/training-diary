@@ -2,6 +2,7 @@ const LEASE_STORAGE_PREFIX = 'trainingDiary:sessionWriteLease:v1';
 
 const listeners = new Set();
 const hasBrowserWindow = typeof window !== 'undefined';
+const memoryLeases = new Map();
 
 let gateState = {
     status: hasBrowserWindow ? 'checking' : 'unmanaged',
@@ -54,7 +55,10 @@ function readLease(ownerUid) {
     const key = leaseStorageKey(ownerUid);
     if (!key) return null;
     try {
-        const parsed = JSON.parse(window.localStorage?.getItem?.(key) || 'null');
+        const serialized = window.localStorage?.getItem?.(key)
+            || window.sessionStorage?.getItem?.(key)
+            || '';
+        const parsed = serialized ? JSON.parse(serialized) : memoryLeases.get(key) || null;
         const uid = normalizeString(parsed?.ownerUid);
         const deviceId = normalizeString(parsed?.deviceId);
         const deviceHash = normalizeString(parsed?.deviceHash);
@@ -80,18 +84,19 @@ function writeLease(lease) {
     if (!hasBrowserWindow) return;
     const key = leaseStorageKey(lease?.ownerUid);
     if (!key) return;
-    try {
-        window.localStorage?.setItem?.(key, JSON.stringify(lease));
-    } catch (_) {}
+    memoryLeases.set(key, lease);
+    const serialized = JSON.stringify(lease);
+    try { window.localStorage?.setItem?.(key, serialized); } catch (_) {}
+    try { window.sessionStorage?.setItem?.(key, serialized); } catch (_) {}
 }
 
 function deleteLease(ownerUid) {
     if (!hasBrowserWindow) return;
     const key = leaseStorageKey(ownerUid);
     if (!key) return;
-    try {
-        window.localStorage?.removeItem?.(key);
-    } catch (_) {}
+    memoryLeases.delete(key);
+    try { window.localStorage?.removeItem?.(key); } catch (_) {}
+    try { window.sessionStorage?.removeItem?.(key); } catch (_) {}
 }
 
 function emitGateChange(previous) {

@@ -95,6 +95,7 @@ export async function provisionE2eAccount(testInfo, options = {}) {
     const cycleId = options.cycleId || 'cycle-main';
     const programId = options.programId || 'program-main';
     const secondProgramId = 'program-second';
+    const foodId = 'food-e2e';
     const currentDate = todayHuman();
     const previousDate = yesterdayHuman();
     const reportDate = todayIso();
@@ -207,6 +208,20 @@ export async function provisionE2eAccount(testInfo, options = {}) {
                 metrics: [{ name: 'Вес', value: '83' }],
                 comment: 'Previous E2E report',
                 photos: []
+            }),
+            setDoc(doc(firestore, userPath(account.uid, `mealLibraryFoods/${foodId}`)), {
+                name: 'E2E Rice',
+                description: 'Immediate meal rendering fixture',
+                baseAmount: 100,
+                defaultAmount: 100,
+                baseUnit: 'г',
+                calories: 130,
+                protein: 2.7,
+                fat: 0.3,
+                carbs: 28,
+                usageCount: 0,
+                createdAt: Date.now(),
+                searchTokens: ['e2e', 'rice']
             })
         ]);
 
@@ -217,7 +232,8 @@ export async function provisionE2eAccount(testInfo, options = {}) {
             userPath(account.uid, 'journal/planned-main'),
             userPath(account.uid, 'journal/planned-second'),
             userPath(account.uid, `cycles/${cycleId}/reports/report-main`),
-            userPath(account.uid, `cycles/${cycleId}/reports/report-second`)
+            userPath(account.uid, `cycles/${cycleId}/reports/report-second`),
+            userPath(account.uid, `mealLibraryFoods/${foodId}`)
         ];
         const seededSnapshots = await Promise.all(
             requiredSeedPaths.map((path) => getDoc(doc(firestore, path)))
@@ -233,6 +249,7 @@ export async function provisionE2eAccount(testInfo, options = {}) {
         cycleId,
         programId,
         secondProgramId,
+        foodId,
         currentDate,
         previousDate,
         reportDate

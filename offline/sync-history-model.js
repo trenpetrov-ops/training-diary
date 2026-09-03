@@ -1,6 +1,7 @@
 import { getDataSyncTitle, getMediaSyncTitle } from './sync-journal.js';
 
 const PENDING_STATUSES = new Set(['pending', 'queued', 'retrying', 'syncing']);
+const LIVE_QUEUE_STATUSES = new Set([...PENDING_STATUSES, 'error', 'quarantined']);
 
 function getLiveRecordStatus(record = {}, kind = 'data') {
     if (record.status === 'quarantined') return 'quarantined';
@@ -90,12 +91,27 @@ export function mergeSyncHistoryEntries(options = {}) {
     const mediaRecords = Array.isArray(options.mediaRecords) ? options.mediaRecords : [];
     const entriesById = new Map();
     const entryIdByQueueKey = new Map();
+    const liveDataKeys = new Set(dataRecords.map((record) => String(record?.key || '').trim()).filter(Boolean));
+    const liveMediaKeys = new Set(mediaRecords.map((record) => String(record?.pendingUrl || '').trim()).filter(Boolean));
 
     journalEntries.forEach((entry) => {
         const id = String(entry?.id || '').trim();
         if (!id) return;
-        entriesById.set(id, { ...entry });
         const queueKey = String(entry?.queueKey || '').trim();
+        const hasLiveRecord = entry?.kind === 'media'
+            ? liveMediaKeys.has(queueKey)
+            : liveDataKeys.has(queueKey);
+        const normalizedEntry = queueKey && LIVE_QUEUE_STATUSES.has(entry?.status) && !hasLiveRecord
+            ? {
+                ...entry,
+                status: 'cancelled',
+                retryable: false,
+                nextRetryAt: 0,
+                error: '',
+                detail: entry.detail || 'Запись очереди уже завершена или удалена'
+            }
+            : { ...entry };
+        entriesById.set(id, normalizedEntry);
         if (queueKey) entryIdByQueueKey.set(queueKey, id);
     });
 

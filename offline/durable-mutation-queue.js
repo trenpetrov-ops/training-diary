@@ -37,7 +37,8 @@ import { buildDurableMutationChangeSummary } from './sync-change-summary.js';
 const DB_NAME = 'training-diary-durable-mutations-v1';
 const STORE_NAME = 'mutations';
 const FALLBACK_STORAGE_KEY = 'training-diary-durable-mutations-fallback-v1';
-const INDEXED_DB_TIMEOUT_MS = 4_000;
+const INDEXED_DB_TIMEOUT_MS = 1_500;
+const RECONCILIATION_SCHEMA_VERSION = 2;
 
 const timers = new Map();
 const reconciliationTimers = new Map();
@@ -45,6 +46,7 @@ const inFlightMutations = new Map();
 const mutationScheduleChains = new Map();
 const errorHandlers = new Map();
 const queueListeners = new Set();
+const memoryFallbackMutations = new Map();
 let dbPromise = null;
 let activeDb = null;
 let activeFirestore = null;
@@ -516,6 +518,7 @@ function writeFallbackMutations(records) {
 
 function putFallbackMutation(record) {
     if (!record?.key) return false;
+    memoryFallbackMutations.set(String(record.key), record);
     const records = readFallbackMutations();
     records[String(record.key)] = record;
     return writeFallbackMutations(records);
@@ -524,6 +527,7 @@ function putFallbackMutation(record) {
 function deleteFallbackMutation(key) {
     const normalizedKey = String(key || '');
     if (!normalizedKey) return false;
+    memoryFallbackMutations.delete(normalizedKey);
     const records = readFallbackMutations();
     if (!Object.prototype.hasOwnProperty.call(records, normalizedKey)) return true;
     delete records[normalizedKey];
@@ -531,11 +535,266 @@ function deleteFallbackMutation(key) {
 }
 
 function getFallbackMutation(key) {
-    return readFallbackMutations()[String(key || '')] || null;
+    const normalizedKey = String(key || '');
+    return pickNewestMutation(
+        readFallbackMutations()[normalizedKey] || null,
+        memoryFallbackMutations.get(normalizedKey) || null
+    );
 }
 
 function listFallbackMutations() {
-    return Object.values(readFallbackMutations()).filter((record) => record?.key);
+    const records = new Map();
+    [
+        ...Object.values(readFallbackMutations()),
+        ...memoryFallbackMutations.values()
+    ].forEach((record) => {
+        if (!record?.key) return;
+        records.set(record.key, pickNewestMutation(records.get(record.key), record));
+    });
+    return [...records.values()];
+}
+
+const PROJECTION_DELETE_FIELD = Symbol('projection-delete-field');
+
+function isPlainProjectionObject(value) {
+    return Boolean(
+        value
+        && typeof value === 'object'
+        && !Array.isArray(value)
+        && (!value.constructor || value.constructor === Object)
+    );
+}
+
+function cloneProjectionValue(value) {
+    if (Array.isArray(value)) return value.map((item) => cloneProjectionValue(item));
+    if (!isPlainProjectionObject(value)) return value;
+    return Object.fromEntries(
+        Object.entries(value).map(([key, item]) => [key, cloneProjectionValue(item)])
+    );
+}
+
+function projectionValuesEqual(left, right) {
+    if (Object.is(left, right)) return true;
+    if (Array.isArray(left) || Array.isArray(right)) {
+        return Array.isArray(left)
+            && Array.isArray(right)
+            && left.length === right.length
+            && left.every((item, index) => projectionValuesEqual(item, right[index]));
+    }
+    if (!isPlainProjectionObject(left) || !isPlainProjectionObject(right)) return false;
+    const leftKeys = Object.keys(left).sort();
+    const rightKeys = Object.keys(right).sort();
+    return leftKeys.length === rightKeys.length
+        && leftKeys.every((key, index) => (
+            key === rightKeys[index]
+            && projectionValuesEqual(left[key], right[key])
+        ));
+}
+
+function readProjectionPath(source, path) {
+    const parts = String(path || '').split('.').filter(Boolean);
+    let current = source;
+    for (const part of parts) {
+        if (!current || typeof current !== 'object') return undefined;
+        current = current[part];
+    }
+    return current;
+}
+
+function writeProjectionPath(target, path, value) {
+    const parts = String(path || '').split('.').filter(Boolean);
+    if (!parts.length) return;
+    let current = target;
+    for (let index = 0; index < parts.length - 1; index += 1) {
+        const part = parts[index];
+        if (!isPlainProjectionObject(current[part])) current[part] = {};
+        current = current[part];
+    }
+    const leaf = parts.at(-1);
+    if (value === PROJECTION_DELETE_FIELD) {
+        delete current[leaf];
+    } else {
+        current[leaf] = value;
+    }
+}
+
+function materializeProjectionValue(value, currentValue, mutationAt) {
+    if (Array.isArray(value)) {
+        return value.map((item, index) => materializeProjectionValue(
+            item,
+            Array.isArray(currentValue) ? currentValue[index] : undefined,
+            mutationAt
+        ));
+    }
+    if (!value || typeof value !== 'object') return value;
+
+    const method = String(value[TRANSFORM_MARKER] || '');
+    if (method === 'deleteField') return PROJECTION_DELETE_FIELD;
+    if (method === 'serverTimestamp') return new Date(Math.max(0, Number(mutationAt) || Date.now()));
+    if (method === 'increment') {
+        return (Number(currentValue) || 0) + (Number(value.operand) || 0);
+    }
+    if (method === 'arrayUnion') {
+        const next = Array.isArray(currentValue)
+            ? currentValue.map((item) => cloneProjectionValue(item))
+            : [];
+        (Array.isArray(value.elements) ? value.elements : []).forEach((item) => {
+            const materialized = materializeProjectionValue(item, undefined, mutationAt);
+            if (!next.some((existing) => projectionValuesEqual(existing, materialized))) {
+                next.push(materialized);
+            }
+        });
+        return next;
+    }
+    if (method === 'arrayRemove') {
+        const removals = (Array.isArray(value.elements) ? value.elements : [])
+            .map((item) => materializeProjectionValue(item, undefined, mutationAt));
+        return (Array.isArray(currentValue) ? currentValue : [])
+            .filter((item) => !removals.some((removal) => projectionValuesEqual(item, removal)))
+            .map((item) => cloneProjectionValue(item));
+    }
+    if (value[TIMESTAMP_MARKER] === true || value[DATE_MARKER] === true) {
+        return decodeFirestoreValue(value);
+    }
+
+    const currentObject = isPlainProjectionObject(currentValue) ? currentValue : {};
+    return Object.fromEntries(
+        Object.entries(value).map(([key, item]) => [
+            key,
+            materializeProjectionValue(item, currentObject[key], mutationAt)
+        ])
+    );
+}
+
+function applyProjectionAction(snapshot, action) {
+    const operation = String(action?.operation || 'set');
+    if (operation === 'delete') {
+        return { exists: false, data: null };
+    }
+
+    const merge = operation === 'update' || action?.merge === true;
+    const source = isPlainProjectionObject(action?.data) ? action.data : {};
+    const next = merge && snapshot.exists && isPlainProjectionObject(snapshot.data)
+        ? cloneProjectionValue(snapshot.data)
+        : {};
+
+    Object.entries(source).forEach(([path, value]) => {
+        if (path === '__tdSync') return;
+        const currentValue = readProjectionPath(next, path);
+        writeProjectionPath(
+            next,
+            path,
+            materializeProjectionValue(value, currentValue, action.mutationAt)
+        );
+    });
+    return { exists: true, data: next };
+}
+
+function isMutationVisibleInProjection(record, ownerUid, gate) {
+    if (!record?.key || record.__deleted === true || record.status === 'quarantined') return false;
+    if (ownerUid && record.ownerUid && String(record.ownerUid) !== ownerUid) return false;
+    if (gate.status === 'unmanaged') return true;
+
+    const recordVersion = Math.max(0, Number(record.sessionVersion) || 0);
+    const gateVersion = Math.max(0, Number(gate.sessionVersion) || 0);
+    const recordDeviceHash = String(record.originDeviceHash || '').trim();
+    const gateDeviceHash = String(gate.deviceHash || '').trim();
+    return Boolean(
+        recordVersion
+        && gateVersion
+        && recordVersion === gateVersion
+        && recordDeviceHash
+        && recordDeviceHash === gateDeviceHash
+    );
+}
+
+async function listPendingProjectionActions(options = {}) {
+    const ownerUid = String(
+        options.ownerUid
+        || activeOwnerUid
+        || getSessionWriteGateSnapshot().ownerUid
+        || ''
+    ).trim();
+    const gate = getSessionWriteGateSnapshot();
+    const records = (await listMutations())
+        .filter((record) => isMutationVisibleInProjection(record, ownerUid, gate))
+        .sort((left, right) => (
+            Number(left.mutationAt || left.createdAt || 0)
+            - Number(right.mutationAt || right.createdAt || 0)
+        ));
+
+    return records.flatMap((record) => {
+        if (record.operation === 'batch') {
+            return (Array.isArray(record.actions) ? record.actions : []).map((action) => ({
+                ...action,
+                mutationAt: record.mutationAt || record.createdAt || 0,
+                queueKey: record.key
+            }));
+        }
+        return [{
+            operation: record.operation,
+            path: record.path,
+            data: record.data,
+            merge: record.merge === true,
+            mutationAt: record.mutationAt || record.createdAt || 0,
+            queueKey: record.key
+        }];
+    });
+}
+
+export async function projectPendingDurableDocumentSnapshot(path, data = null, options = {}) {
+    const normalizedPath = String(path || '').trim();
+    if (!normalizedPath) {
+        return {
+            exists: options.exists === true,
+            data: options.exists === true ? cloneProjectionValue(data || {}) : null,
+            pendingCount: 0
+        };
+    }
+
+    const actions = (await listPendingProjectionActions(options))
+        .filter((action) => String(action.path || '').trim() === normalizedPath);
+    let snapshot = {
+        exists: options.exists === true || data != null,
+        data: data == null ? null : cloneProjectionValue(data)
+    };
+    actions.forEach((action) => {
+        snapshot = applyProjectionAction(snapshot, action);
+    });
+    return { ...snapshot, pendingCount: actions.length };
+}
+
+export async function projectPendingDurableCollectionSnapshot(path, items = [], options = {}) {
+    const normalizedPath = String(path || '').replace(/\/+$/, '').trim();
+    if (!normalizedPath) return (Array.isArray(items) ? items : []).map(cloneProjectionValue);
+
+    const prefix = `${normalizedPath}/`;
+    const actions = (await listPendingProjectionActions(options)).filter((action) => {
+        const actionPath = String(action.path || '').trim();
+        if (!actionPath.startsWith(prefix)) return false;
+        const documentId = actionPath.slice(prefix.length);
+        return Boolean(documentId) && !documentId.includes('/');
+    });
+    const byId = new Map(
+        (Array.isArray(items) ? items : [])
+            .filter((item) => item?.id != null)
+            .map((item) => [String(item.id), cloneProjectionValue(item)])
+    );
+
+    actions.forEach((action) => {
+        const documentId = String(action.path).slice(prefix.length);
+        const previous = byId.get(documentId) || null;
+        const projected = applyProjectionAction(
+            { exists: Boolean(previous), data: previous },
+            action
+        );
+        if (!projected.exists) {
+            byId.delete(documentId);
+            return;
+        }
+        byId.set(documentId, { id: documentId, ...(projected.data || {}) });
+    });
+    return Array.from(byId.values());
 }
 
 function extractOwnerUid(path) {
@@ -617,8 +876,19 @@ function getMutationCommitContext(record = {}) {
     };
 }
 
-function decorateMutationData(record, encodedData) {
-    const metadata = buildDurableSyncMetadata(record, getMutationCommitContext(record));
+function decorateMutationData(record, encodedData, action = null) {
+    const metadataRecord = action
+        ? {
+            ...record,
+            operation: action.operation,
+            merge: action.merge === true,
+            data: action.data
+        }
+        : record;
+    const metadata = buildDurableSyncMetadata(
+        metadataRecord,
+        getMutationCommitContext(record)
+    );
     return attachDurableSyncMetadata(encodedData || {}, metadata);
 }
 
@@ -744,7 +1014,7 @@ async function putMutation(record) {
     }
 
     const persisted = putFallbackMutation(record);
-    if (persisted) emitQueueChange('upserted', record);
+    emitQueueChange('upserted', record);
     return persisted;
 }
 
@@ -784,6 +1054,64 @@ function mutationTouchesPath(record = {}, path = '') {
     if (String(record.path || '').trim() === normalizedPath) return true;
     return (Array.isArray(record.actions) ? record.actions : [])
         .some((action) => String(action?.path || '').trim() === normalizedPath);
+}
+
+function getMutationChangedFields(record = {}) {
+    if (!record?.data || typeof record.data !== 'object' || Array.isArray(record.data)) {
+        return [];
+    }
+    return Object.keys(record.data).filter((field) => field !== '__tdSync');
+}
+
+function isSameDeviceMutationSuccessor(candidate = {}, record = {}, options = {}) {
+    if (!candidate?.key || candidate.key === record?.key) return false;
+    if (candidate.status === 'quarantined' && options.includeQuarantined !== true) return false;
+    if (candidate.status === 'error' && candidate.retryable === false) return false;
+    if (String(candidate.ownerUid || '') !== String(record.ownerUid || '')) return false;
+    if (String(candidate.path || '') !== String(record.path || '')) return false;
+    const logicalKey = String(record.logicalKey || '').trim();
+    if (!logicalKey || String(candidate.logicalKey || '').trim() !== logicalKey) return false;
+
+    const recordDeviceHash = String(record.originDeviceHash || '').trim();
+    const candidateDeviceHash = String(candidate.originDeviceHash || '').trim();
+    if (!recordDeviceHash || recordDeviceHash !== candidateDeviceHash) return false;
+
+    const recordVersion = Math.max(0, Number(record.sessionVersion) || 0);
+    const candidateVersion = Math.max(0, Number(candidate.sessionVersion) || 0);
+    const recordAt = Math.max(0, Number(record.mutationAt || record.createdAt) || 0);
+    const candidateAt = Math.max(0, Number(candidate.mutationAt || candidate.createdAt) || 0);
+    if (candidateVersion < recordVersion) return false;
+    if (candidateVersion === recordVersion && candidateAt <= recordAt) return false;
+
+    if (candidate.operation === 'delete') return true;
+    if (candidate.operation === 'set' && candidate.merge !== true) return true;
+    if (!['set', 'update'].includes(candidate.operation)) return false;
+
+    const recordFields = getMutationChangedFields(record);
+    const candidateFields = new Set(getMutationChangedFields(candidate));
+    return recordFields.length > 0
+        && recordFields.every((field) => candidateFields.has(field));
+}
+
+function findSameDeviceMutationSuccessor(record, records = [], options = {}) {
+    return records
+        .filter((candidate) => isSameDeviceMutationSuccessor(candidate, record, options))
+        .sort((left, right) => (
+            Number(right.sessionVersion || 0) - Number(left.sessionVersion || 0)
+            || Number(right.mutationAt || right.createdAt || 0)
+                - Number(left.mutationAt || left.createdAt || 0)
+        ))[0] || null;
+}
+
+async function discardSupersededMutation(record, successor) {
+    if (!record || !successor) return false;
+    await deleteMutationIfCurrent(record.key, record.revision);
+    syncMutationJournal(record, {
+        status: 'cancelled',
+        error: '',
+        detail: 'Заменено более новым изменением с этого устройства'
+    });
+    return true;
 }
 
 function createMutationDependency(record = {}, path = '') {
@@ -1014,7 +1342,7 @@ async function executeMutation(record, firestore = activeFirestore) {
                 const actionData = decodeFirestoreValue(
                     action.operation === 'delete'
                         ? {}
-                        : decorateMutationData(record, action.data || {})
+                        : decorateMutationData(record, action.data || {}, action)
                 );
                 if (action.operation === 'delete') {
                     batch.delete(reference);
@@ -1263,7 +1591,9 @@ async function scheduleDurableFirestoreMutationInternal(options = {}) {
         nextRetryAt: 0
     });
     if (!persisted) {
-        await executeMutation(record, activeFirestore);
+        if (sessionContext.canSynchronize && record.status !== 'quarantined') {
+            armMutation(key, 0);
+        }
         return { persisted: false, key, revision: record.revision };
     }
 
@@ -1377,7 +1707,9 @@ export async function scheduleDurableFirestoreBatch(options = {}) {
         nextRetryAt: 0
     });
     if (!persisted) {
-        await executeMutation(record, activeFirestore);
+        if (sessionContext.canSynchronize && record.status !== 'quarantined') {
+            armMutation(key, 0);
+        }
         return { persisted: false, key, revision: record.revision };
     }
 
@@ -1387,6 +1719,57 @@ export async function scheduleDurableFirestoreBatch(options = {}) {
     return { persisted: true, key, revision: record.revision };
 }
 
+async function inspectQuarantinedBatchRecord(record, firestore, sessionContext) {
+    const actions = Array.isArray(record?.actions) ? record.actions : [];
+    if (!actions.length) {
+        return { resolution: 'conflict', reason: 'atomic-batch-empty', conflicts: [] };
+    }
+
+    return commitRunTransaction(firestore, async (transaction) => {
+        const conflicts = [];
+        for (const action of actions) {
+            const reference = doc(firestore, action.path);
+            const snapshot = await transaction.get(reference);
+            const result = reconcileDurableMutation(
+                {
+                    ...record,
+                    operation: action.operation,
+                    path: action.path,
+                    data: action.data,
+                    merge: action.merge === true,
+                    reconcileMode: 'manual',
+                    baseSnapshot: {
+                        captured: false,
+                        exists: false,
+                        data: null
+                    }
+                },
+                {
+                    exists: snapshot.exists(),
+                    data: snapshot.exists() ? snapshot.data() || {} : null
+                },
+                sessionContext
+            );
+            if (result.resolution !== 'skip') {
+                conflicts.push({ path: action.path, reason: result.reason || 'not-applied' });
+            }
+        }
+
+        if (!conflicts.length) {
+            return {
+                resolution: 'skip',
+                reason: 'atomic-batch-already-reflected',
+                conflicts: []
+            };
+        }
+        return {
+            resolution: 'conflict',
+            reason: 'atomic-batch-requires-review',
+            conflicts
+        };
+    });
+}
+
 async function reconcileQuarantinedMutationRecord(record, firestore, sessionContext) {
     if (!record?.key || !record?.path || !firestore) {
         return { resolution: 'conflict', reason: 'reconciliation-input-missing' };
@@ -1394,38 +1777,46 @@ async function reconcileQuarantinedMutationRecord(record, firestore, sessionCont
 
     let outcome = null;
     try {
-        await commitRunTransaction(firestore, async (transaction) => {
-            const reference = doc(firestore, record.path);
-            const snapshot = await transaction.get(reference);
-            outcome = reconcileDurableMutation(
+        if (record.operation === 'batch') {
+            outcome = await inspectQuarantinedBatchRecord(
                 record,
-                {
-                    exists: snapshot.exists(),
-                    data: snapshot.exists() ? snapshot.data() || {} : null
-                },
+                firestore,
                 sessionContext
             );
+        } else {
+            await commitRunTransaction(firestore, async (transaction) => {
+                const reference = doc(firestore, record.path);
+                const snapshot = await transaction.get(reference);
+                outcome = reconcileDurableMutation(
+                    record,
+                    {
+                        exists: snapshot.exists(),
+                        data: snapshot.exists() ? snapshot.data() || {} : null
+                    },
+                    sessionContext
+                );
 
-            if (outcome.resolution !== 'apply') return;
-            if (outcome.operation === 'delete') {
-                transaction.delete(reference);
-                return;
-            }
+                if (outcome.resolution !== 'apply') return;
+                if (outcome.operation === 'delete') {
+                    transaction.delete(reference);
+                    return;
+                }
 
-            const decoratedData = decodeFirestoreValue(
-                attachDurableSyncMetadata(
-                    outcome.data || {},
-                    buildDurableSyncMetadata(record, sessionContext)
-                )
-            );
-            if (outcome.operation === 'update') {
-                transaction.update(reference, decoratedData);
-            } else if (outcome.merge === true) {
-                transaction.set(reference, decoratedData, { merge: true });
-            } else {
-                transaction.set(reference, decoratedData);
-            }
-        });
+                const decoratedData = decodeFirestoreValue(
+                    attachDurableSyncMetadata(
+                        outcome.data || {},
+                        buildDurableSyncMetadata(record, sessionContext)
+                    )
+                );
+                if (outcome.operation === 'update') {
+                    transaction.update(reference, decoratedData);
+                } else if (outcome.merge === true) {
+                    transaction.set(reference, decoratedData, { merge: true });
+                } else {
+                    transaction.set(reference, decoratedData);
+                }
+            });
+        }
     } catch (error) {
         return {
             resolution: 'failed',
@@ -1445,7 +1836,13 @@ async function reconcileQuarantinedMutationRecord(record, firestore, sessionCont
             error: '',
             detail: outcome.resolution === 'apply'
                 ? 'Изменения безопасно объединены'
-                : 'Сохранена более новая версия'
+                : [
+                    'local-change-already-reflected',
+                    'atomic-batch-already-reflected',
+                    'already-deleted'
+                ].includes(outcome.reason)
+                    ? 'Изменение уже сохранено на сервере'
+                    : 'Сохранена более новая версия'
         });
         return outcome;
     }
@@ -1459,6 +1856,7 @@ async function reconcileQuarantinedMutationRecord(record, firestore, sessionCont
         quarantineReason: outcome.reason || 'content-conflict',
         conflictPaths,
         reconcileAttemptedSessionVersion: Number(sessionContext.sessionVersion || 0),
+        reconcileAttemptedSchemaVersion: RECONCILIATION_SCHEMA_VERSION,
         reconcileAttemptedAt: Date.now(),
         retryable: false,
         nextRetryAt: 0
@@ -1489,6 +1887,7 @@ export async function reconcileQuarantinedDurableFirestoreMutations(options = {}
         .filter((record) => (
             options.force === true
             || Number(record.reconcileAttemptedSessionVersion || 0) !== sessionVersion
+            || Number(record.reconcileAttemptedSchemaVersion || 0) !== RECONCILIATION_SCHEMA_VERSION
         ))
         .sort((a, b) => Number(a.mutationAt || a.createdAt || 0)
             - Number(b.mutationAt || b.createdAt || 0));
@@ -1502,6 +1901,15 @@ export async function reconcileQuarantinedDurableFirestoreMutations(options = {}
     };
 
     for (const record of records) {
+        const successor = findSameDeviceMutationSuccessor(record, allRecords, {
+            includeQuarantined: true
+        });
+        if (successor) {
+            await discardSupersededMutation(record, successor);
+            summary.resolved += 1;
+            summary.skipped += 1;
+            continue;
+        }
         const hasNewerPendingForPath = allRecords.some((candidate) => (
             candidate?.key !== record.key
             && candidate?.status !== 'quarantined'
@@ -1733,6 +2141,19 @@ export async function resolveQuarantinedDurableMutation(key, resolution) {
         return { ok: false, skipped: 'session-unverified' };
     }
 
+    const successor = findSameDeviceMutationSuccessor(record, await listMutations(), {
+        includeQuarantined: true
+    });
+    if (successor) {
+        await discardSupersededMutation(record, successor);
+        return {
+            ok: true,
+            resolution: 'keep-server',
+            reason: 'newer-same-device-version',
+            superseded: true
+        };
+    }
+
     if (normalizedResolution === 'retry-safe') {
         const result = await reconcileQuarantinedMutationRecord(
             record,
@@ -1744,6 +2165,37 @@ export async function resolveQuarantinedDurableMutation(key, resolution) {
             resolution: result.resolution,
             reason: result.reason || ''
         };
+    }
+
+    if (normalizedResolution === 'apply-local') {
+        const safeResult = await reconcileQuarantinedMutationRecord(
+            record,
+            activeFirestore,
+            getSessionWriteRecordContext(record.ownerUid)
+        );
+        if (safeResult.resolution === 'skip') {
+            return {
+                ok: true,
+                resolution: 'keep-server',
+                reason: safeResult.reason || 'remote-version-kept',
+                superseded: true
+            };
+        }
+        if (safeResult.resolution === 'apply') {
+            return {
+                ok: true,
+                resolution: 'apply-local',
+                reason: safeResult.reason || '',
+                safelyMerged: true
+            };
+        }
+        if (safeResult.resolution === 'failed') {
+            return {
+                ok: false,
+                resolution: 'failed',
+                reason: safeResult.reason || 'reconciliation-failed'
+            };
+        }
     }
 
     const sessionContext = getSessionWriteRecordContext(record.ownerUid);

@@ -83,7 +83,14 @@ function readSyncMeta(remoteData = {}) {
         sessionVersion: Math.max(0, Number(source.sessionVersion) || 0),
         originSessionVersion: Math.max(0, Number(source.originSessionVersion) || 0),
         deviceHash: String(source.deviceHash || '').trim(),
-        clockTrusted: source.clockTrusted === true
+        clockTrusted: source.clockTrusted === true,
+        operation: String(source.operation || '').trim(),
+        merge: source.merge === true,
+        changedFields: Array.from(new Set(
+            (Array.isArray(source.changedFields) ? source.changedFields : [])
+                .map((field) => String(field || '').trim())
+                .filter(Boolean)
+        ))
     };
 }
 
@@ -120,6 +127,51 @@ function chooseConcurrentValue(context = {}) {
     }
 
     return 'conflict';
+}
+
+function isNewerVersionFromSameDevice(record = {}, remoteMeta = {}) {
+    const localDeviceHash = String(record.originDeviceHash || '').trim();
+    const remoteDeviceHash = String(remoteMeta.deviceHash || '').trim();
+    if (!localDeviceHash || localDeviceHash !== remoteDeviceHash) return false;
+
+    const localFields = Object.keys(
+        record?.data && typeof record.data === 'object' && !Array.isArray(record.data)
+            ? record.data
+            : {}
+    ).filter((field) => field !== DURABLE_SYNC_META_FIELD);
+    const remoteFields = new Set(remoteMeta.changedFields || []);
+    const remoteCoversLocal = (
+        remoteMeta.operation === 'delete'
+        || (remoteMeta.operation === 'set' && remoteMeta.merge !== true)
+        || (
+            localFields.length > 0
+            && localFields.every((field) => remoteFields.has(field))
+        )
+    );
+    if (!remoteCoversLocal) return false;
+
+    const localSessionVersion = Math.max(0, Number(record.sessionVersion) || 0);
+    const remoteSessionVersion = Math.max(
+        0,
+        Number(remoteMeta.originSessionVersion || remoteMeta.sessionVersion) || 0
+    );
+    if (
+        localSessionVersion
+        && remoteSessionVersion
+        && remoteSessionVersion > localSessionVersion
+    ) {
+        return true;
+    }
+
+    const localAt = Math.max(
+        0,
+        Number(record.mutationAt || record.updatedAt || record.createdAt) || 0
+    );
+    const remoteAt = Math.max(0, Number(remoteMeta.mutationAt) || 0);
+    return record.clockTrusted === true
+        && remoteMeta.clockTrusted === true
+        && localSessionVersion === remoteSessionVersion
+        && remoteAt > localAt;
 }
 
 function hasStableObjectIds(items = []) {
@@ -312,6 +364,53 @@ function isTransform(value, method = '') {
         && String(value[TRANSFORM_MARKER] || '') === method;
 }
 
+function isMutationAlreadyReflected(record = {}, remoteExists = false, remoteData = {}) {
+    if (!remoteExists || !isPlainObject(record.data) || !isPlainObject(remoteData)) {
+        return false;
+    }
+
+    const source = withoutSyncMeta(record.data);
+    if (record.operation === 'update' || record.merge === true) {
+        let comparableFields = 0;
+        for (const [path, localValue] of Object.entries(source)) {
+            if (isTransform(localValue, 'serverTimestamp')) continue;
+            if (
+                isTransform(localValue, 'increment')
+                || isTransform(localValue, 'arrayUnion')
+                || isTransform(localValue, 'arrayRemove')
+            ) {
+                return false;
+            }
+
+            comparableFields += 1;
+            const remoteValue = getPathValue(remoteData, path);
+            if (isTransform(localValue, 'deleteField')) {
+                if (remoteValue !== MISSING) return false;
+            } else if (!valuesEqual(localValue, remoteValue)) {
+                return false;
+            }
+        }
+        return comparableFields > 0;
+    }
+
+    if (record.operation !== 'set') return false;
+
+    const ignoredDynamicFields = new Set();
+    const localComparable = {};
+    Object.entries(source).forEach(([key, value]) => {
+        if (isTransform(value, 'serverTimestamp')) {
+            ignoredDynamicFields.add(key);
+            return;
+        }
+        localComparable[key] = value;
+    });
+    const remoteComparable = Object.fromEntries(
+        Object.entries(remoteData)
+            .filter(([key]) => !ignoredDynamicFields.has(key))
+    );
+    return valuesEqual(localComparable, remoteComparable);
+}
+
 function reconcilePatch(record, baseData, remoteData, context) {
     const source = isPlainObject(record.data) ? record.data : {};
     const patch = {};
@@ -370,6 +469,11 @@ function reconcilePatch(record, baseData, remoteData, context) {
 }
 
 export function buildDurableSyncMetadata(record = {}, sessionContext = {}) {
+    const changedFields = Object.keys(
+        record?.data && typeof record.data === 'object' && !Array.isArray(record.data)
+            ? record.data
+            : {}
+    ).filter((field) => field !== DURABLE_SYNC_META_FIELD);
     return {
         schemaVersion: DURABLE_SYNC_SCHEMA_VERSION,
         operationId: String(record.revision || record.key || '').trim(),
@@ -382,7 +486,10 @@ export function buildDurableSyncMetadata(record = {}, sessionContext = {}) {
         deviceHash: String(
             sessionContext.originDeviceHash || record.originDeviceHash || ''
         ).trim(),
-        clockTrusted: record.clockTrusted === true
+        clockTrusted: record.clockTrusted === true,
+        operation: String(record.operation || '').trim(),
+        merge: record.merge === true,
+        changedFields
     };
 }
 
@@ -425,6 +532,17 @@ export function reconcileDurableMutation(record = {}, remote = {}, sessionContex
         return { resolution: 'skip', reason: 'already-applied', conflicts: [] };
     }
 
+    // A later write from the same installation is a successor, not a conflict.
+    // This is important after a session transfer: an old mid-edit snapshot must
+    // never be offered as a replacement for the final snapshot saved later.
+    if (remoteExists && isNewerVersionFromSameDevice(record, remoteMeta)) {
+        return {
+            resolution: 'skip',
+            reason: 'newer-same-device-version',
+            conflicts: []
+        };
+    }
+
     if (record.reconcileMode === 'create-if-absent') {
         if (!remoteExists) {
             return {
@@ -438,6 +556,23 @@ export function reconcileDurableMutation(record = {}, remote = {}, sessionContex
         return { resolution: 'skip', reason: 'remote-document-exists', conflicts: [] };
     }
 
+    // A delete that already reached Firestore is complete even when the app
+    // was suspended before the local queue could remove its acknowledgement.
+    if (record.operation === 'delete' && !remoteExists) {
+        return { resolution: 'skip', reason: 'already-deleted', conflicts: [] };
+    }
+
+    // The app may be suspended after Firestore accepted a write but before the
+    // durable queue removed its local record. Matching deterministic fields
+    // mean the mutation is already safe and must not become a false conflict.
+    if (isMutationAlreadyReflected(record, remoteExists, remoteData)) {
+        return {
+            resolution: 'skip',
+            reason: 'local-change-already-reflected',
+            conflicts: []
+        };
+    }
+
     if (!baseCaptured || record.operation === 'batch') {
         return {
             resolution: 'conflict',
@@ -447,9 +582,6 @@ export function reconcileDurableMutation(record = {}, remote = {}, sessionContex
     }
 
     if (record.operation === 'delete') {
-        if (!remoteExists) {
-            return { resolution: 'skip', reason: 'already-deleted', conflicts: [] };
-        }
         if (record.reconcileMode === 'merge-delete' && baseExists) {
             const merged = mergeNode(baseData, {}, remoteData, context);
             if (merged.conflicts.length) {

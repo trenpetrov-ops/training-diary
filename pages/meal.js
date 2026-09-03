@@ -102,13 +102,20 @@ import {
     reconcileMealCycleDaySnapshots,
     setMealIndexedCacheRecord
 } from '../offline/meal-indexed-cache.js';
-import { listPendingDurableFirestoreMutations } from '../offline/durable-mutation-queue.js';
+import {
+    listPendingDurableFirestoreMutations,
+    projectPendingDurableCollectionSnapshot,
+    projectPendingDurableDocumentSnapshot
+} from '../offline/durable-mutation-queue.js';
 import {
     areMealSnapshotsEqual,
     rememberOptimisticMealSnapshot,
     resolveIncomingMealSnapshot
 } from '../offline/meal-write-coordinator.js';
-import { canQueueSessionBoundLocalMutation } from '../offline/session-write-gate.js';
+import {
+    canQueueSessionBoundLocalMutation,
+    getSessionAdjustedNow
+} from '../offline/session-write-gate.js';
 import {
     buildMealBarcodeSummaryMarkup,
     getGlobalBarcodeCatalogId,
@@ -181,6 +188,7 @@ let historyPreviewSourceSignature = '';
 const mealHistoryLiveRefreshInFlight = new Map();
 let mealSearchReloadCurrent = null;
 let lastRenderedMealStructure = '';
+let mealListRenderRevision = 0;
 let mealTotalsCache = {};
 let mealSwipeDocumentBound = false;
 
@@ -980,6 +988,14 @@ function applySelectedDateMealsData(mealsData = {}, dateStr = state.selectedDate
     return normalized;
 }
 
+function refreshMountedMealMainFromLocalData(mealsData, dateStr = state.selectedDate) {
+    if (!dateStr || String(dateStr) !== String(state.selectedDate || '')) return;
+
+    syncMealSectionStructure(mealsData);
+    applyWeekRowPresence({ [dateStr]: hasAnyFoodInDoc(mealsData) });
+    void renderMeals(mealsData);
+}
+
 function normalizeMealSectionNoteValue(note) {
     return String(note ?? '')
         .replace(/\s+/g, ' ')
@@ -1121,6 +1137,7 @@ async function saveSelectedMealItems(mealId, items, options = {}) {
     applySelectedDateMealsData(nextMealsData, dateStr, {
         preserveEmptyMealIds: [...preserveEmptyMealIds]
     });
+    refreshMountedMealMainFromLocalData(nextMealsData, dateStr);
     await saveSelectedDateMealsData(cycleRef, dateStr, nextMealsData, {
         preserveEmptyMealIds: [...preserveEmptyMealIds]
     });
@@ -2609,6 +2626,19 @@ function calcFoodMacrosByAmount(food, amount) {
     };
 }
 
+async function projectMealDocumentSnapshot(reference, snapshot) {
+    const projected = await projectPendingDurableDocumentSnapshot(
+        reference.path,
+        snapshot?.exists?.() ? snapshot.data() || {} : null,
+        { ownerUid: getCurrentAuthUid(), exists: snapshot?.exists?.() === true }
+    );
+    return {
+        id: snapshot?.id || reference.id,
+        exists: () => projected.exists,
+        data: () => projected.data || {}
+    };
+}
+
 /** Документ продукта: библиотека пользователя, иначе старый путь внутри цикла. */
 async function getFoodDocumentRef(foodId) {
     if (!foodId) return null;
@@ -2617,12 +2647,12 @@ async function getFoodDocumentRef(foodId) {
     if (libCol) {
         const r = doc(libCol, foodId);
         try {
-            const cached = await getDocFromCache(r);
+            const cached = await projectMealDocumentSnapshot(r, await getDocFromCache(r));
             if (cached.exists()) return r;
         } catch (_) {}
         if (isOfflineModeActive()) return r;
         try {
-            const s = await getDoc(r);
+            const s = await projectMealDocumentSnapshot(r, await getDoc(r));
             if (s.exists()) return r;
         } catch (_) {}
     }
@@ -2638,12 +2668,12 @@ async function getRecipeDocumentRef(recipeId) {
     if (libCol) {
         const r = doc(libCol, recipeId);
         try {
-            const cached = await getDocFromCache(r);
+            const cached = await projectMealDocumentSnapshot(r, await getDocFromCache(r));
             if (cached.exists()) return r;
         } catch (_) {}
         if (isOfflineModeActive()) return r;
         try {
-            const s = await getDoc(r);
+            const s = await projectMealDocumentSnapshot(r, await getDoc(r));
             if (s.exists()) return r;
         } catch (_) {}
     }
@@ -2842,7 +2872,7 @@ async function syncSharedFoodToGlobalCatalogIfNeeded(foodId, patch) {
         if (!libCol || !gCol || !uid || !foodId) return;
 
         const libRef = doc(libCol, foodId);
-        const libSnap = await getDoc(libRef);
+        const libSnap = await projectMealDocumentSnapshot(libRef, await getDoc(libRef));
         if (!libSnap.exists()) return;
         const data = libSnap.data() || {};
         if (isFoodImportedFromGlobalCatalog(data)) return;
@@ -2944,7 +2974,8 @@ function appendItemToSelectedMeal(item, mealId = state.currentMealId, options = 
     currentItems.push({ ...item });
     nextMealsData[targetMealId] = currentItems;
     if (isCurrentMealWriteTarget(resolvedTarget)) {
-        applySelectedDateMealsData(nextMealsData, dateStr);
+        const appliedMealsData = applySelectedDateMealsData(nextMealsData, dateStr);
+        refreshMountedMealMainFromLocalData(appliedMealsData, dateStr);
     } else {
         updateMealLocalIndexesForDate(dateStr, nextMealsData, { cycleId });
     }
@@ -4911,16 +4942,22 @@ async function getMonthMealsPresence(monthDate) {
     scheduleMealMonthLiveRefresh(monthDate, { cycleId });
 
     const snap = await getMealDocsCacheAware(q, { liveWhenCacheEmpty: false });
+    const projectedMeals = await projectPendingDurableCollectionSnapshot(
+        mealsCol.path,
+        snap.docs.map((mealDoc) => ({ id: mealDoc.id, ...mealDoc.data() })),
+        { ownerUid: getCurrentAuthUid() }
+    );
 
-    snap.forEach(docSnap => {
-        const data = docSnap.data();
-        result[docSnap.id] = hasAnyFoodInDoc(data);
-        updateMealLocalIndexesForDate(docSnap.id, data, {
-            cycleId,
-            writeDaySnapshot: true,
-            emit: false
+    projectedMeals
+        .filter((mealDoc) => mealDoc.id >= startStr && mealDoc.id <= endStr)
+        .forEach((mealDoc) => {
+            result[mealDoc.id] = hasAnyFoodInDoc(mealDoc);
+            updateMealLocalIndexesForDate(mealDoc.id, mealDoc, {
+                cycleId,
+                writeDaySnapshot: true,
+                emit: false
+            });
         });
-    });
 
     // чтобы текущий выбранный день сразу был актуален,
     // даже если он еще не совпал с серверным состоянием
@@ -5084,19 +5121,34 @@ async function getAppleHealthDailyForDate(dateStr) {
         || readPersistedAppleHealthDaily(dateStr)
         || null;
 
+    const applyPendingHealth = async (data, exists) => {
+        const projected = await projectPendingDurableDocumentSnapshot(
+            ref.path,
+            data,
+            { ownerUid: getCurrentAuthUid(), exists }
+        );
+        if (!projected.exists) return null;
+        return rememberAppleHealthDaily(dateStr, projected.data || {});
+    };
+
     try {
         const cachedSnap = await getDocFromCache(ref);
-        if (cachedSnap.exists()) {
-            fallback = rememberAppleHealthDaily(dateStr, cachedSnap.data() || {});
-        }
+        fallback = await applyPendingHealth(
+            cachedSnap.exists() ? cachedSnap.data() || {} : fallback,
+            cachedSnap.exists() || Boolean(fallback)
+        ) || fallback;
     } catch (_) {}
+
+    fallback = await applyPendingHealth(fallback, Boolean(fallback)) || fallback;
 
     if (isOfflineModeActive()) return fallback;
 
     try {
         const snap = await getDoc(ref);
-        if (!snap.exists()) return fallback;
-        return rememberAppleHealthDaily(dateStr, snap.data() || {});
+        return await applyPendingHealth(
+            snap.exists() ? snap.data() || {} : fallback,
+            snap.exists() || Boolean(fallback)
+        ) || fallback;
     } catch (error) {
         if (fallback) return fallback;
         throw error;
@@ -5254,21 +5306,28 @@ async function getAppleHealthMonthMap(monthDate) {
         where(documentId(), '<=', endStr)
     );
 
-    const mergeSnapshot = (snap) => {
-        snap.forEach((docSnap) => {
-            result[docSnap.id] = rememberAppleHealthDaily(docSnap.id, docSnap.data() || {});
-        });
+    const mergeSnapshot = async (snap) => {
+        const projectedDays = await projectPendingDurableCollectionSnapshot(
+            healthCol.path,
+            snap.docs.map((healthDoc) => ({ id: healthDoc.id, ...healthDoc.data() })),
+            { ownerUid: getCurrentAuthUid() }
+        );
+        projectedDays
+            .filter((healthDay) => healthDay.id >= startStr && healthDay.id <= endStr)
+            .forEach((healthDay) => {
+                result[healthDay.id] = rememberAppleHealthDaily(healthDay.id, healthDay);
+            });
     };
 
     try {
-        mergeSnapshot(await getDocsFromCache(q));
+        await mergeSnapshot(await getDocsFromCache(q));
     } catch (_) {}
 
     if (isOfflineModeActive()) return result;
 
     if (Object.keys(result).length > 0) {
-        void getDocs(q).then((snap) => {
-            mergeSnapshot(snap);
+        void getDocs(q).then(async (snap) => {
+            await mergeSnapshot(snap);
             mergeAppleHealthMonthIntoRuntimeCache(monthDate, result, cycleId);
         }).catch((error) => {
             console.warn('apple health month live refresh failed; using local cache', error?.code || error);
@@ -5277,7 +5336,7 @@ async function getAppleHealthMonthMap(monthDate) {
     }
 
     try {
-        mergeSnapshot(await getDocs(q));
+        await mergeSnapshot(await getDocs(q));
     } catch (error) {
         if (Object.keys(result).length === 0) throw error;
         console.warn('apple health month live refresh failed; using local cache', error?.code || error);
@@ -5456,21 +5515,27 @@ async function getMonthMealsDailySummary(monthDate) {
     scheduleMealMonthLiveRefresh(monthDate, { cycleId });
 
     const snap = await getMealDocsCacheAware(q, { liveWhenCacheEmpty: false });
-    snap.forEach(docSnap => {
-        const data = docSnap.data();
-        result[docSnap.id] = buildMonthMealsDailySummaryEntry(
-            docSnap.id,
-            data,
-            foodsMap,
-            healthMap[docSnap.id] || null
-        );
-        updateMealLocalIndexesForDate(docSnap.id, data, {
-            cycleId,
-            foodsMap,
-            writeDaySnapshot: true,
-            emit: false
+    const projectedMeals = await projectPendingDurableCollectionSnapshot(
+        mealsCol.path,
+        snap.docs.map((mealDoc) => ({ id: mealDoc.id, ...mealDoc.data() })),
+        { ownerUid: getCurrentAuthUid() }
+    );
+    projectedMeals
+        .filter((mealDoc) => mealDoc.id >= startStr && mealDoc.id <= endStr)
+        .forEach((mealDoc) => {
+            result[mealDoc.id] = buildMonthMealsDailySummaryEntry(
+                mealDoc.id,
+                mealDoc,
+                foodsMap,
+                healthMap[mealDoc.id] || null
+            );
+            updateMealLocalIndexesForDate(mealDoc.id, mealDoc, {
+                cycleId,
+                foodsMap,
+                writeDaySnapshot: true,
+                emit: false
+            });
         });
-    });
 
     Object.entries(healthMap).forEach(([dateStr, healthDaily]) => {
         if (result[dateStr]) return;
@@ -5520,10 +5585,16 @@ async function getWeekMealsPresence(weekDates) {
 
     const q = query(mealsCol, where(documentId(), 'in', weekDates));
     const snap = await getMealDocsCacheAware(q);
-
-    snap.forEach(docSnap => {
-        result[docSnap.id] = hasAnyFoodInDoc(docSnap.data());
-    });
+    const projectedMeals = await projectPendingDurableCollectionSnapshot(
+        mealsCol.path,
+        snap.docs.map((mealDoc) => ({ id: mealDoc.id, ...mealDoc.data() })),
+        { ownerUid: getCurrentAuthUid() }
+    );
+    projectedMeals
+        .filter((mealDoc) => weekDates.includes(mealDoc.id))
+        .forEach((mealDoc) => {
+            result[mealDoc.id] = hasAnyFoodInDoc(mealDoc);
+        });
 
     // чтобы текущий выбранный день сразу был актуален, даже если снапшот еще не дошел
     if (state.selectedDate && mealsDataLoadedDate === state.selectedDate && state.mealsData) {
@@ -9177,7 +9248,7 @@ function renderMealBurnedSummaryStubPage() {
             latestHealthDaily = rememberAppleHealthDaily(saveDate, {
                 ...(latestHealthDaily || {}),
                 ...saved,
-                updatedAt: new Date().toISOString()
+                updatedAt: new Date(getSessionAdjustedNow()).toISOString()
             });
             prefetchedDayDetails.set(`health:${saveDate}`, Promise.resolve(latestHealthDaily));
             updateCachedMonthMealsDailySummaryHealthForDate(saveDate, latestHealthDaily);
@@ -13463,7 +13534,8 @@ async function renderFoodDetails() {
                 const libCol = getMealLibraryFoodsCollection();
                 if (libCol && fid) {
                     try {
-                        const s = await getDoc(doc(libCol, fid));
+                        const foodRef = doc(libCol, fid);
+                        const s = await projectMealDocumentSnapshot(foodRef, await getDoc(foodRef));
                         if (s.exists()) {
                             food = { id: s.id, ...s.data() };
                         }
@@ -14400,7 +14472,11 @@ async function renderFoodDetails() {
                 const libCol = getMealLibraryFoodsCollection();
                 if (!libCol || !currentId) return '';
 
-                const libSnap = await getDoc(doc(libCol, currentId));
+                const currentFoodRef = doc(libCol, currentId);
+                const libSnap = await projectMealDocumentSnapshot(
+                    currentFoodRef,
+                    await getDoc(currentFoodRef)
+                );
                 return libSnap.exists() ? getFoodGlobalCatalogId(libSnap.data() || {}) : '';
             };
 
@@ -14616,7 +14692,11 @@ async function renderFoodDetails() {
                 try {
                     const libCol = getMealLibraryFoodsCollection();
                     if (!libCol) return;
-                    const libSnap = await getDoc(doc(libCol, state.currentFoodId));
+                    const currentFoodRef = doc(libCol, state.currentFoodId);
+                    const libSnap = await projectMealDocumentSnapshot(
+                        currentFoodRef,
+                        await getDoc(currentFoodRef)
+                    );
                     const d = libSnap.exists() ? (libSnap.data() || {}) : {};
                     const sharedId = getFoodGlobalCatalogId(d);
                     if (sharedId) {
@@ -14648,7 +14728,7 @@ async function renderFoodDetails() {
                     }
 
                     const libRef = doc(libCol, fid);
-                    const libSnap = await getDoc(libRef);
+                    const libSnap = await projectMealDocumentSnapshot(libRef, await getDoc(libRef));
                     if (!libSnap.exists()) {
                         showToast('Продукт не найден в библиотеке');
                         return;
@@ -14802,7 +14882,7 @@ async function renderRecipeDetails() {
         recipeRef = await getRecipeDocumentRef(state.currentRecipeId);
         if (!recipeRef) return;
 
-        const recipeSnap = await getDoc(recipeRef);
+        const recipeSnap = await projectMealDocumentSnapshot(recipeRef, await getDoc(recipeRef));
 
         if (!recipeSnap.exists()) {
             const container = createElement('div', 'create-food');
@@ -16365,7 +16445,8 @@ async function removeFoodFromMeal(mealId, index){
         delete nextMealsData[mealId];
     }
 
-    applySelectedDateMealsData(nextMealsData);
+    const appliedMealsData = applySelectedDateMealsData(nextMealsData);
+    refreshMountedMealMainFromLocalData(appliedMealsData, state.selectedDate);
     try {
         await queueMealsDataSave(cycleRef, state.selectedDate, nextMealsData, {
             delayMs: 0,
@@ -17553,7 +17634,17 @@ function renderMealSearch() {
                 }
                 if (requestId !== loadRequestId) return;
                 const docs = snap.docs || [];
-                const rawItems = docs.map(d => ({ id: d.id, ...d.data() }));
+                const serverItems = docs.map(d => ({ id: d.id, ...d.data() }));
+                const projectedItems = await projectPendingDurableCollectionSnapshot(
+                    foodsCol.path,
+                    serverItems,
+                    { ownerUid: getCurrentAuthUid() }
+                );
+                if (requestId !== loadRequestId) return;
+                const serverIds = new Set(serverItems.map((item) => item.id));
+                const rawItems = afterDoc
+                    ? projectedItems.filter((item) => serverIds.has(item.id))
+                    : projectedItems;
                 const items = hasSearch
                     ? filterMealSearchRowsByText(rawItems, pager.query, item => [
                         item.name,
@@ -17594,7 +17685,17 @@ function renderMealSearch() {
                 }
                 if (requestId !== loadRequestId) return;
                 const docs = snap.docs || [];
-                const rawItems = docs.map(d => ({ id: d.id, ...d.data() }));
+                const serverItems = docs.map(d => ({ id: d.id, ...d.data() }));
+                const projectedItems = await projectPendingDurableCollectionSnapshot(
+                    recipesCol.path,
+                    serverItems,
+                    { ownerUid: getCurrentAuthUid() }
+                );
+                if (requestId !== loadRequestId) return;
+                const serverIds = new Set(serverItems.map((item) => item.id));
+                const rawItems = afterDoc
+                    ? projectedItems.filter((item) => serverIds.has(item.id))
+                    : projectedItems;
                 const items = hasSearch
                     ? filterMealSearchRowsByText(rawItems, pager.query, item => [
                         item.title,
@@ -20623,7 +20724,7 @@ async function renderEditRecipe() {
     const recipeRef = await getRecipeDocumentRef(state.currentRecipeId);
     if (!recipeRef) return;
 
-    const recipeSnap = await getDoc(recipeRef);
+    const recipeSnap = await projectMealDocumentSnapshot(recipeRef, await getDoc(recipeRef));
 
     if (!recipeSnap.exists()) {
         showToast('Рецепт не найден');
@@ -21053,7 +21154,11 @@ async function getRecipes(query = '') {
         }
         try {
             const snap = await getMealDocsCacheAware(libCol);
-            recipesCache = snap.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() }));
+            recipesCache = await projectPendingDurableCollectionSnapshot(
+                libCol.path,
+                snap.docs.map((recipeDoc) => ({ id: recipeDoc.id, ...recipeDoc.data() })),
+                { ownerUid: getCurrentAuthUid() }
+            );
         } catch (e) {
             console.warn('getRecipes cache: read failed', e?.code);
             recipesCache = [];
@@ -22113,8 +22218,22 @@ async function subscribeMeals() {
     const applySubscribedSnapshot = async (incomingData) => {
         if (selectedDateAtSubscribe !== state.selectedDate) return;
 
-        const resolved = resolveIncomingMealSnapshot(mealRef.path, incomingData);
-        const data = normalizeMealsDataForMealUi(resolved.data || {}, {
+        const optimistic = resolveIncomingMealSnapshot(mealRef.path, incomingData);
+        const projected = await projectPendingDurableDocumentSnapshot(
+            mealRef.path,
+            optimistic.data || {},
+            {
+                ownerUid: getCurrentAuthUid(),
+                exists: true
+            }
+        );
+        if (selectedDateAtSubscribe !== state.selectedDate) return;
+        const resolved = {
+            data: projected.exists ? projected.data || {} : {},
+            pending: optimistic.pending || projected.pendingCount > 0,
+            acknowledged: optimistic.acknowledged && projected.pendingCount === 0
+        };
+        const data = normalizeMealsDataForMealUi(resolved.data, {
             preserveEmptyMealIds: getExtraMealKeysFromData(state.mealsData || {})
         });
         const keepExistingRender = (
@@ -22173,8 +22292,13 @@ async function getFoodsMap(force = false) {
     if (libCol) {
         try {
             const libSnap = await getMealDocsCacheAware(libCol);
-            libSnap.forEach(d => {
-                map[d.id] = d.data();
+            const projectedFoods = await projectPendingDurableCollectionSnapshot(
+                libCol.path,
+                libSnap.docs.map((foodDoc) => ({ id: foodDoc.id, ...foodDoc.data() })),
+                { ownerUid: getCurrentAuthUid() }
+            );
+            projectedFoods.forEach((food) => {
+                map[food.id] = food;
             });
         } catch (e) {
             console.warn('getFoodsMap: library read failed', e?.code);
@@ -22367,7 +22491,11 @@ async function getFoodsPreview(sortId, take = MEAL_SEARCH_PREVIEW_LIMIT) {
     let items = [];
     try {
         const snap = await getMealDocsCacheAware(query(foodsCol, orderBy(field, dir), limit(lim)));
-        items = (snap.docs || []).map(d => ({ id: d.id, ...d.data() }));
+        items = await projectPendingDurableCollectionSnapshot(
+            foodsCol.path,
+            (snap.docs || []).map(d => ({ id: d.id, ...d.data() })),
+            { ownerUid: getCurrentAuthUid() }
+        );
     } catch (e) {
         console.warn('getFoodsPreview failed', e?.code);
         return [];
@@ -22395,7 +22523,11 @@ async function getRecipesPreview(sortId, take = MEAL_SEARCH_PREVIEW_LIMIT) {
     let items = [];
     try {
         const snap = await getMealDocsCacheAware(query(recipesCol, orderBy(field, dir), limit(lim)));
-        items = (snap.docs || []).map(d => ({ id: d.id, ...d.data() }));
+        items = await projectPendingDurableCollectionSnapshot(
+            recipesCol.path,
+            (snap.docs || []).map(d => ({ id: d.id, ...d.data() })),
+            { ownerUid: getCurrentAuthUid() }
+        );
     } catch (e) {
         console.warn('getRecipesPreview failed', e?.code);
         return [];
@@ -22706,6 +22838,7 @@ function mealItemsNeedFoodsMap(mealsData = {}) {
 }
 
 async function renderMeals(mealsData) {
+    const renderRevision = ++mealListRenderRevision;
     const expectedDate = state.selectedDate;
     const expectedCycleId = state.selectedCycleId;
     const cachedFoodsMap = foodsMapCache && foodsMapLibraryKey === getMealLibraryContextKey()
@@ -22719,7 +22852,11 @@ async function renderMeals(mealsData) {
     }
 
     const foodsMap = await getFoodsMap();
-    if (state.selectedDate !== expectedDate || state.selectedCycleId !== expectedCycleId) {
+    if (
+        renderRevision !== mealListRenderRevision
+        || state.selectedDate !== expectedDate
+        || state.selectedCycleId !== expectedCycleId
+    ) {
         return;
     }
     renderMealsFromData(mealsData, foodsMap);

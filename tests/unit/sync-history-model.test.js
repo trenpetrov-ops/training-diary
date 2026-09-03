@@ -71,6 +71,28 @@ describe('sync history model', () => {
         });
     });
 
+    it('does not count an orphaned journal conflict after its queue record is gone', () => {
+        const entries = mergeSyncHistoryEntries({
+            journalEntries: [{
+                id: 'stale-review',
+                queueKey: 'missing-mutation',
+                kind: 'data',
+                status: 'quarantined',
+                updatedAt: 100
+            }],
+            dataRecords: [],
+            mediaRecords: []
+        });
+
+        expect(entries).toHaveLength(1);
+        expect(entries[0].status).toBe('cancelled');
+        expect(getSyncHistoryCounts(entries)).toEqual({
+            pending: 0,
+            error: 0,
+            review: 0
+        });
+    });
+
     it('keeps queue, error and review filters mutually clear', () => {
         const entries = [
             { id: 'pending', status: 'pending' },

@@ -344,12 +344,12 @@ function createConflictActions(entry, list, summaryHost, generation) {
     const keepServer = createElement(
         'button',
         'sync-history-item__conflict-btn',
-        'Оставить данные с сервера'
+        'Оставить текущие данные'
     );
     const restoreLocal = createElement(
         'button',
         'sync-history-item__conflict-btn sync-history-item__conflict-btn--primary',
-        'Восстановить с устройства'
+        'Применить это изменение'
     );
     keepServer.type = 'button';
     restoreLocal.type = 'button';
@@ -368,11 +368,15 @@ function createConflictActions(entry, list, summaryHost, generation) {
                 showToast('Не удалось разрешить конфликт.');
                 return;
             }
-            showToast(
-                resolution === 'keep-server'
-                    ? 'Оставлена серверная версия.'
-                    : 'Локальная версия восстановлена.'
-            );
+            if (result.superseded === true) {
+                showToast('Более новая версия уже сохранена. Устаревшее изменение удалено.');
+            } else {
+                showToast(
+                    resolution === 'keep-server'
+                        ? 'Оставлена серверная версия.'
+                        : 'Локальная версия восстановлена.'
+                );
+            }
             await refreshAppSyncDiagnostics();
         } catch (error) {
             console.error('[sync-history] conflict resolution failed:', error);
@@ -388,12 +392,12 @@ function createConflictActions(entry, list, summaryHost, generation) {
     keepServer.onclick = () => run(
         'keep-server',
         keepServer,
-        'Удалить локальное изменение и оставить данные с сервера?'
+        'Оставить текущие данные в базе и удалить показанное несохранённое изменение?'
     );
     restoreLocal.onclick = () => run(
         'apply-local',
         restoreLocal,
-        'Заменить конфликтующие данные локальной версией с этого устройства?'
+        'Применить показанное изменение? Приложение сначала безопасно сравнит его с текущими данными.'
     );
     actions.append(keepServer, restoreLocal);
     return actions;

@@ -5,8 +5,10 @@ import {
     provisionE2eAccount
 } from './support/emulator-fixture.js';
 
+let account;
+
 test.beforeEach(async ({ page }, testInfo) => {
-    const account = await provisionE2eAccount(testInfo);
+    account = await provisionE2eAccount(testInfo);
     await enterOwnMode(page, account);
 });
 
@@ -28,6 +30,29 @@ test('meal add control opens product search and back restores meal page', async 
     await page.locator('.meal-search-back-btn').click();
     await expect(page.locator('.meal-page')).toBeVisible();
     await expect(page.locator('.navigation')).toBeVisible();
+});
+
+test('meal product appears and disappears immediately without page refresh', async ({ page }) => {
+    await openBottomNavPage(page, 'meal-btn', '.meal-page');
+    await page.locator('.meal-add-icon').first().click();
+
+    await page.locator('.meal-search-tab').filter({ hasText: /^продукты$/ }).click();
+    const searchCard = page.locator(
+        `.meal-search-tab-panel[data-tab="products"] .meal-search-item[data-food-id="${account.foodId}"]`
+    );
+    await expect(searchCard).toBeVisible();
+    await searchCard.locator('.meal-search-add-btn').click();
+
+    const mealItem = page.locator('#meal1-list .food-swipe--meal-item').filter({ hasText: 'E2E Rice' });
+    await expect(mealItem).toHaveCount(1);
+
+    await page.locator('.meal-search-back-btn').click();
+    await expect(page.locator('.meal-search-screen')).toHaveCount(0);
+    await expect(mealItem).toHaveCount(1);
+
+    await mealItem.locator('.action-delete').evaluate((button) => button.click());
+    await page.locator('.modal-overlay .confirm-btn').click();
+    await expect(mealItem).toHaveCount(0);
 });
 
 test('meal goal page can be opened and returned without stale scroll lock', async ({ page }) => {
