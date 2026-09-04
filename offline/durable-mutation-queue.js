@@ -2,6 +2,7 @@ import {
     deleteDoc as commitDeleteDoc,
     deleteField,
     doc,
+    getDoc as fetchDoc,
     getDocFromCache,
     increment,
     arrayRemove,
@@ -33,6 +34,7 @@ import {
     reconcileDurableMutation
 } from './durable-mutation-reconciliation.js';
 import { buildDurableMutationChangeSummary } from './sync-change-summary.js';
+import { buildDurableMutationReview } from './sync-review-model.js';
 
 const DB_NAME = 'training-diary-durable-mutations-v1';
 const STORE_NAME = 'mutations';
@@ -247,6 +249,24 @@ function getMutationChangeSummary(record = {}) {
                 : decodeFirestoreValue(record.baseSnapshot.data)
         }
     });
+}
+
+function getMutationReview(record = {}, serverSnapshot = null) {
+    return buildDurableMutationReview({
+        key: record.key,
+        queueKey: record.key,
+        path: record.path,
+        operation: record.operation,
+        merge: record.merge === true,
+        data: record.data == null ? null : decodeFirestoreValue(record.data),
+        baseSnapshot: {
+            captured: record.baseSnapshot?.captured === true,
+            exists: record.baseSnapshot?.exists === true,
+            data: record.baseSnapshot?.data == null
+                ? null
+                : decodeFirestoreValue(record.baseSnapshot.data)
+        }
+    }, serverSnapshot ? { serverSnapshot } : {});
 }
 
 function normalizeMutationChangeContext(value) {
@@ -2056,6 +2076,7 @@ export async function listPendingDurableFirestoreMutations(options = {}) {
                 ? Object.keys(record.data).filter((field) => !field.startsWith('__'))
                 : [],
             changeSummary: getMutationChangeSummary(record),
+            review: getMutationReview(record),
             createdAt: Number(record.createdAt || 0),
             mutationAt: Number(record.mutationAt || 0),
             updatedAt: Number(record.updatedAt || 0),
@@ -2079,6 +2100,102 @@ export async function listPendingDurableFirestoreMutations(options = {}) {
             nextRetryAt: Math.max(0, Number(record.nextRetryAt) || 0),
             journalId: String(record.journalId || '')
         }));
+}
+
+async function readMutationServerSnapshot(record, firestore, options = {}) {
+    if (!record?.path || !firestore) {
+        return {
+            known: false,
+            exists: false,
+            data: null,
+            source: '',
+            checkedAt: 0,
+            error: 'firestore-unavailable'
+        };
+    }
+
+    const reference = doc(firestore, record.path);
+    if (options.preferCache === true) {
+        try {
+            const cachedSnapshot = await getDocFromCache(reference);
+            return {
+                known: true,
+                exists: cachedSnapshot.exists(),
+                data: cachedSnapshot.exists() ? cachedSnapshot.data() || {} : null,
+                source: 'cache',
+                checkedAt: Date.now(),
+                error: ''
+            };
+        } catch (error) {
+            return {
+                known: false,
+                exists: false,
+                data: null,
+                source: '',
+                checkedAt: Date.now(),
+                error: String(error?.message || error || 'cache-read-failed')
+            };
+        }
+    }
+    try {
+        const snapshot = await fetchDoc(reference);
+        return {
+            known: true,
+            exists: snapshot.exists(),
+            data: snapshot.exists() ? snapshot.data() || {} : null,
+            source: snapshot.metadata?.fromCache === true ? 'cache' : 'server',
+            checkedAt: Date.now(),
+            error: ''
+        };
+    } catch (error) {
+        try {
+            const cachedSnapshot = await getDocFromCache(reference);
+            return {
+                known: true,
+                exists: cachedSnapshot.exists(),
+                data: cachedSnapshot.exists() ? cachedSnapshot.data() || {} : null,
+                source: 'cache',
+                checkedAt: Date.now(),
+                error: String(error?.message || error || '')
+            };
+        } catch (_) {
+            return {
+                known: false,
+                exists: false,
+                data: null,
+                source: '',
+                checkedAt: Date.now(),
+                error: String(error?.message || error || 'server-read-failed')
+            };
+        }
+    }
+}
+
+export async function inspectDurableFirestoreMutation(key, options = {}) {
+    const normalizedKey = String(key || '').trim();
+    if (!normalizedKey) return { ok: false, skipped: 'missing-key' };
+    const record = await getMutation(normalizedKey);
+    if (!record) return { ok: false, skipped: 'missing-record' };
+
+    const serverSnapshot = await readMutationServerSnapshot(
+        record,
+        options.firestore || activeFirestore,
+        options
+    );
+    return {
+        ok: true,
+        key: normalizedKey,
+        status: String(record.status || 'pending'),
+        mutationAt: Number(record.mutationAt || record.createdAt || 0),
+        createdAt: Number(record.createdAt || 0),
+        quarantinedAt: Number(record.quarantinedAt || 0),
+        updatedAt: Number(record.updatedAt || 0),
+        review: getMutationReview(record, serverSnapshot),
+        serverKnown: serverSnapshot.known === true,
+        serverSource: String(serverSnapshot.source || ''),
+        serverCheckedAt: Number(serverSnapshot.checkedAt || 0),
+        error: String(serverSnapshot.error || '')
+    };
 }
 
 export async function retryDurableFirestoreMutation(key) {

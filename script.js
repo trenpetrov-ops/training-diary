@@ -422,6 +422,7 @@ import {
     flushDurableFirestoreMutations,
     getDurableMutationDependencyForPath,
     getDurableMutationDependencyState,
+    inspectDurableFirestoreMutation,
     listPendingDurableFirestoreMutations,
     projectPendingDurableCollectionSnapshot,
     projectPendingDurableDocumentSnapshot,
@@ -1131,6 +1132,8 @@ let state = {
     networkStatus: getNetworkStatusSnapshot(),
     syncStatus: getSyncStatusSnapshot(),
     syncDiagnostics: buildSyncDiagnosticsSnapshot(),
+    pendingMealSyncReview: null,
+    pendingSyncHistoryQueueKey: '',
     appleHealthSyncReturn: initialAppleHealthSyncReturn,
     appleHealthSyncToastShown: false,
 
@@ -9019,6 +9022,59 @@ export async function resolveAppSynchronizationConflict(queueKey, resolution) {
     );
     await refreshAppSyncDiagnostics();
     return result;
+}
+
+export async function inspectAppSynchronizationConflict(queueKey = '') {
+    return inspectDurableFirestoreMutation(String(queueKey || '').trim(), {
+        firestore: db,
+        preferCache: getAppNetworkStatus().online === false
+    });
+}
+
+export function openMealSynchronizationTarget(target = {}, queueKey = '') {
+    const date = String(target.date || '').trim();
+    const cycleId = String(target.cycleId || '').trim();
+    const clientId = String(target.clientId || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !cycleId) {
+        showToast('Не удалось определить день этой записи.');
+        return false;
+    }
+    if (clientId && state.selectedClientId && clientId !== state.selectedClientId) {
+        showToast('Сначала откройте клиента, к которому относится эта запись.');
+        return false;
+    }
+
+    if (state.selectedCycleId !== cycleId) {
+        const cycle = (Array.isArray(state.cycles) ? state.cycles : [])
+            .find((item) => String(item?.id || '') === cycleId);
+        if (!cycle) {
+            showToast('Цикл этой записи сейчас недоступен.');
+            return false;
+        }
+        applyCycleSelection(cycle, { preload: false });
+    }
+
+    state.pendingMealSyncReview = {
+        ...target,
+        queueKey: String(queueKey || target.queueKey || '').trim(),
+        date,
+        cycleId
+    };
+    state.selectedDate = date;
+    state.currentMealId = String(target.mealId || '').trim() || null;
+    state.mealView = 'main';
+    state.currentPage = 'meal';
+    render();
+    return true;
+}
+
+export function openAppSynchronizationReview(queueKey = '') {
+    const normalizedKey = String(queueKey || '').trim();
+    if (!normalizedKey) return false;
+    state.pendingSyncHistoryQueueKey = normalizedKey;
+    state.currentPage = 'syncHistory';
+    render();
+    return true;
 }
 
 export { refreshAppSyncDiagnostics };

@@ -35,10 +35,13 @@ function createDataEntry(record = {}) {
         conflictPaths: Array.isArray(record.conflictPaths) ? record.conflictPaths : [],
         changedFields: Array.isArray(record.changedFields) ? record.changedFields : [],
         changeSummary: record.changeSummary || null,
+        review: record.review || null,
         retryable: record.retryable === true,
         nextRetryAt: Number(record.nextRetryAt || 0),
         attempts: Number(record.attempts || 0),
         createdAt: Number(record.createdAt || record.mutationAt || 0),
+        mutationAt: Number(record.mutationAt || record.createdAt || 0),
+        quarantinedAt: Number(record.quarantinedAt || 0),
         updatedAt: Number(record.updatedAt || record.mutationAt || record.createdAt || Date.now())
     };
 }
@@ -77,6 +80,7 @@ function overlayLiveEntry(entry, liveEntry) {
         title: liveEntry.title || entry.title,
         detail: liveEntry.detail || entry.detail,
         changeSummary: liveEntry.changeSummary || entry.changeSummary || null,
+        review: liveEntry.review || entry.review || null,
         createdAt: Number(entry.createdAt || liveEntry.createdAt || 0),
         updatedAt: Math.max(
             Number(entry.updatedAt || 0),

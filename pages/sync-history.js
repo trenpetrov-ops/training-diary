@@ -1,6 +1,8 @@
 import {
     createElement,
     getCurrentAuthUid,
+    inspectAppSynchronizationConflict,
+    openMealSynchronizationTarget,
     refreshAppSyncDiagnostics,
     resolveAppSynchronizationConflict,
     retryAppSynchronization,
@@ -83,8 +85,12 @@ function getEntryDetails(entry, liveRecord = null) {
         conflictPaths,
         changedFields,
         changeSummary: liveRecord?.changeSummary || entry.changeSummary || null,
+        review: liveRecord?.review || entry.review || null,
         attempts: Math.max(0, Number(liveRecord?.attempts ?? entry.attempts ?? 0) || 0),
         createdAt: Number(liveRecord?.createdAt || entry.createdAt || 0),
+        mutationAt: Number(liveRecord?.mutationAt || entry.mutationAt || 0),
+        quarantinedAt: Number(liveRecord?.quarantinedAt || entry.quarantinedAt || 0),
+        updatedAt: Number(liveRecord?.updatedAt || entry.updatedAt || 0),
         fileName: String(liveRecord?.fileName || entry.fileName || entry.detail || '').trim(),
         fileSize: Math.max(0, Number(liveRecord?.size ?? entry.fileSize ?? 0) || 0),
         targetCount: Array.isArray(liveRecord?.targets) ? liveRecord.targets.length : 0,
@@ -100,17 +106,23 @@ function isContentConflict(details = {}) {
 }
 
 function getQuarantineCopy(details = {}) {
+    const dateLabel = String(
+        details.review?.dateLabel
+        || details.changeSummary?.dateLabel
+        || ''
+    ).trim();
+    const datePrefix = dateLabel ? `Запись относится к ${dateLabel}. ` : '';
     if (isContentConflict(details)) {
         return {
             label: 'Нужно выбрать версию',
-            short: 'На сервере и на этом устройстве есть разные изменения. Ничего не перезаписано.',
-            explanation: 'Серверная и локальная версии изменились независимо друг от друга. Приложение не стало выбирать одну из них автоматически, чтобы не потерять данные.'
+            short: `${datePrefix}На сервере и устройстве разные значения. Сервер не перезаписан.`,
+            explanation: `${datePrefix}Серверная и локальная версии изменились независимо. Приложение остановило отправку и ничего не перезаписало, чтобы не потерять более новые данные.`
         };
     }
     return {
         label: 'Нужно проверить изменение',
-        short: 'Изменение осталось только на этом устройстве и не было отправлено.',
-        explanation: 'Изменение было сделано до переноса входа на другое устройство. Оно сохранено локально, но не отправлено на сервер, чтобы случайно не перезаписать более новые данные.'
+        short: `${datePrefix}Старая локальная операция остановлена. Сервер не перезаписан.`,
+        explanation: `${datePrefix}Приложение обнаружило операцию из предыдущей сессии и поместило её на проверку. Время уведомления — это момент остановки операции, а не дата данных и не подтверждение повторной записи на сервер.`
     };
 }
 
@@ -239,6 +251,140 @@ function closeDetailsModal() {
     setTimeout(() => overlay.remove(), 180);
 }
 
+function canOpenMealReview(review = {}) {
+    return review.category === 'meal'
+        && /^\d{4}-\d{2}-\d{2}$/.test(String(review.date || ''))
+        && Boolean(String(review.cycleId || '').trim());
+}
+
+function openMealReview(review, queueKey = '') {
+    if (!canOpenMealReview(review)) return false;
+    const opened = openMealSynchronizationTarget(
+        review.target || review,
+        queueKey || review.queueKey
+    );
+    if (opened) closeDetailsModal();
+    return opened;
+}
+
+function createReviewVersion(title, version, modifier = '') {
+    const card = createElement(
+        'div',
+        `sync-history-details__version ${modifier}`.trim()
+    );
+    card.append(
+        createElement('span', 'sync-history-details__version-title', title),
+        createElement(
+            'strong',
+            'sync-history-details__version-value',
+            version?.label || 'Не удалось определить'
+        )
+    );
+    if (version?.mealLabel) {
+        card.append(createElement(
+            'span',
+            'sync-history-details__version-meal',
+            version.mealLabel
+        ));
+    }
+    return card;
+}
+
+function renderMealReviewComparison(host, review, options = {}) {
+    host.replaceChildren();
+    if (review?.category !== 'meal') return;
+
+    const section = createElement('section', 'sync-history-details__comparison');
+    section.append(createElement(
+        'strong',
+        'sync-history-details__comparison-title',
+        'Что хранится сейчас'
+    ));
+    const targets = Array.isArray(review.targets) ? review.targets : [];
+    if (!targets.length) {
+        section.append(createElement(
+            'p',
+            'sync-history-details__comparison-note',
+            'Старая запись не содержит достаточно данных для сравнения конкретного продукта.'
+        ));
+        host.append(section);
+        return;
+    }
+
+    targets.slice(0, 4).forEach((target) => {
+        const group = createElement('div', 'sync-history-details__comparison-group');
+        group.append(createElement(
+            'strong',
+            'sync-history-details__comparison-product',
+            target.name || 'Продукт'
+        ));
+        const versions = createElement('div', 'sync-history-details__versions');
+        const serverVersion = options.loading === true
+            ? { label: 'Проверяем…' }
+            : target.server;
+        versions.append(
+            createReviewVersion(
+                review.serverSource === 'cache'
+                    ? 'Последняя известная версия сервера'
+                    : 'Сейчас на сервере',
+                serverVersion,
+                'is-server'
+            ),
+            createReviewVersion(
+                'Неотправлено с устройства',
+                target.device,
+                'is-device'
+            )
+        );
+        group.append(versions);
+        if (review.baseKnown && target.before?.known) {
+            group.append(createElement(
+                'p',
+                'sync-history-details__comparison-before',
+                `До этого изменения: ${target.before.label}`
+            ));
+        }
+        section.append(group);
+    });
+
+    if (targets.length > 4) {
+        section.append(createElement(
+            'p',
+            'sync-history-details__comparison-note',
+            `И ещё ${targets.length - 4} изменений в этом дне.`
+        ));
+    }
+    if (!review.baseKnown) {
+        section.append(createElement(
+            'p',
+            'sync-history-details__comparison-note is-warning',
+            'У этой старой операции не сохранился снимок «до изменения». Значение с устройства известно, но автоматически определить, что именно оно должно заменить, нельзя.'
+        ));
+    }
+    if (options.loading !== true) {
+        let note = '';
+        if (!review.serverKnown) {
+            note = 'Текущую серверную версию проверить не удалось. Локальное изменение по-прежнему не отправлено.';
+        } else if (review.serverSource === 'cache') {
+            note = 'Сети нет или сервер недоступен. Показана последняя серверная копия, сохранённая на устройстве.';
+        } else if (targets.every((target) => (
+            target.server?.known
+            && target.device?.known
+            && target.server.exists === target.device.exists
+            && (
+                target.server.exists === false
+                || target.server.label === target.device.label
+            )
+        ))) {
+            note = 'Значения уже совпадают. Старую локальную операцию можно удалить, оставив данные сервера.';
+        } else {
+            note = 'Сервер прочитан сейчас. Показанное локальное изменение ещё не применялось.';
+        }
+        section.append(createElement('p', 'sync-history-details__comparison-note', note));
+    }
+    host.append(section);
+}
+
 function openDetailsModal(entry, details, status) {
     closeDetailsModal();
 
@@ -247,6 +393,7 @@ function openDetailsModal(entry, details, status) {
     const title = createElement('h3', 'sync-history-details__title', 'Подробности синхронизации');
     const description = createElement('p', 'sync-history-details__description');
     const changes = createElement('div', 'sync-history-details__changes');
+    const comparisonHost = createElement('div', 'sync-history-details__comparison-host');
     const rows = createElement('div', 'sync-history-details__rows');
     const closeButton = createElement('button', 'sync-history-details__close', 'Закрыть');
     closeButton.type = 'button';
@@ -263,15 +410,12 @@ function openDetailsModal(entry, details, status) {
         description.textContent = entry.detail || 'Запись сохранена в истории синхронизации.';
     }
 
-    rows.append(
-        createDetailsRow(
-            'Раздел',
-            details.changeSummary?.sectionTitle || entry.title || 'Данные приложения'
-        ),
-        createDetailsRow('Действие', getOperationLabel(entry, details)),
-        createDetailsRow('Состояние', status.label),
-        createDetailsRow('Время', formatFullDateTime(entry.updatedAt))
-    );
+    rows.append(createDetailsRow(
+        'Раздел',
+        details.changeSummary?.sectionTitle || entry.title || 'Данные приложения'
+    ));
+    rows.append(createDetailsRow('Действие', getOperationLabel(entry, details)));
+    rows.append(createDetailsRow('Состояние', status.label));
 
     const changeSummary = details.changeSummary;
     if (Array.isArray(changeSummary?.lines) && changeSummary.lines.length) {
@@ -280,15 +424,46 @@ function openDetailsModal(entry, details, status) {
             'sync-history-details__changes-title',
             'Что именно изменилось'
         ));
-        changeSummary.lines.forEach((line) => {
-            const item = createElement('div', 'sync-history-details__change');
+        changeSummary.lines.forEach((line, index) => {
+            const target = details.review?.targets?.[index] || null;
+            const item = createElement(
+                target && canOpenMealReview(details.review) ? 'button' : 'div',
+                `sync-history-details__change${target ? ' can-open-record' : ''}`
+            );
+            if (item instanceof HTMLButtonElement) {
+                item.type = 'button';
+                item.setAttribute('aria-label', `${line.title}. Открыть запись в питании`);
+                item.onclick = () => openMealReview({
+                    ...details.review,
+                    target
+                }, entry.queueKey);
+            }
             item.append(createElement('strong', '', line.title));
             if (line.detail) item.append(createElement('span', '', line.detail));
             changes.append(item);
         });
     }
-    if (changeSummary?.dateLabel) {
-        rows.append(createDetailsRow('Дата записи', changeSummary.dateLabel));
+    const dataDateLabel = details.review?.dateLabel || changeSummary?.dateLabel || '';
+    if (dataDateLabel) {
+        rows.append(createDetailsRow('Дата данных', dataDateLabel));
+    }
+    const mutationAt = details.mutationAt || details.createdAt;
+    if (mutationAt) {
+        rows.append(createDetailsRow('Изменение записано', formatFullDateTime(mutationAt)));
+    }
+    if (entry.status === 'quarantined') {
+        const reviewCreatedAt = details.quarantinedAt || details.updatedAt || entry.updatedAt;
+        if (reviewCreatedAt) {
+            rows.append(createDetailsRow(
+                'Отправка остановлена',
+                formatFullDateTime(reviewCreatedAt)
+            ));
+        }
+    } else if (details.updatedAt || entry.updatedAt) {
+        rows.append(createDetailsRow(
+            'Последнее обновление',
+            formatFullDateTime(details.updatedAt || entry.updatedAt)
+        ));
     }
 
     const changedLabels = getChangedFieldLabels(details);
@@ -309,7 +484,7 @@ function openDetailsModal(entry, details, status) {
         rows.append(createDetailsRow('Попыток отправки', String(details.attempts)));
     }
     if (entry.status === 'quarantined') {
-        rows.append(createDetailsRow('Серверные данные', 'Не изменены'));
+        rows.append(createDetailsRow('Результат отправки', 'Сервер не перезаписан'));
     }
 
     closeButton.onclick = closeDetailsModal;
@@ -319,11 +494,61 @@ function openDetailsModal(entry, details, status) {
     modal.onclick = (event) => event.stopPropagation();
     modal.append(title, description);
     if (changes.childElementCount) modal.append(changes);
-    modal.append(rows, closeButton);
+    if (entry.status === 'quarantined' && details.review?.category === 'meal') {
+        renderMealReviewComparison(comparisonHost, details.review, { loading: true });
+        modal.append(comparisonHost);
+    }
+    modal.append(rows);
+    if (
+        entry.status === 'quarantined'
+        && entry.kind === 'data'
+        && entry.queueKey
+    ) {
+        modal.append(createConflictActions(entry, details, {
+            inDetails: true,
+            onResolved: closeDetailsModal
+        }));
+    }
+    const actions = createElement('div', 'sync-history-details__actions');
+    if (canOpenMealReview(details.review)) {
+        const openButton = createElement(
+            'button',
+            'sync-history-details__open-record',
+            'Открыть день и приём'
+        );
+        openButton.type = 'button';
+        openButton.onclick = () => openMealReview(details.review, entry.queueKey);
+        actions.append(openButton);
+    } else {
+        actions.classList.add('is-single');
+    }
+    actions.append(closeButton);
+    modal.append(actions);
     overlay.append(modal);
     document.body.append(overlay);
     activeDetailsOverlay = overlay;
     requestAnimationFrame(() => overlay.classList.add('is-visible'));
+
+    if (
+        entry.status === 'quarantined'
+        && entry.kind === 'data'
+        && entry.queueKey
+        && details.review?.category === 'meal'
+    ) {
+        void inspectAppSynchronizationConflict(entry.queueKey)
+            .then((inspection) => {
+                if (activeDetailsOverlay !== overlay) return;
+                const inspectedReview = inspection?.review || details.review;
+                details.review = inspectedReview;
+                renderMealReviewComparison(comparisonHost, inspectedReview);
+            })
+            .catch((error) => {
+                console.warn('[sync-history] server comparison failed:', error);
+                if (activeDetailsOverlay === overlay) {
+                    renderMealReviewComparison(comparisonHost, details.review);
+                }
+            });
+    }
 }
 
 function createRetryIcon() {
@@ -339,17 +564,22 @@ function createRetryIcon() {
     return button;
 }
 
-function createConflictActions(entry, list, summaryHost, generation) {
-    const actions = createElement('div', 'sync-history-item__conflict-actions');
+function createConflictActions(entry, details, options = {}) {
+    const actions = createElement(
+        'div',
+        options.inDetails === true
+            ? 'sync-history-item__conflict-actions sync-history-details__conflict-actions'
+            : 'sync-history-item__conflict-actions'
+    );
     const keepServer = createElement(
         'button',
         'sync-history-item__conflict-btn',
-        'Оставить текущие данные'
+        'Оставить данные сервера'
     );
     const restoreLocal = createElement(
         'button',
         'sync-history-item__conflict-btn sync-history-item__conflict-btn--primary',
-        'Применить это изменение'
+        'Восстановить с устройства'
     );
     keepServer.type = 'button';
     restoreLocal.type = 'button';
@@ -378,6 +608,7 @@ function createConflictActions(entry, list, summaryHost, generation) {
                 );
             }
             await refreshAppSyncDiagnostics();
+            options.onResolved?.(result, resolution);
         } catch (error) {
             console.error('[sync-history] conflict resolution failed:', error);
             showToast('Не удалось разрешить конфликт.');
@@ -385,20 +616,28 @@ function createConflictActions(entry, list, summaryHost, generation) {
             button.classList.remove('is-loading');
             keepServer.disabled = false;
             restoreLocal.disabled = false;
-            void renderEntries(list, summaryHost, generation);
         }
     };
 
     keepServer.onclick = () => run(
         'keep-server',
         keepServer,
-        'Оставить текущие данные в базе и удалить показанное несохранённое изменение?'
+        'Оставить текущие данные сервера и удалить эту старую локальную операцию?'
     );
-    restoreLocal.onclick = () => run(
-        'apply-local',
-        restoreLocal,
-        'Применить показанное изменение? Приложение сначала безопасно сравнит его с текущими данными.'
-    );
+    restoreLocal.onclick = () => {
+        const target = details.review?.target;
+        const deviceValue = target?.device?.label && target.device.label !== 'Не удалось определить'
+            ? ` (${target.device.label})`
+            : '';
+        const warning = details.review?.baseKnown === false
+            ? ' Исходный снимок старой записи отсутствует, поэтому после подтверждения может быть восстановлена вся локальная версия этого дня.'
+            : ' Перед записью приложение ещё раз безопасно сравнит изменения.';
+        return run(
+            'apply-local',
+            restoreLocal,
+            `Восстановить данные с устройства${deviceValue}?${warning}`
+        );
+    };
     actions.append(keepServer, restoreLocal);
     return actions;
 }
@@ -509,6 +748,7 @@ async function renderEntries(list, summaryHost, generation) {
             'article',
             `sync-history-item ${status.className}${reviewClass}`
         );
+        item.dataset.queueKey = String(entry.queueKey || '');
         item.tabIndex = 0;
         item.setAttribute('role', 'button');
         item.setAttribute('aria-label', `${compactTitle}. ${status.label}. Открыть подробности`);
@@ -519,9 +759,16 @@ async function renderEntries(list, summaryHost, generation) {
 
         const copy = createElement('div', 'sync-history-item__copy');
         const head = createElement('div', 'sync-history-item__head');
+        const displayedAt = entry.status === 'quarantined'
+            ? details.quarantinedAt || entry.updatedAt
+            : entry.updatedAt;
+        const time = createElement('time', 'sync-history-item__time', formatDateTime(displayedAt));
+        if (entry.status === 'quarantined') {
+            time.title = 'Когда отправка была остановлена для проверки';
+        }
         head.append(
             createElement('strong', 'sync-history-item__title', compactTitle),
-            createElement('time', 'sync-history-item__time', formatDateTime(entry.updatedAt))
+            time
         );
         const statusLine = createElement('div', 'sync-history-item__status', status.label);
         copy.append(head, statusLine);
@@ -547,12 +794,18 @@ async function renderEntries(list, summaryHost, generation) {
         }
 
         item.append(icon, copy);
-        if (
-            entry.status === 'quarantined'
-            && entry.kind === 'data'
-            && entry.queueKey
-        ) {
-            copy.append(createConflictActions(entry, list, summaryHost, generation));
+        if (entry.status === 'quarantined' && canOpenMealReview(details.review)) {
+            const openRecord = createElement(
+                'button',
+                'sync-history-item__open-record',
+                'Открыть запись'
+            );
+            openRecord.type = 'button';
+            openRecord.onclick = (event) => {
+                event.stopPropagation();
+                openMealReview(details.review, entry.queueKey);
+            };
+            copy.append(openRecord);
         }
         if (['error', 'retrying'].includes(entry.status) && entry.queueKey) {
             const retry = createRetryIcon();
@@ -594,6 +847,28 @@ async function renderEntries(list, summaryHost, generation) {
     };
 
     renderCurrentEntries();
+    const pendingQueueKey = String(window.state?.pendingSyncHistoryQueueKey || '').trim();
+    if (pendingQueueKey) {
+        const pendingEntry = entries.find((entry) => entry.queueKey === pendingQueueKey);
+        window.state.pendingSyncHistoryQueueKey = '';
+        if (pendingEntry) {
+            if (pendingEntry.status === 'quarantined') {
+                activeHistoryFilter = 'review';
+                renderCurrentEntries();
+            }
+            const liveRecord = pendingEntry.kind === 'media'
+                ? mediaByKey.get(pendingEntry.queueKey)
+                : dataByKey.get(pendingEntry.queueKey);
+            const pendingDetails = getEntryDetails(pendingEntry, liveRecord);
+            openDetailsModal(
+                pendingEntry,
+                pendingDetails,
+                getStatusMeta(pendingEntry, pendingDetails)
+            );
+        } else {
+            showToast('Это уведомление уже обработано.');
+        }
+    }
 }
 
 export function teardownSyncHistoryPage() {

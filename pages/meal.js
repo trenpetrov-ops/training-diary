@@ -32,6 +32,7 @@ import {
     isStandalonePwaDisplayMode,
     launchAppleHealthShortcut,
     openCycleSelectModal,
+    openAppSynchronizationReview,
     openConfirmModal,
     openDateModal,
     openMediaFullScreen,
@@ -107,6 +108,10 @@ import {
     projectPendingDurableCollectionSnapshot,
     projectPendingDurableDocumentSnapshot
 } from '../offline/durable-mutation-queue.js';
+import {
+    collectMealSyncReviewTargets,
+    mealSyncReviewTargetMatches
+} from '../offline/sync-review-model.js';
 import {
     areMealSnapshotsEqual,
     rememberOptimisticMealSnapshot,
@@ -191,6 +196,179 @@ let lastRenderedMealStructure = '';
 let mealListRenderRevision = 0;
 let mealTotalsCache = {};
 let mealSwipeDocumentBound = false;
+let mealSyncReviewTargets = [];
+let mealSyncReviewTargetsLoaded = false;
+let mealSyncReviewRefreshGeneration = 0;
+let mealSyncReviewListenerInstalled = false;
+let mealSyncReviewOwnerUid = '';
+
+function getMealSyncReviewsForItem(item, index, mealId, food = {}) {
+    const contextItem = {
+        ...(item || {}),
+        name: item?.name || food?.name || ''
+    };
+    return mealSyncReviewTargets.filter((target) => mealSyncReviewTargetMatches(target, {
+        date: state.selectedDate,
+        cycleId: state.selectedCycleId,
+        mealId,
+        index,
+        item: contextItem,
+        name: contextItem.name
+    }));
+}
+
+function getMealSyncReviewSignature(item, index, mealId, food = {}) {
+    return getMealSyncReviewsForItem(item, index, mealId, food)
+        .map((target) => target.queueKey)
+        .filter(Boolean)
+        .sort()
+        .join('|');
+}
+
+function createMealSyncReviewWarning(reviews = []) {
+    const review = reviews[0];
+    if (!review?.queueKey) return null;
+    const button = createElement('button', 'meal-sync-review-warning');
+    button.type = 'button';
+    button.dataset.syncReviewKey = review.queueKey;
+    button.setAttribute(
+        'aria-label',
+        reviews.length > 1
+            ? `Проверить синхронизацию продукта: ${reviews.length} уведомления`
+            : 'Проверить синхронизацию продукта'
+    );
+    button.innerHTML = `
+        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+            <path fill="currentColor" d="M12 2.75a2.2 2.2 0 0 1 1.91 1.1l8.01 13.9A2.2 2.2 0 0 1 20.01 21H3.99a2.2 2.2 0 0 1-1.91-3.25l8.01-13.9A2.2 2.2 0 0 1 12 2.75m0 5.1a1 1 0 0 0-1 1v4.7a1 1 0 1 0 2 0v-4.7a1 1 0 0 0-1-1m0 9a1.15 1.15 0 1 0 0 2.3a1.15 1.15 0 0 0 0-2.3"/>
+        </svg>
+    `;
+    button.onclick = (event) => {
+        event.stopPropagation();
+        openAppSynchronizationReview(review.queueKey);
+    };
+    return button;
+}
+
+function preparePendingMealSyncReview() {
+    const pending = state.pendingMealSyncReview;
+    if (!pending) return;
+    if (
+        String(pending.date || '') !== String(state.selectedDate || '')
+        || String(pending.cycleId || '') !== String(state.selectedCycleId || '')
+    ) {
+        return;
+    }
+    const mealId = String(pending.mealId || '').trim();
+    if (!mealId) return;
+    mealOpenState[getMealOpenKey(state.selectedDate, mealId)] = true;
+    localStorage.setItem('mealOpenState', JSON.stringify(mealOpenState));
+}
+
+function focusPendingMealSyncReview() {
+    const pending = state.pendingMealSyncReview;
+    if (!pending || state.currentPage !== 'meal' || state.mealView !== 'main') return;
+    if (
+        String(pending.date || '') !== String(state.selectedDate || '')
+        || String(pending.cycleId || '') !== String(state.selectedCycleId || '')
+    ) {
+        return;
+    }
+
+    const queueKey = String(pending.queueKey || '').trim();
+    const warning = Array.from(document.querySelectorAll('.meal-sync-review-warning'))
+        .find((element) => element.dataset.syncReviewKey === queueKey);
+    let targetElement = warning?.closest('.food-swipe--meal-item') || null;
+    if (!targetElement && pending.mealId) {
+        if (!mealSyncReviewTargetsLoaded) return;
+        const reviewStillExists = mealSyncReviewTargets.some((target) => (
+            target.queueKey === queueKey
+            && target.date === pending.date
+            && target.cycleId === pending.cycleId
+        ));
+        if (mealSyncReviewTargetsLoaded && !reviewStillExists) {
+            state.pendingMealSyncReview = null;
+            showToast('Это уведомление уже обработано.');
+            return;
+        }
+        targetElement = document.querySelector(
+            `.meal-swipe[data-meal-id="${String(pending.mealId).replaceAll('"', '')}"]`
+        );
+    }
+    if (!targetElement) return;
+
+    targetElement.classList.add('meal-sync-review-highlight');
+    requestAnimationFrame(() => {
+        targetElement.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    });
+    setTimeout(() => targetElement.classList.remove('meal-sync-review-highlight'), 2400);
+    state.pendingMealSyncReview = null;
+}
+
+async function refreshMealSyncReviewTargets() {
+    const generation = ++mealSyncReviewRefreshGeneration;
+    const ownerUid = String(getCurrentAuthUid() || '').trim();
+    if (ownerUid !== mealSyncReviewOwnerUid) {
+        mealSyncReviewOwnerUid = ownerUid;
+        mealSyncReviewTargets = [];
+        mealSyncReviewTargetsLoaded = false;
+    }
+    const records = ownerUid
+        ? await listPendingDurableFirestoreMutations({ ownerUid }).catch(() => [])
+        : [];
+    if (generation !== mealSyncReviewRefreshGeneration) return;
+
+    const nextTargets = collectMealSyncReviewTargets(records);
+    const previousSignature = mealSyncReviewTargets
+        .map((target) => [
+            target.queueKey,
+            target.date,
+            target.cycleId,
+            target.mealId,
+            target.itemId,
+            target.foodId,
+            target.recipeId,
+            target.itemIndex
+        ].join(':'))
+        .sort()
+        .join('|');
+    const nextSignature = nextTargets
+        .map((target) => [
+            target.queueKey,
+            target.date,
+            target.cycleId,
+            target.mealId,
+            target.itemId,
+            target.foodId,
+            target.recipeId,
+            target.itemIndex
+        ].join(':'))
+        .sort()
+        .join('|');
+    mealSyncReviewTargets = nextTargets;
+    mealSyncReviewTargetsLoaded = true;
+
+    if (
+        state.currentPage === 'meal'
+        && (!state.mealView || state.mealView === 'main')
+        && previousSignature !== nextSignature
+    ) {
+        const foodsMap = foodsMapCache && foodsMapLibraryKey === getMealLibraryContextKey()
+            ? foodsMapCache
+            : null;
+        renderMealsFromData(state.mealsData || {}, foodsMap);
+    }
+    focusPendingMealSyncReview();
+}
+
+function ensureMealSyncReviewListener() {
+    if (mealSyncReviewListenerInstalled) return;
+    mealSyncReviewListenerInstalled = true;
+    window.addEventListener('training-diary:sync-diagnostics', () => {
+        if (state.currentPage === 'meal') {
+            void refreshMealSyncReviewTargets();
+        }
+    });
+}
 
 function invalidateMealHistoryPreviewCache() {
     historyPreviewCache = null;
@@ -9995,6 +10173,10 @@ export async function renderMealPage() {
         state.selectedDate = formatLocalDate(new Date());
     }
 
+    ensureMealSyncReviewListener();
+    preparePendingMealSyncReview();
+    void refreshMealSyncReviewTargets();
+
     ensureMealShell();
 
     const oldTopBar = document.querySelector('.top-bar');
@@ -16484,6 +16666,7 @@ async function removeFoodFromMeal(mealId, index){
 async function updateFoodInMeal(mealId, itemIndex, newAmount) {
     const cycleRef = getCycleDocRef();
     if (!cycleRef || !state.selectedDate) return;
+    const dateStr = state.selectedDate;
 
     const nextMealsData = normalizeMealsDataForMealUi(state.mealsData || {});
     const items = cloneMealItemsArray(nextMealsData[mealId]);
@@ -16496,8 +16679,9 @@ async function updateFoodInMeal(mealId, itemIndex, newAmount) {
     };
 
     nextMealsData[mealId] = items;
-    applySelectedDateMealsData(nextMealsData);
-    queueMealsDataSave(cycleRef, state.selectedDate, nextMealsData, {
+    const appliedMealsData = applySelectedDateMealsData(nextMealsData, dateStr);
+    refreshMountedMealMainFromLocalData(appliedMealsData, dateStr);
+    queueMealsDataSave(cycleRef, dateStr, nextMealsData, {
         delayMs: 320,
         errorMessage: 'Не удалось сохранить изменения в приёме'
     });
@@ -16506,6 +16690,7 @@ async function updateFoodInMeal(mealId, itemIndex, newAmount) {
 async function updateOrMoveFoodInMeal(fromMealId, itemIndex, newAmount, toMealId) {
     const cycleRef = getCycleDocRef();
     if (!cycleRef || !state.selectedDate) return;
+    const dateStr = state.selectedDate;
 
     const nextMealsData = normalizeMealsDataForMealUi(state.mealsData || {});
     const fromItems = cloneMealItemsArray(nextMealsData[fromMealId]);
@@ -16520,8 +16705,9 @@ async function updateOrMoveFoodInMeal(fromMealId, itemIndex, newAmount, toMealId
     if (!toMealId || toMealId === fromMealId) {
         fromItems[itemIndex] = updatedItem;
         nextMealsData[fromMealId] = fromItems;
-        applySelectedDateMealsData(nextMealsData);
-        queueMealsDataSave(cycleRef, state.selectedDate, nextMealsData, {
+        const appliedMealsData = applySelectedDateMealsData(nextMealsData, dateStr);
+        refreshMountedMealMainFromLocalData(appliedMealsData, dateStr);
+        queueMealsDataSave(cycleRef, dateStr, nextMealsData, {
             delayMs: 320,
             errorMessage: 'Не удалось сохранить изменения в приёме'
         });
@@ -16540,8 +16726,9 @@ async function updateOrMoveFoodInMeal(fromMealId, itemIndex, newAmount, toMealId
     }
     nextMealsData[toMealId] = toItems;
 
-    applySelectedDateMealsData(nextMealsData);
-    queueMealsDataSave(cycleRef, state.selectedDate, nextMealsData, {
+    const appliedMealsData = applySelectedDateMealsData(nextMealsData, dateStr);
+    refreshMountedMealMainFromLocalData(appliedMealsData, dateStr);
+    queueMealsDataSave(cycleRef, dateStr, nextMealsData, {
         delayMs: 320,
         errorMessage: 'Не удалось сохранить изменения в приёме'
     });
@@ -21446,6 +21633,9 @@ function createMealFoodSwipeItem({ item, index, mealId, food }) {
     const swipeWrap = createElement('div', 'food-swipe food-swipe--meal-item');
     swipeWrap.dataset.mealId = mealId;
     swipeWrap.dataset.itemIndex = String(index);
+    swipeWrap.dataset.itemId = String(item?.id || '');
+    swipeWrap.dataset.foodId = String(item?.foodId || '');
+    swipeWrap.dataset.recipeId = String(item?.recipeId || '');
 
     const row = createElement('div', 'meal-food-item');
     attachMealPressedClassEffect(row, 'meal-food-item-pressed', {
@@ -21495,6 +21685,11 @@ function createMealFoodSwipeItem({ item, index, mealId, food }) {
             <div><span>у-</span> ${formatMacro(c, 1)}</div>
         </div>
     `;
+    const syncReviews = getMealSyncReviewsForItem(item, index, mealId, food);
+    const syncWarning = createMealSyncReviewWarning(syncReviews);
+    if (syncWarning) {
+        text.querySelector('.meal-food-top')?.append(syncWarning);
+    }
 
     const openArrow = createElement('div', 'meal-food-open-arrow');
     openArrow.innerHTML = `
@@ -22870,7 +23065,7 @@ function getMealListEntryKey(item, index) {
     return `${isMealPhotoItem(item) ? 'photo' : 'item'}:idx:${index}`;
 }
 
-function getMealListEntrySignature({ item, index, food }) {
+function getMealListEntrySignature({ item, index, mealId, food }) {
     return JSON.stringify({
         index,
         isPhoto: isMealPhotoItem(item),
@@ -22899,7 +23094,8 @@ function getMealListEntrySignature({ item, index, food }) {
         foodProtein: Number(food?.protein || 0),
         foodFat: Number(food?.fat || 0),
         foodCarbs: Number(food?.carbs || 0),
-        foodCalories: Number(food?.calories || 0)
+        foodCalories: Number(food?.calories || 0),
+        syncReview: getMealSyncReviewSignature(item, index, mealId, food)
     });
 }
 
@@ -22909,7 +23105,7 @@ function createMealListEntryNode({ item, index, mealId, food }) {
         : createMealFoodSwipeItem({ item, index, mealId, food });
 
     node.dataset.entryKey = getMealListEntryKey(item, index);
-    node.dataset.entrySignature = getMealListEntrySignature({ item, index, food });
+    node.dataset.entrySignature = getMealListEntrySignature({ item, index, mealId, food });
     return node;
 }
 
@@ -22995,7 +23191,7 @@ function syncMealFoodListDom(list, { mealId, items, foodsMap }) {
         const entryKey = getMealListEntryKey(item, index);
         desiredKeys.add(entryKey);
 
-        const nextSignature = getMealListEntrySignature({ item, index, food });
+        const nextSignature = getMealListEntrySignature({ item, index, mealId, food });
         const existingNode = existingByKey.get(entryKey);
         let nextNode = existingNode;
 
@@ -23163,6 +23359,7 @@ function renderMealsFromData(mealsData, foodsMap) {
             restoreMealPageScroll();
         });
     }
+    focusPendingMealSyncReview();
 }
 // =================================================================
 // 📅 КАЛЕНДАРЬ

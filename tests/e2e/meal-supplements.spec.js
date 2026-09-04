@@ -50,6 +50,15 @@ test('meal product appears and disappears immediately without page refresh', asy
     await expect(page.locator('.meal-search-screen')).toHaveCount(0);
     await expect(mealItem).toHaveCount(1);
 
+    await mealItem.locator('.meal-food-text').evaluate((element) => element.click());
+    const foodDetails = page.locator('.create-food-form-page').last();
+    await expect(foodDetails.locator('.food-details-topbar')).toBeVisible();
+    await foodDetails.locator('.topBlock-create-food input[type="number"]').fill('250');
+    await foodDetails.locator('.food-details-topbar .meal-search-topbar-action').click();
+
+    await expect(foodDetails).toHaveCount(0);
+    await expect(mealItem.locator('.meal-food-grams-amount')).toHaveText('250 г');
+
     await mealItem.locator('.action-delete').evaluate((button) => button.click());
     await page.locator('.modal-overlay .confirm-btn').click();
     await expect(mealItem).toHaveCount(0);
