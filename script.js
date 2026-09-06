@@ -258,6 +258,10 @@ function destroyMealShellState() {
     mealPageModule?.destroyMealShellState?.();
 }
 
+function recoverMealPageAfterForeground() {
+    mealPageModule?.recoverMealPageAfterForeground?.();
+}
+
 async function clearMealCycleIndexedCache(cycleId) {
     const module = await loadMealPageModule();
     return module.clearMealCycleIndexedCache?.(cycleId);
@@ -17143,11 +17147,10 @@ function attachCycleDataListeners(
             persistProgramsShellCache(state.programs, programsRef);
             state.isProgramsLoading = false;
             warmProgramMediaFromLocalCache(state.programs, 'programs-listener');
-            const shouldRenderProgramDetails = state.currentPage !== 'programDetails'
-                || previousRenderSignature !== nextRenderSignature;
+            const programsChanged = previousRenderSignature !== nextRenderSignature;
             if (
-                ['programsInCycle', 'programDetails', 'supplements', 'journal', 'meal', 'reports'].includes(state.currentPage)
-                && shouldRenderProgramDetails
+                programsChanged
+                && ['programsInCycle', 'programDetails', 'journal', 'reports'].includes(state.currentPage)
             ) {
                 render();
             }
@@ -19299,6 +19302,9 @@ export function render() {
         } catch (_) {}
     }
 
+    if (root?.querySelector('#meal-shell')) {
+        destroyMealShellState();
+    }
     root.innerHTML = '';
     rememberReportsDetachedMediaNodes(reportsMediaMap);
     rememberJournalRecordDetachedMediaNodes(journalRecordMediaMap);
@@ -19455,12 +19461,14 @@ function wakePendingMediaAfterForeground() {
 window.addEventListener('pageshow', () => {
     cancelActiveTrainingReorders();
     clearStaleAppScrollLocks({ force: true });
+    recoverMealPageAfterForeground();
     requestAppChromeSync();
     wakeDurableMutationsAfterForeground();
     wakePendingMediaAfterForeground();
 });
 window.addEventListener('focus', () => {
     clearStaleAppScrollLocks();
+    recoverMealPageAfterForeground();
     requestAppChromeSync();
     wakeDurableMutationsAfterForeground();
     wakePendingMediaAfterForeground();
@@ -19469,6 +19477,7 @@ document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
         cancelActiveTrainingReorders();
         clearStaleAppScrollLocks({ force: true });
+        recoverMealPageAfterForeground();
         scheduleRootScrollLockState();
         requestAppChromeSync();
         wakeDurableMutationsAfterForeground();

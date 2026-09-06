@@ -394,6 +394,7 @@ let mealMainEl = null;
 let mealOverlayEl = null;
 let mealShellEl = null;
 let mealOverlayStack = [];
+let mealForegroundRecoveryFrame = 0;
 let cleanupMealMacrosBorderObserver = null;
 let cleanupTopBarMealBorderObserver = null;
 let weekMealsPresenceCache = {};
@@ -1463,10 +1464,22 @@ export function resetMealsState() {
 }
 
 export function destroyMealShellState() {
+    discardMealOverlayStack();
+    if (mealOverlayEl) {
+        mealOverlayEl.classList.remove('meal-overlay-layer--search');
+        mealOverlayEl.classList.remove('meal-overlay-layer--contained-scroll');
+        mealOverlayEl.innerHTML = '';
+        mealOverlayEl.style.display = 'none';
+    }
+    if (mealForegroundRecoveryFrame) {
+        cancelAnimationFrame(mealForegroundRecoveryFrame);
+        mealForegroundRecoveryFrame = 0;
+    }
     mealMainMounted = false;
     mealMainEl = null;
     mealOverlayEl = null;
     mealShellEl = null;
+    clearMealBottomNavOverlayMode();
 }
 
 function clearStaleMealScrollLocks() {
@@ -7250,6 +7263,20 @@ function ensureMealShell() {
     if (!root) return null;
 
     let shell = document.getElementById('meal-shell');
+    const runtimeIsDetached = Boolean(
+        (mealShellEl && (mealShellEl !== shell || !mealShellEl.isConnected))
+        || (mealMainEl && (!shell || !mealMainEl.isConnected || !shell.contains(mealMainEl)))
+        || (mealOverlayEl && (!shell || !mealOverlayEl.isConnected || !shell.contains(mealOverlayEl)))
+        || (!shell && mealOverlayStack.length)
+    );
+
+    if (runtimeIsDetached) {
+        discardMealOverlayStack();
+        mealMainMounted = false;
+        mealMainEl = null;
+        mealOverlayEl = null;
+        mealShellEl = null;
+    }
 
     if (!shell) {
         root.innerHTML = '';
@@ -7271,6 +7298,7 @@ function ensureMealShell() {
     mealShellEl = shell;
     mealMainEl = shell.querySelector('#meal-main-layer');
     mealOverlayEl = shell.querySelector('#meal-overlay-layer');
+    reconcileMealOverlayStack();
 
     return shell;
 }
@@ -7280,7 +7308,7 @@ function openMealOverlay(content) {
     if (!mealOverlayEl) return;
 
     // Legacy behavior: replace everything.
-    mealOverlayStack.forEach(cleanupMealOverlayNode);
+    discardMealOverlayStack();
     mealOverlayEl.classList.remove('meal-overlay-layer--search');
     mealOverlayEl.classList.remove('meal-overlay-layer--contained-scroll');
     mealOverlayEl.innerHTML = '';
@@ -7294,7 +7322,7 @@ function openMealOverlay(content) {
 
 function closeMealOverlay() {
     if (!mealOverlayEl) return;
-    mealOverlayStack.forEach(cleanupMealOverlayNode);
+    discardMealOverlayStack();
     mealOverlayEl.classList.remove('meal-overlay-layer--search');
     mealOverlayEl.classList.remove('meal-overlay-layer--contained-scroll');
     mealOverlayEl.innerHTML = '';
@@ -7338,6 +7366,44 @@ function cleanupMealOverlayNode(node) {
     } catch (_) {}
 
     node._mealOverlayCleanup = null;
+}
+
+function discardMealOverlayStack() {
+    const nodes = [...new Set(mealOverlayStack.filter(Boolean))];
+    mealOverlayStack = [];
+    nodes.forEach(cleanupMealOverlayNode);
+}
+
+function reconcileMealOverlayStack() {
+    if (!mealOverlayEl?.isConnected) {
+        discardMealOverlayStack();
+        return [];
+    }
+
+    const attached = [];
+    mealOverlayStack.forEach((node) => {
+        if (node?.isConnected && node.parentElement === mealOverlayEl) {
+            attached.push(node);
+        } else {
+            cleanupMealOverlayNode(node);
+        }
+    });
+    mealOverlayStack = attached;
+
+    if (!attached.length) {
+        mealOverlayEl.classList.remove('meal-overlay-layer--search');
+        mealOverlayEl.classList.remove('meal-overlay-layer--contained-scroll');
+        mealOverlayEl.innerHTML = '';
+        mealOverlayEl.style.display = 'none';
+        return attached;
+    }
+
+    const top = attached[attached.length - 1];
+    attached.forEach((node) => {
+        node.style.display = node === top ? '' : 'none';
+    });
+    mealOverlayEl.style.display = 'block';
+    return attached;
 }
 
 function syncMealOverlayBottomNav() {
@@ -7412,6 +7478,7 @@ function pushMealOverlay(content, { isSearch = false } = {}) {
 }
 
 function popMealOverlay() {
+    reconcileMealOverlayStack();
     if (!mealOverlayEl || !mealOverlayStack.length) return;
     const top = mealOverlayStack.pop();
 
@@ -7449,6 +7516,7 @@ function popMealOverlay() {
 }
 
 function hasUnderlyingMealSearch() {
+    reconcileMealOverlayStack();
     // Для UX возврата: достаточно факта, что есть слой под текущим.
     // (класс может измениться, но стек всё равно означает "не пересоздавать поиск").
     return mealOverlayStack.length >= 2;
@@ -7471,6 +7539,7 @@ function restoreMealBaseTopBarWithoutBorderFlash() {
 
 /** Закрыть оверлей и показать базовый top-bar. */
 function closeMealOverlayAndShowMealMain() {
+    reconcileMealOverlayStack();
     state.mealView = 'main';
     state.mealBarcodeScannerOpen = false;
     clearMealBottomNavOverlayMode();
@@ -7500,6 +7569,52 @@ function closeMealOverlayAndShowMealMain() {
         setMealBaseTopBarVisible(true);
         void renderMealPage();
     }
+}
+
+export function recoverMealPageAfterForeground() {
+    if (state.currentPage !== 'meal') return;
+    if (mealForegroundRecoveryFrame) cancelAnimationFrame(mealForegroundRecoveryFrame);
+
+    mealForegroundRecoveryFrame = requestAnimationFrame(() => {
+        mealForegroundRecoveryFrame = 0;
+        if (state.currentPage !== 'meal') return;
+
+        const shell = document.getElementById('meal-shell');
+        if (!shell) {
+            destroyMealShellState();
+            void renderMealPage();
+            return;
+        }
+
+        ensureMealShell();
+        const attached = reconcileMealOverlayStack();
+        const isMainView = !state.mealView || state.mealView === 'main';
+
+        if (isMainView) {
+            if (attached.length || mealOverlayEl?.style.display !== 'none') {
+                closeMealOverlay();
+            }
+            setMealBaseTopBarVisible(true);
+            scheduleMealRootScrollAvailabilitySync();
+            syncMealAppChrome();
+            return;
+        }
+
+        const active = attached[attached.length - 1];
+        if (!active) {
+            void renderMealPage();
+            return;
+        }
+
+        active.style.display = '';
+        active.style.opacity = '1';
+        active.style.pointerEvents = '';
+        mealOverlayEl.style.display = 'block';
+        requestAppViewportHeightSync();
+        syncMealOverlayScrollMode();
+        syncMealOverlayBottomNav();
+        syncMealAppChrome();
+    });
 }
 
 function setupCreateFoodStickyTitleBorder({ titleEl, watchEl }) {

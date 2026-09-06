@@ -64,6 +64,32 @@ test('meal product appears and disappears immediately without page refresh', asy
     await expect(mealItem).toHaveCount(0);
 });
 
+test('meal product details recover after a foreground rerender without a white screen', async ({ page }) => {
+    await openBottomNavPage(page, 'meal-btn', '.meal-page');
+    await page.locator('.meal-add-icon').first().click();
+    await page.locator('.meal-search-tab').filter({ hasText: /^продукты$/ }).click();
+
+    const searchCard = page.locator(
+        `.meal-search-tab-panel[data-tab="products"] .meal-search-item[data-food-id="${account.foodId}"]`
+    );
+    await expect(searchCard).toBeVisible();
+    await searchCard.locator('.meal-search-item-info').click();
+
+    await expect(page.locator('.food-details-topbar')).toBeVisible();
+    await page.evaluate(() => {
+        window.dispatchEvent(new Event('pagehide'));
+        window.dispatchEvent(new Event('pageshow'));
+        window.render();
+    });
+
+    const details = page.locator('.create-food-form-page').last();
+    await expect(details.locator('.food-details-topbar')).toBeVisible();
+    await details.locator('.food-details-topbar .meal-search-topbar-action').click();
+
+    await expect(page.locator('.meal-overlay-layer > .meal-search-screen')).toBeVisible();
+    await expect(page.locator('#meal1-list .food-swipe--meal-item').filter({ hasText: 'E2E Rice' })).toHaveCount(1);
+});
+
 test('meal goal page can be opened and returned without stale scroll lock', async ({ page }) => {
     await openBottomNavPage(page, 'meal-btn', '.meal-page');
     await page.locator('#meal-target-btn').click();
