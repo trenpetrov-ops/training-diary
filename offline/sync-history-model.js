@@ -159,3 +159,10 @@ export function filterSyncHistoryEntries(entries = [], filter = 'all') {
     if (!['pending', 'error', 'review'].includes(filter)) return [...entries];
     return entries.filter((entry) => getSyncHistoryEntryGroup(entry) === filter);
 }
+
+export function isNavigableMealSyncReview(review) {
+    if (!review || typeof review !== 'object' || Array.isArray(review)) return false;
+    return review.category === 'meal'
+        && /^\d{4}-\d{2}-\d{2}$/.test(String(review.date || ''))
+        && Boolean(String(review.cycleId || '').trim());
+}

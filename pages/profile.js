@@ -5,6 +5,7 @@ let openConfirmModal;
 let isOfflineModeActive;
 let getOfflineWorkSettings;
 let changeOfflineWorkEnabled;
+let openSynchronizationHistory;
 let createAppleHealthImportToken;
 let getAppleHealthImportSettings;
 let saveCabinetUserProfile;
@@ -28,6 +29,7 @@ export function configureProfilePage(api = {}) {
         isOfflineModeActive,
         getOfflineWorkSettings,
         changeOfflineWorkEnabled,
+        openSynchronizationHistory,
         createAppleHealthImportToken,
         getAppleHealthImportSettings,
         saveCabinetUserProfile,
@@ -491,6 +493,14 @@ export function renderProfilePage() {
             showToast(error?.message || 'Не удалось изменить режим работы');
             offlineWorkSwitch.disabled = false;
             offlineWorkCard.classList.remove('is-saving');
+            if (
+                error?.code === 'offline-work/pending-attention'
+                && typeof openSynchronizationHistory === 'function'
+            ) {
+                window.setTimeout(() => {
+                    openSynchronizationHistory(error.syncFilter || 'review');
+                }, 220);
+            }
         }
     };
 

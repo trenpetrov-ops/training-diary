@@ -207,6 +207,7 @@ function renderProfilePage() {
         isOfflineModeActive,
         getOfflineWorkSettings,
         changeOfflineWorkEnabled,
+        openSynchronizationHistory: openAppSynchronizationHistory,
         createAppleHealthImportToken,
         getAppleHealthImportSettings,
         saveCabinetUserProfile,
@@ -1185,6 +1186,7 @@ let state = {
     syncDiagnostics: buildSyncDiagnosticsSnapshot(),
     pendingMealSyncReview: null,
     pendingSyncHistoryQueueKey: '',
+    pendingSyncHistoryFilter: '',
     appleHealthSyncReturn: initialAppleHealthSyncReturn,
     appleHealthSyncToastShown: false,
 
@@ -1508,6 +1510,16 @@ function waitForOperationWithTimeout(operation, timeoutMs, errorMessage) {
     });
 }
 
+function createOfflineWorkSyncAttentionError(message, syncFilter = 'error', count = 0) {
+    const error = new Error(message);
+    error.code = 'offline-work/pending-attention';
+    error.syncFilter = ['pending', 'error', 'review'].includes(syncFilter)
+        ? syncFilter
+        : 'error';
+    error.pendingCount = Math.max(0, Number(count) || 0);
+    return error;
+}
+
 async function waitForDirectMediaUploads(timeoutMs = 20_000) {
     const startedAt = Date.now();
     while (activeDirectMediaUploads > 0) {
@@ -1533,7 +1545,11 @@ async function flushOfflineWorkBeforeDisable(ownerUid) {
         timeoutMs: 15_000
     });
     if (firstDataFlush.timedOut || Number(firstDataFlush.failed || 0) > 0) {
-        throw new Error('Не все изменения удалось отправить. Проверьте раздел «Синхронизация».');
+        throw createOfflineWorkSyncAttentionError(
+            'Не все изменения удалось отправить. Открываю раздел «Синхронизация».',
+            firstDataFlush.timedOut ? 'pending' : 'error',
+            Number(firstDataFlush.failed || 0)
+        );
     }
 
     const mediaFlush = await waitForOperationWithTimeout(
@@ -1542,7 +1558,10 @@ async function flushOfflineWorkBeforeDisable(ownerUid) {
         'Не удалось дождаться загрузки фото. Повторите попытку позже.'
     );
     if (mediaFlush?.ok === false && mediaFlush?.skipped !== 'missing-user') {
-        throw new Error('Не все фото удалось отправить. Проверьте раздел «Синхронизация».');
+        throw createOfflineWorkSyncAttentionError(
+            'Не все фото удалось отправить. Открываю раздел «Синхронизация».',
+            'error'
+        );
     }
 
     await waitForDirectMediaUploads();
@@ -1552,7 +1571,11 @@ async function flushOfflineWorkBeforeDisable(ownerUid) {
         timeoutMs: 15_000
     });
     if (finalDataFlush.timedOut || Number(finalDataFlush.failed || 0) > 0) {
-        throw new Error('Не все изменения удалось отправить. Проверьте раздел «Синхронизация».');
+        throw createOfflineWorkSyncAttentionError(
+            'Не все изменения удалось отправить. Открываю раздел «Синхронизация».',
+            finalDataFlush.timedOut ? 'pending' : 'error',
+            Number(finalDataFlush.failed || 0)
+        );
     }
 
     await waitForOperationWithTimeout(
@@ -1566,7 +1589,23 @@ async function flushOfflineWorkBeforeDisable(ownerUid) {
         listPendingMediaUploads({ ownerUid })
     ]);
     if (pendingData.length > 0 || pendingMedia.length > 0) {
-        throw new Error('В синхронизации остались изменения, требующие внимания. Сначала разберите их.');
+        const attention = buildSyncDiagnosticsSnapshot({
+            online: true,
+            dataRecords: pendingData,
+            mediaRecords: pendingMedia
+        });
+        const syncFilter = attention.quarantinedCount > 0
+            ? 'review'
+            : attention.hasError
+                ? 'error'
+                : 'pending';
+        const pendingCount = pendingData.length + pendingMedia.length;
+        const message = syncFilter === 'review'
+            ? `В синхронизации осталось записей для проверки: ${pendingCount}. Сначала выберите для них версию.`
+            : syncFilter === 'error'
+                ? `Не удалось выгрузить все записи (${pendingCount}). Проверьте ошибки синхронизации.`
+                : `В очереди ещё осталось записей: ${pendingCount}. Дождитесь их отправки.`;
+        throw createOfflineWorkSyncAttentionError(message, syncFilter, pendingCount);
     }
 }
 
@@ -9398,6 +9437,16 @@ export function openAppSynchronizationReview(queueKey = '') {
     const normalizedKey = String(queueKey || '').trim();
     if (!normalizedKey) return false;
     state.pendingSyncHistoryQueueKey = normalizedKey;
+    state.currentPage = 'syncHistory';
+    render();
+    return true;
+}
+
+export function openAppSynchronizationHistory(filter = 'all') {
+    const normalizedFilter = String(filter || '').trim();
+    state.pendingSyncHistoryFilter = ['pending', 'error', 'review'].includes(normalizedFilter)
+        ? normalizedFilter
+        : '';
     state.currentPage = 'syncHistory';
     render();
     return true;

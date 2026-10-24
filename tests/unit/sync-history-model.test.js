@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
     filterSyncHistoryEntries,
     getSyncHistoryCounts,
+    isNavigableMealSyncReview,
     mergeSyncHistoryEntries
 } from '../../offline/sync-history-model.js';
 
@@ -114,5 +115,16 @@ describe('sync history model', () => {
         expect(filterSyncHistoryEntries(entries, 'review').map((entry) => entry.id))
             .toEqual(['review']);
         expect(filterSyncHistoryEntries(entries, 'all')).toHaveLength(5);
+    });
+
+    it('treats legacy review records without navigation metadata as non-navigable', () => {
+        expect(isNavigableMealSyncReview(null)).toBe(false);
+        expect(isNavigableMealSyncReview(undefined)).toBe(false);
+        expect(isNavigableMealSyncReview({ category: 'meal' })).toBe(false);
+        expect(isNavigableMealSyncReview({
+            category: 'meal',
+            date: '2026-08-11',
+            cycleId: 'cycle-1'
+        })).toBe(true);
     });
 });

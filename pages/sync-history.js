@@ -17,6 +17,7 @@ import { listPendingMediaUploads } from '../offline/pending-media-queue.js';
 import {
     filterSyncHistoryEntries,
     getSyncHistoryCounts,
+    isNavigableMealSyncReview,
     mergeSyncHistoryEntries
 } from '../offline/sync-history-model.js';
 
@@ -251,14 +252,8 @@ function closeDetailsModal() {
     setTimeout(() => overlay.remove(), 180);
 }
 
-function canOpenMealReview(review = {}) {
-    return review.category === 'meal'
-        && /^\d{4}-\d{2}-\d{2}$/.test(String(review.date || ''))
-        && Boolean(String(review.cycleId || '').trim());
-}
-
 function openMealReview(review, queueKey = '') {
-    if (!canOpenMealReview(review)) return false;
+    if (!isNavigableMealSyncReview(review)) return false;
     const opened = openMealSynchronizationTarget(
         review.target || review,
         queueKey || review.queueKey
@@ -427,7 +422,7 @@ function openDetailsModal(entry, details, status) {
         changeSummary.lines.forEach((line, index) => {
             const target = details.review?.targets?.[index] || null;
             const item = createElement(
-                target && canOpenMealReview(details.review) ? 'button' : 'div',
+                target && isNavigableMealSyncReview(details.review) ? 'button' : 'div',
                 `sync-history-details__change${target ? ' can-open-record' : ''}`
             );
             if (item instanceof HTMLButtonElement) {
@@ -510,7 +505,7 @@ function openDetailsModal(entry, details, status) {
         }));
     }
     const actions = createElement('div', 'sync-history-details__actions');
-    if (canOpenMealReview(details.review)) {
+    if (isNavigableMealSyncReview(details.review)) {
         const openButton = createElement(
             'button',
             'sync-history-details__open-record',
@@ -732,6 +727,7 @@ async function renderEntries(list, summaryHost, generation) {
     const renderEntryCards = (visibleEntries) => {
         list.replaceChildren();
         visibleEntries.forEach((entry) => {
+        try {
         const liveRecord = entry.kind === 'media'
             ? mediaByKey.get(entry.queueKey)
             : dataByKey.get(entry.queueKey);
@@ -794,7 +790,7 @@ async function renderEntries(list, summaryHost, generation) {
         }
 
         item.append(icon, copy);
-        if (entry.status === 'quarantined' && canOpenMealReview(details.review)) {
+        if (entry.status === 'quarantined' && isNavigableMealSyncReview(details.review)) {
             const openRecord = createElement(
                 'button',
                 'sync-history-item__open-record',
@@ -825,7 +821,7 @@ async function renderEntries(list, summaryHost, generation) {
                 } finally {
                     retry.classList.remove('is-loading');
                     retry.disabled = false;
-                    void renderEntries(list, summaryHost, generation);
+                    requestSyncHistoryEntriesRender(list, summaryHost, generation);
                 }
             };
             item.append(retry);
@@ -843,6 +839,26 @@ async function renderEntries(list, summaryHost, generation) {
             openDetails(event);
         });
             list.append(item);
+        } catch (error) {
+            console.error('[sync-history] entry render failed:', entry?.queueKey, error);
+            const fallback = createElement('article', 'sync-history-item is-error');
+            const icon = createElement('span', 'sync-history-item__icon', '!');
+            const copy = createElement('div', 'sync-history-item__copy');
+            copy.append(
+                createElement(
+                    'strong',
+                    'sync-history-item__title',
+                    entry?.title || 'Изменение приложения'
+                ),
+                createElement(
+                    'p',
+                    'sync-history-item__error',
+                    'Не удалось показать подробности этой записи. Остальные записи доступны ниже.'
+                )
+            );
+            fallback.append(icon, copy);
+            list.append(fallback);
+        }
         });
     };
 
@@ -871,6 +887,29 @@ async function renderEntries(list, summaryHost, generation) {
     }
 }
 
+function requestSyncHistoryEntriesRender(list, summaryHost, generation) {
+    void renderEntries(list, summaryHost, generation).catch((error) => {
+        console.error('[sync-history] render failed:', error);
+        if (
+            generation !== renderGeneration
+            || window.state?.currentPage !== 'syncHistory'
+            || !list.isConnected
+        ) {
+            return;
+        }
+        const fallback = createElement('div', 'sync-history-empty');
+        fallback.append(
+            createElement('strong', '', 'Не удалось показать историю'),
+            createElement(
+                'p',
+                '',
+                'Записи не удалены. Вернитесь назад и откройте синхронизацию ещё раз.'
+            )
+        );
+        list.replaceChildren(fallback);
+    });
+}
+
 export function teardownSyncHistoryPage() {
     closeDetailsModal();
     journalUnsubscribe();
@@ -883,7 +922,11 @@ export function teardownSyncHistoryPage() {
 
 export function renderSyncHistoryPage() {
     teardownSyncHistoryPage();
-    activeHistoryFilter = 'all';
+    const requestedFilter = String(window.state?.pendingSyncHistoryFilter || '').trim();
+    activeHistoryFilter = ['pending', 'error', 'review'].includes(requestedFilter)
+        ? requestedFilter
+        : 'all';
+    if (window.state) window.state.pendingSyncHistoryFilter = '';
     const generation = ++renderGeneration;
     const root = document.getElementById('root');
     const page = createElement('main', 'sync-history-page');
@@ -894,16 +937,16 @@ export function renderSyncHistoryPage() {
     page.append(title, summaryHost, list);
     root.append(page);
     summaryHost.replaceChildren(createSummaryCard());
-    void renderEntries(list, summaryHost, generation);
+    requestSyncHistoryEntriesRender(list, summaryHost, generation);
 
     journalUnsubscribe = subscribeSyncJournal(() => {
         if (window.state?.currentPage === 'syncHistory') {
-            void renderEntries(list, summaryHost, generation);
+            requestSyncHistoryEntriesRender(list, summaryHost, generation);
         }
     });
     diagnosticsListener = () => {
         if (window.state?.currentPage === 'syncHistory') {
-            void renderEntries(list, summaryHost, generation);
+            requestSyncHistoryEntriesRender(list, summaryHost, generation);
         }
     };
     window.addEventListener('training-diary:sync-diagnostics', diagnosticsListener);

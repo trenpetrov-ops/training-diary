@@ -93,3 +93,64 @@ test('returning from background clears interrupted gesture scroll locks', async 
         '.meal-reorder-ghost, .supplement-column-drag-chip, .report-photo-reorder-ghost'
     )).toHaveCount(0);
 });
+
+test('legacy review entries without details remain visible and resolvable', async ({ page }) => {
+    await page.evaluate(async () => {
+        const db = await new Promise((resolve, reject) => {
+            const request = indexedDB.open('training-diary-durable-mutations-v1', 1);
+            request.onupgradeneeded = () => {
+                const openedDb = request.result;
+                if (!openedDb.objectStoreNames.contains('mutations')) {
+                    const store = openedDb.createObjectStore('mutations', { keyPath: 'key' });
+                    store.createIndex('byOwnerUid', 'ownerUid', { unique: false });
+                }
+            };
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+        });
+        const now = Date.now();
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction('mutations', 'readwrite');
+            tx.objectStore('mutations').put({
+                key: 'legacy-review-without-details',
+                journalId: 'legacy-review-without-details-journal',
+                ownerUid: '',
+                revision: 1,
+                operation: 'update',
+                path: 'artifacts/app/users/test-user/profile',
+                data: { displayName: 'Локальное имя' },
+                status: 'quarantined',
+                quarantineReason: 'stale-session',
+                retryable: false,
+                createdAt: now - 2_000,
+                mutationAt: now - 2_000,
+                updatedAt: now - 1_000,
+                quarantinedAt: now - 1_000
+            });
+            tx.oncomplete = resolve;
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error);
+        });
+        db.close();
+
+        window.state.currentPage = 'profile';
+        window.render();
+    });
+
+    const offlineToggle = page.getByTestId('offline-work-toggle');
+    await expect(offlineToggle).toBeVisible();
+    await offlineToggle.click();
+    await page.locator('.modal-overlay .confirm-btn').click();
+    await expect(page.locator('.sync-history-page')).toBeVisible();
+
+    const reviewMetric = page.locator('.sync-history-summary__metric.needs-review');
+    await expect(reviewMetric.locator('.sync-history-summary__value')).toHaveText('1');
+    await expect(reviewMetric).toHaveClass(/is-active/);
+
+    const reviewEntry = page.locator('.sync-history-item.needs-review');
+    await expect(reviewEntry).toHaveCount(1);
+    await expect(reviewEntry).toContainText('Нужно проверить изменение');
+    await reviewEntry.click();
+    await expect(page.locator('.sync-history-details-modal')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Оставить данные сервера' })).toBeVisible();
+});
