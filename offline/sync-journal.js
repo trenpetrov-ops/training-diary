@@ -1,3 +1,5 @@
+import { isOfflineWorkEnabled } from './offline-work-policy.js';
+
 const DB_NAME = 'training-diary-sync-journal-v1';
 const STORE_NAME = 'events';
 const MAX_STORED_EVENTS = 300;
@@ -20,6 +22,7 @@ function wrapRequest(request) {
 }
 
 function openDb() {
+    if (!isOfflineWorkEnabled()) return Promise.resolve(null);
     if (!canUseIndexedDb()) return Promise.resolve(null);
     if (!dbPromise) {
         dbPromise = new Promise((resolve, reject) => {
@@ -170,6 +173,7 @@ async function writeEntry(entry = {}) {
 }
 
 export function upsertSyncJournalEntry(entry = {}) {
+    if (!isOfflineWorkEnabled()) return Promise.resolve(null);
     const task = writeChain
         .catch(() => {})
         .then(() => writeEntry(entry));
@@ -182,6 +186,7 @@ export function upsertSyncJournalEntry(entry = {}) {
 }
 
 export async function listSyncJournalEntries(options = {}) {
+    if (!isOfflineWorkEnabled()) return [];
     await writeChain.catch(() => {});
     const db = await openDb();
     if (!db) return [];

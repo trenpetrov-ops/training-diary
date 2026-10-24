@@ -57,3 +57,39 @@ test('normal page transitions leave no stale global scroll lock', async ({ page 
     expect(lockState.bodyOverflow).not.toBe('hidden');
     expect(lockState.htmlOverflow).not.toBe('hidden');
 });
+
+test('returning from background clears interrupted gesture scroll locks', async ({ page }) => {
+    await page.evaluate(() => {
+        const root = document.getElementById('root');
+        root?.classList.add('root-no-scroll', 'meal-calendar-root-locked');
+        document.documentElement.classList.add(
+            'meal-reorder-lock',
+            'supplement-column-drag-lock',
+            'report-photo-reorder-lock'
+        );
+        document.body.classList.add(
+            'meal-reorder-lock',
+            'supplement-column-drag-lock',
+            'report-photo-reorder-lock'
+        );
+        [
+            'meal-reorder-ghost',
+            'supplement-column-drag-chip',
+            'report-photo-reorder-ghost'
+        ].forEach((className) => {
+            const node = document.createElement('div');
+            node.className = className;
+            document.body.append(node);
+        });
+
+        window.dispatchEvent(new Event('pagehide'));
+        window.dispatchEvent(new Event('pageshow'));
+    });
+
+    await expect(page.locator('#root')).not.toHaveClass(/root-no-scroll|meal-calendar-root-locked/);
+    await expect(page.locator('html')).not.toHaveClass(/reorder-lock|drag-lock/);
+    await expect(page.locator('body')).not.toHaveClass(/reorder-lock|drag-lock/);
+    await expect(page.locator(
+        '.meal-reorder-ghost, .supplement-column-drag-chip, .report-photo-reorder-ghost'
+    )).toHaveCount(0);
+});

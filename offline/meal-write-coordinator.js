@@ -1,4 +1,5 @@
 const optimisticSnapshots = new Map();
+const OPTIMISTIC_SNAPSHOT_MAX_AGE_MS = 15 * 60_000;
 
 function clonePlainValue(value) {
     if (Array.isArray(value)) return value.map((item) => clonePlainValue(item));
@@ -53,6 +54,16 @@ export function resolveIncomingMealSnapshot(path, incomingSnapshot) {
         };
     }
 
+    if (Date.now() - Number(optimistic.updatedAt || 0) > OPTIMISTIC_SNAPSHOT_MAX_AGE_MS) {
+        optimisticSnapshots.delete(normalizedPath);
+        return {
+            data: incoming,
+            pending: false,
+            acknowledged: false,
+            expired: true
+        };
+    }
+
     if (optimistic.fingerprint === fingerprint(incoming)) {
         optimisticSnapshots.delete(normalizedPath);
         return {
@@ -69,6 +80,11 @@ export function resolveIncomingMealSnapshot(path, incomingSnapshot) {
     };
 }
 
-export function clearOptimisticMealSnapshot(path) {
-    optimisticSnapshots.delete(String(path || '').trim());
+export function clearOptimisticMealSnapshot(path, expectedSnapshot) {
+    const normalizedPath = String(path || '').trim();
+    if (expectedSnapshot !== undefined) {
+        const current = optimisticSnapshots.get(normalizedPath);
+        if (!current || current.fingerprint !== fingerprint(expectedSnapshot)) return false;
+    }
+    return optimisticSnapshots.delete(normalizedPath);
 }

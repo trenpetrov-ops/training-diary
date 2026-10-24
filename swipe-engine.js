@@ -7,6 +7,7 @@ import {
     resolveSwipePanAxis,
     suppressClickFollowingSwipeGesture
 } from './gestures.js';
+import { registerTransientGestureCleanup } from './ui/transient-gesture-registry.js';
 
 export const SWIPE_SPRING_MS = 340;
 export const SWIPE_SPRING_EASE = 'cubic-bezier(0.32, 0.72, 0, 1)';
@@ -123,6 +124,8 @@ export function attachSwipeRow({
     let axisLocked = null;
     let activePointerId = null;
     let swipeDirection = null;
+    let swipeStartState = 'closed';
+    let unregisterTransientGestureCleanup = () => {};
     const velocitySamples = [];
 
     function transitionSnap() {
@@ -234,6 +237,30 @@ export function attachSwipeRow({
         document.removeEventListener('touchmove', preventTouchScroll);
     }
 
+    function clearRegisteredTransientGestureCleanup() {
+        const unregister = unregisterTransientGestureCleanup;
+        unregisterTransientGestureCleanup = () => {};
+        unregister();
+    }
+
+    function cancelInterruptedSwipe() {
+        clearRegisteredTransientGestureCleanup();
+        disableTouchScrollLock();
+        isDragging = false;
+        hasMovedHorizontally = false;
+        axisLocked = null;
+        swipeDirection = null;
+        releasePointerCaptureSafe();
+
+        if (swipeStartState === 'right') {
+            openSwipe(item);
+        } else if (swipeStartState === 'left') {
+            openSwipeLeft(item);
+        } else {
+            closeSwipe(item);
+        }
+    }
+
     contentEl.addEventListener('pointerdown', (e) => {
         if (e.button != null && e.button !== 0) return;
         const isAllowedInteractiveSwipeStart = allowSwipeFromSelector
@@ -244,10 +271,12 @@ export function attachSwipeRow({
 
         // Clear a stale lock if the previous gesture ended abnormally.
         disableTouchScrollLock();
+        clearRegisteredTransientGestureCleanup();
 
         startedInEdge = false;
         const isOpen = item.classList.contains('open');
         const isOpenLeft = item.classList.contains('open-left');
+        swipeStartState = isOpen ? 'right' : isOpenLeft ? 'left' : 'closed';
 
         if (isOpen || isOpenLeft) {
             startedInEdge = true;
@@ -276,6 +305,7 @@ export function attachSwipeRow({
         swipeDirection = null;
 
         contentEl.style.transition = 'none';
+        unregisterTransientGestureCleanup = registerTransientGestureCleanup(cancelInterruptedSwipe);
     });
 
     contentEl.addEventListener(
@@ -295,6 +325,7 @@ export function attachSwipeRow({
                     axisLocked = 'y';
                     isDragging = false;
                     disableTouchScrollLock();
+                    clearRegisteredTransientGestureCleanup();
                     contentEl.style.transition = '';
                     return;
                 }
@@ -303,6 +334,7 @@ export function attachSwipeRow({
                     axisLocked = 'y';
                     isDragging = false;
                     disableTouchScrollLock();
+                    clearRegisteredTransientGestureCleanup();
                     contentEl.style.transition = '';
                     return;
                 }
@@ -318,6 +350,7 @@ export function attachSwipeRow({
                         axisLocked = 'y';
                         isDragging = false;
                         disableTouchScrollLock();
+                        clearRegisteredTransientGestureCleanup();
                         contentEl.style.transition = '';
                         return;
                     }
@@ -385,11 +418,12 @@ export function attachSwipeRow({
     );
 
     function endSwipe(e) {
-        disableTouchScrollLock();
-
         if (activePointerId != null && e.pointerId != null && e.pointerId !== activePointerId) {
             return;
         }
+
+        disableTouchScrollLock();
+        clearRegisteredTransientGestureCleanup();
 
         if (!isDragging && axisLocked !== 'x') return;
 

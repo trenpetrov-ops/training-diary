@@ -3,6 +3,8 @@ let showToast;
 let render;
 let openConfirmModal;
 let isOfflineModeActive;
+let getOfflineWorkSettings;
+let changeOfflineWorkEnabled;
 let createAppleHealthImportToken;
 let getAppleHealthImportSettings;
 let saveCabinetUserProfile;
@@ -24,6 +26,8 @@ export function configureProfilePage(api = {}) {
         render,
         openConfirmModal,
         isOfflineModeActive,
+        getOfflineWorkSettings,
+        changeOfflineWorkEnabled,
         createAppleHealthImportToken,
         getAppleHealthImportSettings,
         saveCabinetUserProfile,
@@ -425,6 +429,84 @@ export function renderProfilePage() {
         }
     };
     wrap.appendChild(refresh);
+
+    const offlineWorkSettings = typeof getOfflineWorkSettings === 'function'
+        ? getOfflineWorkSettings()
+        : { enabled: true, onlineOnly: false };
+    const offlineWorkEnabled = offlineWorkSettings.enabled !== false;
+    const offlineWorkCard = createElement('div', 'profile-offline-work-card');
+    const offlineWorkHead = createElement('div', 'profile-offline-work-head');
+    const offlineWorkCopy = createElement('div', 'profile-offline-work-copy');
+    const offlineWorkTitle = createElement('h3', 'profile-offline-work-title', 'Офлайн-работа');
+    const offlineWorkStatus = createElement(
+        'span',
+        `profile-offline-work-status ${offlineWorkEnabled ? 'is-enabled' : 'is-disabled'}`,
+        offlineWorkEnabled ? 'Включена' : 'Выключена'
+    );
+    const offlineWorkSwitch = createElement('button', 'profile-offline-work-switch');
+    offlineWorkSwitch.type = 'button';
+    offlineWorkSwitch.dataset.testid = 'offline-work-toggle';
+    offlineWorkSwitch.setAttribute('role', 'switch');
+    offlineWorkSwitch.setAttribute('aria-label', 'Офлайн-работа');
+    offlineWorkSwitch.setAttribute('aria-checked', offlineWorkEnabled ? 'true' : 'false');
+    offlineWorkSwitch.classList.toggle('is-enabled', offlineWorkEnabled);
+    offlineWorkSwitch.appendChild(createElement('span', 'profile-offline-work-switch-thumb'));
+    offlineWorkCopy.append(offlineWorkTitle, offlineWorkStatus);
+    offlineWorkHead.append(offlineWorkCopy, offlineWorkSwitch);
+
+    const offlineWorkText = createElement(
+        'p',
+        'profile-offline-work-text',
+        offlineWorkEnabled
+            ? 'Изменения сначала надёжно сохраняются на устройстве, а затем автоматически отправляются на сервер.'
+            : 'Данные загружаются и сохраняются только через интернет. Локальная очередь и кэш данных отключены.'
+    );
+    const offlineWorkHint = createElement(
+        'p',
+        'profile-offline-work-hint muted',
+        offlineWorkEnabled
+            ? 'При отключении приложение сначала проверит, что вся очередь уже выгружена.'
+            : 'Без интернета просмотр данных и сохранение изменений могут быть недоступны.'
+    );
+
+    const applyOfflineWorkMode = async () => {
+        if (isOffline) {
+            showToast('Для изменения режима нужен интернет.');
+            return;
+        }
+        offlineWorkSwitch.disabled = true;
+        offlineWorkCard.classList.add('is-saving');
+        try {
+            const result = await changeOfflineWorkEnabled(!offlineWorkEnabled);
+            showToast(result.enabled
+                ? 'Офлайн-работа включена'
+                : 'Офлайн-работа выключена');
+            if (result.reloadRequired) {
+                window.setTimeout(() => window.location.reload(), 180);
+            } else {
+                render();
+            }
+        } catch (error) {
+            console.error('[offline-work] mode change failed:', error);
+            showToast(error?.message || 'Не удалось изменить режим работы');
+            offlineWorkSwitch.disabled = false;
+            offlineWorkCard.classList.remove('is-saving');
+        }
+    };
+
+    offlineWorkSwitch.addEventListener('click', () => {
+        if (!offlineWorkEnabled) {
+            void applyOfflineWorkMode();
+            return;
+        }
+        openConfirmModal(
+            'Отключить офлайн-работу? Сначала приложение отправит все ожидающие изменения. Если в очереди есть ошибка или конфликт, режим не изменится.',
+            applyOfflineWorkMode
+        );
+    });
+
+    offlineWorkCard.append(offlineWorkHead, offlineWorkText, offlineWorkHint);
+    wrap.appendChild(offlineWorkCard);
 
     const appleHealthCard = createElement('div', 'profile-apple-health-card');
     const appleHealthTitle = createElement('h3', 'profile-apple-health-title', 'Apple Health / Apple Watch');

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     areMealSnapshotsEqual,
     clearOptimisticMealSnapshot,
@@ -10,6 +10,7 @@ describe('meal optimistic write coordinator', () => {
     const path = 'artifacts/app/users/u1/cycles/c1/meals/2026-09-02';
 
     beforeEach(() => {
+        vi.useRealTimers();
         clearOptimisticMealSnapshot(path);
     });
 
@@ -48,5 +49,32 @@ describe('meal optimistic write coordinator', () => {
             { meal1: [{ id: '1', grams: 100 }], mealNotes: { meal1: 'утро' } },
             { mealNotes: { meal1: 'утро' }, meal1: [{ grams: 100, id: '1' }] }
         )).toBe(true);
+    });
+
+    it('does not let a failed older write clear a newer optimistic snapshot', () => {
+        const older = { meal1: [{ id: 'rice', grams: 100 }] };
+        const newer = { meal1: [{ id: 'rice', grams: 150 }] };
+        rememberOptimisticMealSnapshot(path, older);
+        rememberOptimisticMealSnapshot(path, newer);
+
+        expect(clearOptimisticMealSnapshot(path, older)).toBe(false);
+        expect(resolveIncomingMealSnapshot(path, {})).toMatchObject({
+            data: newer,
+            pending: true
+        });
+    });
+
+    it('expires an orphan optimistic snapshot instead of masking the server forever', () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date('2026-10-24T10:00:00Z'));
+        rememberOptimisticMealSnapshot(path, { meal1: [{ id: 'local' }] });
+        vi.advanceTimersByTime(15 * 60_000 + 1);
+
+        const incoming = { meal1: [{ id: 'server' }] };
+        expect(resolveIncomingMealSnapshot(path, incoming)).toMatchObject({
+            data: incoming,
+            pending: false,
+            expired: true
+        });
     });
 });

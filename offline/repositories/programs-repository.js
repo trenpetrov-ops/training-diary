@@ -1,5 +1,18 @@
 import { doc } from '../firestore-ops.js';
-import { scheduleDurableFirestoreMutation } from '../durable-mutation-queue.js';
+import {
+    scheduleDurableFirestoreBatch,
+    scheduleDurableFirestoreMutation
+} from '../durable-mutation-queue.js';
+
+const notifiedProgramSaveErrors = new WeakSet();
+
+function notifyProgramSaveError(error, onError, errorMessage) {
+    if (error && typeof error === 'object') {
+        if (notifiedProgramSaveErrors.has(error)) return;
+        notifiedProgramSaveErrors.add(error);
+    }
+    onError?.(error, errorMessage);
+}
 
 export function cloneProgramExercisesSnapshot(exercises = []) {
     return JSON.parse(JSON.stringify(Array.isArray(exercises) ? exercises : []));
@@ -23,7 +36,7 @@ export function scheduleProgramExercisesSave(programsCollection, programId, exer
         delayMs,
         onError: (error) => {
             console.error('[program-exercises-save] failed:', error);
-            onError?.(error, errorMessage);
+            notifyProgramSaveError(error, onError, errorMessage);
         }
     });
 }
@@ -34,8 +47,8 @@ export function queueProgramExercisesSave(programsCollection, programId, exercis
 
     return scheduleProgramExercisesSave(programsCollection, programId, exercises, options).catch((error) => {
         console.error('[program-save] failed:', error);
-        onError?.(error, errorMessage);
-        return null;
+        notifyProgramSaveError(error, onError, errorMessage);
+        throw error;
     });
 }
 
@@ -66,6 +79,27 @@ export function updateProgramDocument(programsCollection, programId, patch) {
         data: { ...patch },
         onError: (error) => console.error('[program-update] failed:', error)
     });
+}
+
+export function updateProgramOrder(programsCollection, programIds = []) {
+    if (!programsCollection) return Promise.reject(new Error('programs_collection_missing'));
+    const orderedIds = Array.from(new Set(
+        (Array.isArray(programIds) ? programIds : [])
+            .map((id) => String(id || '').trim())
+            .filter(Boolean)
+    ));
+    if (!orderedIds.length) return Promise.resolve();
+
+    return scheduleDurableFirestoreBatch({
+        key: `program-order:${programsCollection.path}`,
+        firestore: programsCollection.firestore,
+        actions: orderedIds.map((programId, order) => ({
+            operation: 'update',
+            path: doc(programsCollection, programId).path,
+            data: { order }
+        })),
+        onError: (error) => console.error('[program-order] failed:', error)
+    }).then(() => undefined);
 }
 
 export function deleteProgram(programsCollection, programId) {

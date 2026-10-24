@@ -12,6 +12,7 @@ import {
     writeProgramExercisesDraft,
     writeAppShellSnapshot
 } from '../../offline/app-shell-cache.js';
+import { setOfflineWorkPreference } from '../../offline/offline-work-policy.js';
 
 function createStorage() {
     const values = new Map();
@@ -25,6 +26,16 @@ function createStorage() {
 describe('app shell cache', () => {
     beforeEach(() => {
         vi.useRealTimers();
+        setOfflineWorkPreference(true);
+    });
+
+    it('does not persist or expose snapshots in online-only mode', () => {
+        const storage = createStorage();
+        setOfflineWorkPreference(false);
+
+        expect(writeAppShellSnapshot('profile', 'user-1', '', { firstName: 'Иван' }, { storage }))
+            .toBe(false);
+        expect(readAppShellSnapshot('profile', 'user-1', '', { storage })).toBeNull();
     });
 
     it('keeps snapshots separated by user and screen scope', () => {

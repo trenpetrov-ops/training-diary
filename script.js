@@ -16,6 +16,7 @@ import {
     isTrainingReorderDomCurrent,
     TRAINING_REORDER_SAFETY_TIMEOUT_MS
 } from './ui/training-reorder-lifecycle.js';
+import { cancelTransientGestures } from './ui/transient-gesture-registry.js';
 import {
     attachSwipeRow,
     closeSwipeRowVisual,
@@ -204,6 +205,8 @@ function renderProfilePage() {
         render,
         openConfirmModal,
         isOfflineModeActive,
+        getOfflineWorkSettings,
+        changeOfflineWorkEnabled,
         createAppleHealthImportToken,
         getAppleHealthImportSettings,
         saveCabinetUserProfile,
@@ -345,6 +348,7 @@ import {
     getDocsFromCache,
     getDoc,
     getDocFromCache,
+    getDocFromServer,
     query,
     where,
     runTransaction,
@@ -362,7 +366,13 @@ import {
     uploadBytesResumable,
     getDownloadURL
 } from "firebase/storage";
-import { initNetworkMonitoring, getNetworkStatusSnapshot, subscribeNetworkStatus, isNetworkOffline } from './offline/network-status.js';
+import {
+    initNetworkMonitoring,
+    getNetworkStatusSnapshot,
+    refreshNetworkStatus,
+    subscribeNetworkStatus,
+    isNetworkOffline
+} from './offline/network-status.js';
 import {
     getProgramExercisesDraftSignature,
     isAppDataListenerContextCurrent,
@@ -376,6 +386,14 @@ import {
     writeProgramExercisesDraft,
     writeAppShellSnapshot
 } from './offline/app-shell-cache.js';
+import {
+    getOfflineWorkPolicySnapshot,
+    isOfflineWorkEnabled,
+    isOnlineOnlyWorkMode,
+    purgeOfflineAppDataStorage,
+    reconcileOfflineWorkPreference,
+    setOfflineWorkPreference
+} from './offline/offline-work-policy.js';
 import { getSyncStatusSnapshot, subscribeSyncStatus } from './offline/sync-status.js';
 import {
     cacheMediaBlobForUrl,
@@ -384,6 +402,7 @@ import {
     getCachedMediaObjectUrl,
     getCachedMediaObjectUrlSync,
     preloadMediaUrls as preloadOfflineMediaUrls,
+    purgeAllCachedMediaStorage,
     scheduleMediaCacheMaintenance,
     warmCachedMediaUrls as warmOfflineMediaUrls
 } from './offline/media-cache.js';
@@ -416,7 +435,8 @@ import {
     createProgram,
     deleteProgram,
     queueProgramExercisesSave as queueProgramExercisesSaveViaRepository,
-    updateProgramDocument
+    updateProgramDocument,
+    updateProgramOrder
 } from './offline/repositories/programs-repository.js';
 import { createClient, deleteClient, updateClient } from './offline/repositories/clients-repository.js';
 import { createCycle, deleteCycle, updateCycle } from './offline/repositories/cycles-repository.js';
@@ -879,13 +899,27 @@ if (!firebaseConfig || Object.keys(firebaseConfig).length === 0) {
 setStartupLoadingStatus('Инициализируем Firebase...');
 markStartup('firebase-init-start');
 const app = initializeApp(firebaseConfig);
+const offlineStoragePreparationPromise = isOnlineOnlyWorkMode()
+    ? Promise.all([
+        purgeOfflineAppDataStorage(),
+        purgeAllCachedMediaStorage()
+    ]).catch((error) => {
+        console.warn('[offline-policy] app cache cleanup failed:', error);
+        return null;
+    })
+    : Promise.resolve(null);
 
 const db = (() => {
-    const firestoreOptions = TD_E2E_MODE
+    const useMemoryCache = TD_E2E_MODE || isOnlineOnlyWorkMode();
+    const firestoreOptions = useMemoryCache
         ? {
             localCache: memoryLocalCache(),
-            // WebKit can leave emulator streaming Listen requests pending indefinitely.
-            experimentalForceLongPolling: true
+            ...(TD_E2E_MODE
+                ? {
+                    // WebKit can leave emulator streaming Listen requests pending indefinitely.
+                    experimentalForceLongPolling: true
+                }
+                : {})
         }
         : {
             localCache: persistentLocalCache({
@@ -909,9 +943,20 @@ const tdE2eEmulatorHost = TD_E2E_MODE
 if (TD_E2E_MODE) {
     connectFirestoreEmulator(db, tdE2eEmulatorHost, 8080);
 }
-let firestoreNetworkGatePromise = disableNetwork(db).catch((error) => {
-    console.warn('[session] initial Firestore network pause failed:', error);
-});
+let firestoreNetworkGatePromise = offlineStoragePreparationPromise
+    .then(async () => {
+        if (isOnlineOnlyWorkMode()) {
+            await clearIndexedDbPersistence(db).catch((error) => {
+                if (String(error?.code || '') !== 'failed-precondition') {
+                    console.warn('[offline-policy] Firestore cache cleanup failed:', error);
+                }
+            });
+        }
+        return disableNetwork(db);
+    })
+    .catch((error) => {
+        console.warn('[session] initial Firestore network pause failed:', error);
+    });
 let firestoreNetworkEnabledForSession = false;
 
 async function pauseFirestoreNetworkForSessionCheck() {
@@ -1022,6 +1067,8 @@ let exclusiveSessionWriteLockState = null;
 let exclusiveSessionReadOnlyOverlay = null;
 let pendingExclusiveSessionLoginAttempt = null;
 let exclusiveSessionTakeoverConfirmedUid = '';
+let appBackgroundedAt = 0;
+let foregroundRecoveryPromise = null;
 let pendingMediaUploadFlushPromise = null;
 let pendingMediaRetryWakeTimer = 0;
 let activeDirectMediaUploads = 0;
@@ -1148,6 +1195,7 @@ let state = {
 window.state = state;
 
 const pendingProgramExercisesByPath = new Map();
+const confirmedProgramExercisesByPath = new Map();
 const restoredProgramExerciseDraftSaves = new Set();
 
 function getProgramExercisesSignature(exercises) {
@@ -1232,6 +1280,19 @@ function confirmProgramExercisesDrafts(snapshot, programsCollection) {
     });
 }
 
+function rememberConfirmedProgramExercises(snapshot, programsCollection) {
+    if (!snapshot || snapshot.metadata?.fromCache === true || !programsCollection?.path) return;
+    snapshot.docs.forEach((programSnapshot) => {
+        if (programSnapshot.metadata?.hasPendingWrites === true) return;
+        const documentPath = getProgramExercisesDocumentPath(programsCollection, programSnapshot.id);
+        if (!documentPath) return;
+        confirmedProgramExercisesByPath.set(
+            documentPath,
+            cloneProgramExercisesSnapshot(programSnapshot.data()?.exercises)
+        );
+    });
+}
+
 function clearProgramExercisesDraft(programsCollection, programId) {
     const documentPath = getProgramExercisesDocumentPath(programsCollection, programId);
     const pendingKey = getProgramExercisesPendingKey(programsCollection, programId);
@@ -1304,6 +1365,63 @@ function reconcileProgramStateObjects(currentPrograms, nextPrograms) {
     });
 }
 
+async function restoreConfirmedProgramExercises(programsCollection, programId, failedExercises) {
+    if (!programsCollection?.path || !programId) return false;
+    const activeProgramsCollection = getUserProgramsCollection();
+    if (activeProgramsCollection?.path !== programsCollection.path) return false;
+
+    const documentPath = getProgramExercisesDocumentPath(programsCollection, programId);
+    let confirmedExercises = confirmedProgramExercisesByPath.get(documentPath) || null;
+    if (!confirmedExercises) {
+        try {
+            const snapshot = await getDocFromServer(doc(programsCollection, programId));
+            if (snapshot.exists()) {
+                confirmedExercises = cloneProgramExercisesSnapshot(snapshot.data()?.exercises);
+                confirmedProgramExercisesByPath.set(documentPath, confirmedExercises);
+            }
+        } catch (error) {
+            console.warn('[program-save] server rollback snapshot unavailable:', error);
+        }
+    }
+
+    let rollbackExercises = confirmedExercises;
+    if (isOfflineWorkEnabled()) {
+        try {
+            const projected = await projectPendingDurableDocumentSnapshot(
+                documentPath,
+                confirmedExercises ? { exercises: confirmedExercises } : null,
+                {
+                    ownerUid: getCurrentAuthUid(),
+                    exists: Boolean(confirmedExercises)
+                }
+            );
+            if (projected.exists && Array.isArray(projected.data?.exercises)) {
+                rollbackExercises = projected.data.exercises;
+            }
+        } catch (error) {
+            console.warn('[program-save] pending rollback projection unavailable:', error);
+        }
+    }
+    if (!rollbackExercises) return false;
+
+    const currentProgram = state.programs.find((program) => program.id === programId);
+    if (!currentProgram) return false;
+    if (
+        failedExercises
+        && getProgramExercisesSignature(currentProgram.exercises)
+            !== getProgramExercisesSignature(failedExercises)
+    ) {
+        return false;
+    }
+
+    currentProgram.exercises = cloneProgramExercisesSnapshot(rollbackExercises);
+    clearProgramExercisesDraft(programsCollection, programId);
+    if (['programsInCycle', 'programDetails', 'journal', 'reports'].includes(state.currentPage)) {
+        render();
+    }
+    return true;
+}
+
 function queueProgramExercisesSave(programId, exercises, options = {}) {
     const snapshot = cloneProgramExercisesSnapshot(exercises);
     const programsCollection = getUserProgramsCollection();
@@ -1311,29 +1429,47 @@ function queueProgramExercisesSave(programId, exercises, options = {}) {
     const pendingKey = getProgramExercisesPendingKey(programsCollection, programId);
     const context = getCurrentProgramDraftSessionContext();
     const signature = getProgramExercisesSignature(snapshot);
-    pendingProgramExercisesByPath.set(pendingKey, {
-        documentPath,
-        exercises: snapshot,
-        signature
-    });
-    if (context.ownerUid && documentPath) {
-        const persisted = writeProgramExercisesDraft(
-            context.ownerUid,
+    if (isOfflineWorkEnabled()) {
+        pendingProgramExercisesByPath.set(pendingKey, {
             documentPath,
-            snapshot,
-            context
-        );
-        if (!persisted) {
-            console.warn('[program-exercises-draft] local snapshot could not be persisted:', documentPath);
+            exercises: snapshot,
+            signature
+        });
+        if (context.ownerUid && documentPath) {
+            const persisted = writeProgramExercisesDraft(
+                context.ownerUid,
+                documentPath,
+                snapshot,
+                context
+            );
+            if (!persisted) {
+                console.warn('[program-exercises-draft] local snapshot could not be persisted:', documentPath);
+            }
         }
+        persistProgramsShellCache(state.programs, programsCollection);
     }
-    persistProgramsShellCache(state.programs, programsCollection);
 
     return queueProgramExercisesSaveViaRepository(programsCollection, programId, snapshot, {
         ...options,
-        onError: (_error, errorMessage) => {
-            showToast(errorMessage);
+        onError: (error, errorMessage) => {
+            if (isOnlineOnlyWorkMode()) {
+                clearProgramExercisesDraft(programsCollection, programId);
+            }
+            options.onError?.(error, errorMessage);
+            showToast(
+                isOnlineOnlyWorkMode()
+                    ? (error?.message || 'Не удалось сохранить тренировку. Проверьте интернет.')
+                    : errorMessage
+            );
         }
+    }).then((result) => {
+        if (isOnlineOnlyWorkMode() && documentPath) {
+            confirmedProgramExercisesByPath.set(documentPath, cloneProgramExercisesSnapshot(snapshot));
+        }
+        return result;
+    }).catch(async (error) => {
+        await restoreConfirmedProgramExercises(programsCollection, programId, snapshot);
+        throw error;
     });
 }
 
@@ -1347,6 +1483,124 @@ export function getAppSyncStatus() {
 
 export function isOfflineModeActive() {
     return getAppNetworkStatus().online === false;
+}
+
+export function getOfflineWorkSettings() {
+    const policy = getOfflineWorkPolicySnapshot();
+    return {
+        enabled: policy.enabled !== false,
+        onlineOnly: policy.enabled === false,
+        ownerUid: policy.ownerUid || ''
+    };
+}
+
+function waitForOperationWithTimeout(operation, timeoutMs, errorMessage) {
+    let timeoutId = 0;
+    const timeout = new Promise((_, reject) => {
+        timeoutId = window.setTimeout(() => {
+            const error = new Error(errorMessage);
+            error.code = 'offline-work/flush-timeout';
+            reject(error);
+        }, Math.max(1_000, Number(timeoutMs) || 15_000));
+    });
+    return Promise.race([operation, timeout]).finally(() => {
+        if (timeoutId) window.clearTimeout(timeoutId);
+    });
+}
+
+async function waitForDirectMediaUploads(timeoutMs = 20_000) {
+    const startedAt = Date.now();
+    while (activeDirectMediaUploads > 0) {
+        if (Date.now() - startedAt >= timeoutMs) {
+            throw new Error('Дождитесь завершения загрузки фото и повторите отключение офлайн-работы.');
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 120));
+    }
+}
+
+async function flushOfflineWorkBeforeDisable(ownerUid) {
+    if (isOfflineModeActive()) {
+        throw new Error('Для отключения офлайн-работы нужен интернет.');
+    }
+    if (!isSessionWriteSyncAllowed(ownerUid)) {
+        throw new Error('Дождитесь проверки сессии и повторите попытку.');
+    }
+
+    await resumeFirestoreNetworkForVerifiedSession(ownerUid);
+    const firstDataFlush = await flushDurableFirestoreMutations({
+        firestore: db,
+        ownerUid,
+        timeoutMs: 15_000
+    });
+    if (firstDataFlush.timedOut || Number(firstDataFlush.failed || 0) > 0) {
+        throw new Error('Не все изменения удалось отправить. Проверьте раздел «Синхронизация».');
+    }
+
+    const mediaFlush = await waitForOperationWithTimeout(
+        flushPendingMediaUploadQueue({ force: true }),
+        30_000,
+        'Не удалось дождаться загрузки фото. Повторите попытку позже.'
+    );
+    if (mediaFlush?.ok === false && mediaFlush?.skipped !== 'missing-user') {
+        throw new Error('Не все фото удалось отправить. Проверьте раздел «Синхронизация».');
+    }
+
+    await waitForDirectMediaUploads();
+    const finalDataFlush = await flushDurableFirestoreMutations({
+        firestore: db,
+        ownerUid,
+        timeoutMs: 15_000
+    });
+    if (finalDataFlush.timedOut || Number(finalDataFlush.failed || 0) > 0) {
+        throw new Error('Не все изменения удалось отправить. Проверьте раздел «Синхронизация».');
+    }
+
+    await waitForOperationWithTimeout(
+        waitForPendingWrites(db),
+        20_000,
+        'Сервер ещё принимает изменения. Повторите попытку через несколько секунд.'
+    );
+
+    const [pendingData, pendingMedia] = await Promise.all([
+        listPendingDurableFirestoreMutations({ ownerUid }),
+        listPendingMediaUploads({ ownerUid })
+    ]);
+    if (pendingData.length > 0 || pendingMedia.length > 0) {
+        throw new Error('В синхронизации остались изменения, требующие внимания. Сначала разберите их.');
+    }
+}
+
+export async function changeOfflineWorkEnabled(enabled) {
+    const nextEnabled = enabled !== false;
+    const ownerUid = String(getCurrentAuthUid() || '').trim();
+    if (!ownerUid) throw new Error('Не авторизован');
+    if (nextEnabled === isOfflineWorkEnabled()) {
+        return { enabled: nextEnabled, reloadRequired: false };
+    }
+    if (isOfflineModeActive()) {
+        throw new Error('Для изменения режима нужен интернет.');
+    }
+    if (!isSessionWriteSyncAllowed(ownerUid)) {
+        throw new Error('Дождитесь проверки сессии и повторите попытку.');
+    }
+
+    if (!nextEnabled) {
+        await flushOfflineWorkBeforeDisable(ownerUid);
+    }
+
+    const profileRef = getUserAccountSettingsRef(ownerUid);
+    await setDoc(profileRef, {
+        offlineWorkEnabled: nextEnabled,
+        offlineWorkModeUpdatedAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+    }, { merge: true });
+
+    state.userProfile = {
+        ...(state.userProfile || {}),
+        offlineWorkEnabled: nextEnabled
+    };
+    setOfflineWorkPreference(nextEnabled, { ownerUid });
+    return { enabled: nextEnabled, reloadRequired: true };
 }
 
 export function isOfflineMediaUploadUnsupportedError(error) {
@@ -1482,6 +1736,27 @@ async function installCapacitorAppleHealthReturnListener() {
         }
     } catch (error) {
         console.warn('[AppleHealth] Failed to read launch URL.', error);
+    }
+}
+
+async function installCapacitorAppLifecycleListener() {
+    if (!isCapacitorNativePlatform()) return;
+
+    const appPlugin = window.Capacitor?.Plugins?.App;
+    if (typeof appPlugin?.addListener !== 'function') return;
+
+    try {
+        await appPlugin.addListener('appStateChange', ({ isActive } = {}) => {
+            if (isActive === false) {
+                handleAppBackgrounded('native');
+                return;
+            }
+            if (isActive === true) {
+                void recoverAppAfterForeground('native');
+            }
+        });
+    } catch (error) {
+        console.warn('[lifecycle] Failed to subscribe to native app state.', error);
     }
 }
 
@@ -3718,6 +3993,7 @@ async function ensureExclusiveSessionValidation(user = auth.currentUser, options
             adoptLegacy: options.adoptLegacy === true,
             retryNow: [
                 'reconnect',
+                'foreground',
                 'firestore-network-retry',
                 'validation-retry',
                 'validation-error-retry'
@@ -5281,6 +5557,7 @@ export async function createUserProfileAndAssignCode(uid, profileFields, mergeBa
                     lastName: profileFields.lastName || '',
                     patronymic: profileFields.patronymic || '',
                     birthDate: profileFields.birthDate || '',
+                    offlineWorkEnabled: isOfflineWorkEnabled(),
                     publicCode: code,
                     createdAt: base.createdAt || serverTimestamp(),
                     updatedAt: serverTimestamp()
@@ -5295,6 +5572,17 @@ export async function createUserProfileAndAssignCode(uid, profileFields, mergeBa
     throw new Error('Не удалось создать уникальный номер. Попробуйте позже.');
 }
 
+let offlineWorkPolicyReloadScheduled = false;
+
+function reconcileOfflineWorkPolicyFromServerProfile(profile, ownerUid) {
+    const result = reconcileOfflineWorkPreference(profile, ownerUid);
+    if (!result.changed || offlineWorkPolicyReloadScheduled) return result;
+
+    offlineWorkPolicyReloadScheduled = true;
+    window.setTimeout(() => window.location.reload(), 0);
+    return result;
+}
+
 export async function refreshUserProfileFromServer() {
     if (!userId) {
         state.userProfile = null;
@@ -5302,7 +5590,7 @@ export async function refreshUserProfileFromServer() {
     }
     const profileUid = userId;
     const ref = getUserAccountSettingsRef(profileUid);
-    const snap = await getDoc(ref);
+    const snap = await getDocFromServer(ref);
     if (userId !== profileUid || auth.currentUser?.uid !== profileUid) {
         return state.userProfile || null;
     }
@@ -5318,9 +5606,13 @@ export async function refreshUserProfileFromServer() {
         state.userProfile = projected.pendingCount > 0 && state.userProfile
             ? { ...state.userProfile, ...(projected.data || {}) }
             : projected.data;
+        if (projected.pendingCount === 0) {
+            reconcileOfflineWorkPolicyFromServerProfile(state.userProfile, profileUid);
+        }
         writeAppShellSnapshot('profile', profileUid, 'account', state.userProfile);
     } else if (snap.metadata?.fromCache !== true) {
         state.userProfile = null;
+        reconcileOfflineWorkPolicyFromServerProfile(null, profileUid);
         writeAppShellSnapshot('profile', profileUid, 'account', null);
     }
     return state.userProfile;
@@ -5710,18 +6002,21 @@ function openClientMenuModal(client) {
     deleteBtn.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><title>Trash3-fill SVG Icon</title><path fill="currentColor" d="M11 1.5v1h3.5a.5.5 0 0 1 0 1h-.538l-.853 10.66A2 2 0 0 1 11.115 16h-6.23a2 2 0 0 1-1.994-1.84L2.038 3.5H1.5a.5.5 0 0 1 0-1H5v-1A1.5 1.5 0 0 1 6.5 0h3A1.5 1.5 0 0 1 11 1.5m-5 0v1h4v-1a.5.5 0 0 0-.5-.5h-3a.5.5 0 0 0-.5.5M4.5 5.029l.5 8.5a.5.5 0 1 0 .998-.06l-.5-8.5a.5.5 0 1 0-.998.06m6.53-.528a.5.5 0 0 0-.528.47l-.5 8.5a.5.5 0 0 0 .998.058l.5-8.5a.5.5 0 0 0-.47-.528M8 4.5a.5.5 0 0 0-.5.5v8.5a.5.5 0 0 0 1 0V5a.5.5 0 0 0-.5-.5"></path></svg>';
     deleteBtn.addEventListener('click', async () => {
         document.body.removeChild(modal);
-        openConfirmModal("Удалить этого клиента?", () => {
-            void deleteClient(getClientsCollection(), client.id).catch((error) => {
-                console.error('[client-delete] queue failed:', error);
-            });
-            state.clients = (Array.isArray(state.clients) ? state.clients : [])
-                .filter((item) => item.id !== client.id);
-            persistClientsShellCache(state.clients);
-            if (state.selectedClientId === client.id) {
-                resetClientScopedState();
-                setupDynamicListeners();
+        openConfirmModal("Удалить этого клиента?", async () => {
+            try {
+                await deleteClient(getClientsCollection(), client.id);
+                state.clients = (Array.isArray(state.clients) ? state.clients : [])
+                    .filter((item) => item.id !== client.id);
+                persistClientsShellCache(state.clients);
+                if (state.selectedClientId === client.id) {
+                    resetClientScopedState();
+                    setupDynamicListeners();
+                }
+                render();
+            } catch (error) {
+                console.error('[client-delete] failed:', error);
+                showToast('Не удалось удалить клиента');
             }
-            render();
         });
     });
 
@@ -5765,9 +6060,7 @@ function openEditClientModal(client) {
             return;
         }
         try {
-            void updateClient(getClientsCollection(), client.id, { name: newName }).catch((error) => {
-                console.error('[client-update] queue failed:', error);
-            });
+            await updateClient(getClientsCollection(), client.id, { name: newName });
             client.name = newName;
             state.clients = (Array.isArray(state.clients) ? state.clients : [])
                 .map((item) => item.id === client.id ? { ...item, name: newName } : item);
@@ -6077,37 +6370,40 @@ function openCycleMenuModal(cycle) {
     deleteBtn.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><title>Trash-24 SVG Icon</title><path fill="currentColor" d="M16 1.75V3h5.25a.75.75 0 0 1 0 1.5H2.75a.75.75 0 0 1 0-1.5H8V1.75C8 .784 8.784 0 9.75 0h4.5C15.216 0 16 .784 16 1.75m-6.5 0V3h5V1.75a.25.25 0 0 0-.25-.25h-4.5a.25.25 0 0 0-.25.25M4.997 6.178a.75.75 0 1 0-1.493.144L4.916 20.92a1.75 1.75 0 0 0 1.742 1.58h10.684a1.75 1.75 0 0 0 1.742-1.581l1.413-14.597a.75.75 0 0 0-1.494-.144l-1.412 14.596a.25.25 0 0 1-.249.226H6.658a.25.25 0 0 1-.249-.226z"></path><path fill="currentColor" d="M9.206 7.501a.75.75 0 0 1 .793.705l.5 8.5A.75.75 0 1 1 9 16.794l-.5-8.5a.75.75 0 0 1 .705-.793Zm6.293.793A.75.75 0 1 0 14 8.206l-.5 8.5a.75.75 0 0 0 1.498.088l.5-8.5Z"></path></svg>';
     deleteBtn.addEventListener('click', () => {
         document.body.removeChild(modal);
-        openConfirmModal("Удалить этот цикл?", () => {
-            const cycleDocPath = getCycleDocRefForCycleId(cycle.id)?.path || '';
-            void deleteCycle(getUserCyclesCollection(), cycle.id).catch((error) => {
-                console.error('[cycle-delete] queue failed:', error);
-            });
-            if (cycleDocPath) {
-                void removePendingMediaTargetsForDocumentPath(cycleDocPath, {
-                    ownerUid: getCurrentAuthUid(),
-                    prefix: true
-                });
-            }
-            state.cycles = (Array.isArray(state.cycles) ? state.cycles : [])
-                .filter((item) => item.id !== cycle.id);
-            persistCyclesShellCache(state.cycles);
-            void clearMealCycleIndexedCache(cycle.id);
-
-            if (state.selectedCycleId === cycle.id) {
-                persistLastSelectedCycleId('');
-                resetCycleScopedState();
-                state.selectedJournalCategory = '';
-                state.selectedJournalProgram = '';
-                state.selectedJournalRecord = null;
-                const cycleRequiredPages = ['programsInCycle', 'programDetails', 'meal', 'reports', 'supplements', 'cycleReport', 'mealsReport'];
-                if (cycleRequiredPages.includes(state.currentPage)) {
-                    state.currentPage = 'programs';
-                    state.lastProgramsPage = 'programs';
+        openConfirmModal("Удалить этот цикл?", async () => {
+            try {
+                const cycleDocPath = getCycleDocRefForCycleId(cycle.id)?.path || '';
+                await deleteCycle(getUserCyclesCollection(), cycle.id);
+                if (cycleDocPath) {
+                    void removePendingMediaTargetsForDocumentPath(cycleDocPath, {
+                        ownerUid: getCurrentAuthUid(),
+                        prefix: true
+                    });
                 }
-                setupDynamicListeners();
-            }
+                state.cycles = (Array.isArray(state.cycles) ? state.cycles : [])
+                    .filter((item) => item.id !== cycle.id);
+                persistCyclesShellCache(state.cycles);
+                void clearMealCycleIndexedCache(cycle.id);
 
-            render();
+                if (state.selectedCycleId === cycle.id) {
+                    persistLastSelectedCycleId('');
+                    resetCycleScopedState();
+                    state.selectedJournalCategory = '';
+                    state.selectedJournalProgram = '';
+                    state.selectedJournalRecord = null;
+                    const cycleRequiredPages = ['programsInCycle', 'programDetails', 'meal', 'reports', 'supplements', 'cycleReport', 'mealsReport'];
+                    if (cycleRequiredPages.includes(state.currentPage)) {
+                        state.currentPage = 'programs';
+                        state.lastProgramsPage = 'programs';
+                    }
+                    setupDynamicListeners();
+                }
+
+                render();
+            } catch (error) {
+                console.error('[cycle-delete] failed:', error);
+                showToast('Не удалось удалить цикл');
+            }
         });
     });
 
@@ -6160,9 +6456,7 @@ function openEditCycleModal(cycle) {
             return;
         }
         try {
-            void updateCycle(getUserCyclesCollection(), cycle.id, { name: newName }).catch((error) => {
-                console.error('[cycle-update] queue failed:', error);
-            });
+            await updateCycle(getUserCyclesCollection(), cycle.id, { name: newName });
             const previousName = cycle.name;
             cycle.name = newName;
             state.cycles = (Array.isArray(state.cycles) ? state.cycles : [])
@@ -6438,7 +6732,13 @@ function openProgramMenuModal(program) {
         document.body.removeChild(modal);
         openConfirmModal("Удалить эту программу?", async () => {
             const programsCollection = getUserProgramsCollection();
-            deleteProgram(programsCollection, program.id);
+            try {
+                await deleteProgram(programsCollection, program.id);
+            } catch (error) {
+                console.error('[program-delete] failed:', error);
+                showToast('Не удалось удалить программу');
+                return;
+            }
             if (programsCollection?.path) {
                 void removePendingMediaTargetsForDocumentPath(
                     `${programsCollection.path}/${program.id}`,
@@ -6504,7 +6804,7 @@ function openEditProgramModal(program) {
             return;
         }
         try {
-            updateProgramDocument(getUserProgramsCollection(), program.id, { name: newName });
+            await updateProgramDocument(getUserProgramsCollection(), program.id, { name: newName });
             program.name = newName;
             state.programs = (Array.isArray(state.programs) ? state.programs : [])
                 .map((item) => item.id === program.id ? { ...item, name: newName } : item);
@@ -7028,10 +7328,10 @@ function openEditSetModal(programId, exerciseId, setIndex, currentSet) {
         ex.sets.splice(s0, s1 - s0 + 1, ...newSets);
 
         try {
-            queueProgramExercisesSave(fresh.id, fresh.exercises, {
+            void queueProgramExercisesSave(fresh.id, fresh.exercises, {
                 delayMs: 280,
                 errorMessage: 'Не удалось сохранить подходы'
-            });
+            }).catch(() => {});
             refreshProgramDetailsExerciseSets(fresh.id, exerciseId);
         } catch (err) {
             console.error(err);
@@ -8215,6 +8515,13 @@ export async function uploadUserMediaFileOrQueueWithProgress(file, folder = 'upl
 
     const preparedFile = await prepareUserMediaFileForUpload(file);
 
+    if (isOnlineOnlyWorkMode() && (isOfflineModeActive() || !isSessionWriteSyncAllowed(uid))) {
+        throw new Error(
+            isOfflineModeActive()
+                ? 'Нет интернета. В онлайн-режиме файл не был сохранён.'
+                : 'Сессия ещё не подтверждена. Файл не был сохранён.'
+        );
+    }
     if (isOfflineModeActive() || !isSessionWriteSyncAllowed(uid)) {
         return queueOfflineUserMediaFile(file, preparedFile, folder, onProgress);
     }
@@ -8250,6 +8557,9 @@ export async function uploadUserMediaFileOrQueueWithProgress(file, folder = 'upl
             sessionVersion: uploadSessionContext.sessionVersion
         });
         if (!completionDisposition.allowed) {
+            if (isOnlineOnlyWorkMode()) {
+                throw new Error('Сессия изменилась во время загрузки. Файл не был прикреплён.');
+            }
             const pendingUrl = await queueOfflineUserMediaFile(
                 file,
                 preparedFile,
@@ -8285,6 +8595,9 @@ export async function uploadUserMediaFileOrQueueWithProgress(file, folder = 'upl
             sessionVersion: uploadSessionContext.sessionVersion
         });
         if (!failureDisposition.allowed) {
+            if (isOnlineOnlyWorkMode()) {
+                throw error;
+            }
             const pendingUrl = await queueOfflineUserMediaFile(
                 file,
                 preparedFile,
@@ -8307,6 +8620,15 @@ export async function uploadUserMediaFileOrQueueWithProgress(file, folder = 'upl
             return pendingUrl;
         }
         if (isRecoverableOfflineUploadError(error)) {
+            if (isOnlineOnlyWorkMode()) {
+                void upsertSyncJournalEntry({
+                    ...journalBase,
+                    status: 'error',
+                    attempts: 1,
+                    error: String(error?.message || error || 'media_upload_failed').trim()
+                });
+                throw error;
+            }
             void upsertSyncJournalEntry({
                 ...journalBase,
                 status: 'queued',
@@ -9995,9 +10317,13 @@ async function finishSetReorder(saveChanges = true) {
   active.exercise.sets = nextGroups.flatMap((group) => JSON.parse(JSON.stringify(group.sets)));
 
   try {
-    queueProgramExercisesSave(active.selectedProgram.id, active.selectedProgram.exercises, {
+    void queueProgramExercisesSave(active.selectedProgram.id, active.selectedProgram.exercises, {
       delayMs: 240,
       errorMessage: 'Не удалось сохранить порядок подходов'
+    }).catch((error) => {
+      console.error('Не удалось сохранить порядок подходов:', error);
+      active.exercise.sets = JSON.parse(JSON.stringify(active.originalSets));
+      refreshProgramDetailsExerciseSets(active.selectedProgram.id, active.exercise.id);
     });
     refreshProgramDetailsExerciseSets(active.selectedProgram.id, active.exercise.id);
   } catch (error) {
@@ -10586,15 +10912,12 @@ async function finishProgramReorder(saveChanges = true) {
     persistProgramsShellCache(state.programs);
 
     try {
-        // UI уже перестроен локально; порядок в Firestore сохраняем фоном, без ожидания сети.
-        orderedIds.forEach((id, idx) => {
-            void updateProgramDocument(getUserProgramsCollection(), id, { order: idx }).catch((error) => {
-                console.error('Не удалось сохранить порядок программы:', error);
-            });
-        });
+        await updateProgramOrder(getUserProgramsCollection(), orderedIds);
         render();
     } catch (error) {
-        console.error('Не удалось поставить порядок программ в очередь:', error);
+        console.error('Не удалось сохранить порядок программ:', error);
+        state.programs = Array.isArray(active.programs) ? active.programs : [];
+        persistProgramsShellCache(state.programs);
         showToast('Не удалось сохранить порядок');
         render();
     } finally {
@@ -10918,8 +11241,10 @@ function attachSwipeActions(swipeRoot, selectedProgram, exercise) {
       const progRef = doc(getUserProgramsCollection(), selectedProgram.id);
       const filtered = selectedProgram.exercises.filter(ex => ex.id !== exercise.id);
       selectedProgram.exercises = filtered;
-      queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, { errorMessage: 'Не удалось удалить упражнение' });
-      render();
+      try {
+        await queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, { errorMessage: 'Не удалось удалить упражнение' });
+        render();
+      } catch (_) {}
     });
   });
 
@@ -11083,9 +11408,13 @@ async function finishExerciseReorder(saveChanges = true) {
     .filter(Boolean);
 
   try {
-    queueProgramExercisesSave(active.selectedProgram.id, active.selectedProgram.exercises, {
+    void queueProgramExercisesSave(active.selectedProgram.id, active.selectedProgram.exercises, {
       delayMs: 240,
       errorMessage: 'Не удалось сохранить порядок упражнений'
+    }).catch((error) => {
+      console.error('Не удалось сохранить порядок упражнений:', error);
+      active.selectedProgram.exercises = active.originalExercises;
+      render();
     });
     render();
   } catch (error) {
@@ -11525,10 +11854,10 @@ function cloneExercisesWithoutSetDoneFlags(exercises = []) {
 
 function queueProgramSetDoneStateSave(programId, exercises) {
     if (!programId || !Array.isArray(exercises)) return;
-    queueProgramExercisesSave(programId, exercises, {
+    void queueProgramExercisesSave(programId, exercises, {
         delayMs: 0,
         errorMessage: 'Не удалось сохранить отметку подхода'
-    });
+    }).catch(() => {});
 }
 
 function createSetRowArrow() {
@@ -11584,9 +11913,9 @@ function attachSetSwipeDelete({ setRow, selectedProgram, exercise, groupStart, g
                 currentProgram.exercises = currentProgram.exercises.filter((item) => item.id !== exercise.id);
             }
 
-            queueProgramExercisesSave(currentProgram.id, currentProgram.exercises, {
+            void queueProgramExercisesSave(currentProgram.id, currentProgram.exercises, {
                 errorMessage: 'Не удалось сохранить изменения тренировки'
-            });
+            }).catch(() => {});
             if (currentExercise.sets.length === 0) {
                 render();
             } else {
@@ -12100,9 +12429,13 @@ exerciseHeader.addEventListener('click', (event) => {
                 attachMediaLongPressDelete(photoBtn, async () => {
                     delete exercise.photo;
                     delete exercise.photoUrl;
-                    queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, {
-                        errorMessage: 'Не удалось сохранить удаление фото упражнения'
-                    });
+                    try {
+                        await queueProgramExercisesSave(selectedProgram.id, selectedProgram.exercises, {
+                            errorMessage: 'Не удалось сохранить удаление фото упражнения'
+                        });
+                    } catch (_) {
+                        return;
+                    }
                     await releaseTrainingMediaReference(exercisePhoto.url, {
                         target: {
                             type: 'program-exercise-photo',
@@ -12350,9 +12683,9 @@ exerciseHeader.addEventListener('click', (event) => {
                 };
                 const queueAndRefresh = (context) => {
                     if (!context) return;
-                    queueProgramExercisesSave(context.currentProgram.id, context.currentProgram.exercises, {
+                    void queueProgramExercisesSave(context.currentProgram.id, context.currentProgram.exercises, {
                         errorMessage: 'Не удалось сохранить изменения тренировки'
-                    });
+                    }).catch(() => {});
                     refreshProgramDetailsExerciseSets(context.currentProgram.id, context.currentExercise.id);
                 };
                 const initialContext = getCurrentContext();
@@ -13237,8 +13570,10 @@ function openExerciseMenuModal(program, exercise) {
             program.exercises = (program.exercises || []).filter(ex => ex.id !== exercise.id);
             state.expandedExerciseId = null;
             state.editingSetId = null;
-            queueProgramExercisesSave(program.id, program.exercises, { errorMessage: 'Не удалось сохранить изменения тренировки' });
-            render(); // рендерим после удаления
+            try {
+                await queueProgramExercisesSave(program.id, program.exercises, { errorMessage: 'Не удалось сохранить изменения тренировки' });
+                render(); // рендерим после удаления
+            } catch (_) {}
         });
     });
 
@@ -13690,10 +14025,10 @@ function deleteSelectedJournalRecordFromDetails() {
         return;
     }
 
-    openConfirmModal('Удалить эту тренировку?', () => {
+    openConfirmModal('Удалить эту тренировку?', async () => {
         try {
             const journalCollection = getUserJournalCollection();
-            deleteJournalRecord(journalCollection, record.id);
+            await deleteJournalRecord(journalCollection, record.id);
             if (journalCollection?.path) {
                 void removePendingMediaTargetsForDocumentPath(
                     `${journalCollection.path}/${record.id}`,
@@ -14333,19 +14668,24 @@ function getJournalDayRecords(dateStr, cycle = null) {
     });
 }
 
-function removeJournalRecordOptimistically(record, message = 'Тренировка удалена') {
+async function removeJournalRecordOptimistically(record, message = 'Тренировка удалена') {
     if (!record?.id) return;
     const journalCollection = getUserJournalCollection();
-    deleteJournalRecord(journalCollection, record.id);
-    if (journalCollection?.path) {
-        void removePendingMediaTargetsForDocumentPath(
-            `${journalCollection.path}/${record.id}`,
-            { ownerUid: getCurrentAuthUid() }
-        );
+    try {
+        await deleteJournalRecord(journalCollection, record.id);
+        if (journalCollection?.path) {
+            void removePendingMediaTargetsForDocumentPath(
+                `${journalCollection.path}/${record.id}`,
+                { ownerUid: getCurrentAuthUid() }
+            );
+        }
+        state.journal = (state.journal || []).filter((item) => item.id !== record.id);
+        showToast(message);
+        render();
+    } catch (error) {
+        console.error('[journal-delete] failed:', error);
+        showToast('Не удалось удалить тренировку');
     }
-    state.journal = (state.journal || []).filter((item) => item.id !== record.id);
-    showToast(message);
-    render();
 }
 
 function attachJournalLongPress(target, onLongPress, options = {}) {
@@ -15939,10 +16279,10 @@ function renderJournalRecordDetails(container) {
     };
 
     const deleteTraining = () => {
-        openConfirmModal('Удалить эту тренировку?', () => {
+        openConfirmModal('Удалить эту тренировку?', async () => {
             try {
                 const journalCollection = getUserJournalCollection();
-                deleteJournalRecord(journalCollection, record.id);
+                await deleteJournalRecord(journalCollection, record.id);
                 if (journalCollection?.path) {
                     void removePendingMediaTargetsForDocumentPath(
                         `${journalCollection.path}/${record.id}`,
@@ -16601,7 +16941,7 @@ function openExerciseLibraryPicker(targetProgram) {
         setMealBottomNavSuppressed(false);
     }
 
-    function addSelectedExercise() {
+    async function addSelectedExercise() {
         const exercise = pickerState.selectedProgram?.exercises?.find((item) => item.id === pickerState.selectedExerciseId);
         if (!exercise) {
             showToast('Выберите упражнение');
@@ -16616,9 +16956,13 @@ function openExerciseLibraryPicker(targetProgram) {
         state.openSwipedExerciseId = null;
         state.openSide = null;
 
-        queueProgramExercisesSave(targetProgram.id, targetProgram.exercises, {
-            errorMessage: 'Не удалось сохранить изменения тренировки'
-        });
+        try {
+            await queueProgramExercisesSave(targetProgram.id, targetProgram.exercises, {
+                errorMessage: 'Не удалось сохранить изменения тренировки'
+            });
+        } catch (_) {
+            return;
+        }
         showToast('Упражнение добавлено');
         closePicker();
         render();
@@ -17123,6 +17467,7 @@ function attachCycleDataListeners(
             if (!isCurrentSelectedCycleListener()) return;
             const projectionRevision = programsProjectionGuard.begin();
             const previousRenderSignature = getProgramsRenderSignature(state.programs);
+            rememberConfirmedProgramExercises(snapshot, programsRef);
             confirmProgramExercisesDrafts(snapshot, programsRef);
             const projectedPrograms = await projectPendingDurableCollectionSnapshot(
                 programsRef.path,
@@ -17273,7 +17618,9 @@ function attachCycleDataListeners(
                             )
                         ) {
                             state.supplementStructureMigrationCycleId = listenerCycleId;
-                            void queueSupplementStructureMigration(cycleRef, basePlan);
+                            void queueSupplementStructureMigration(cycleRef, basePlan).catch((error) => {
+                                console.error('[supplement-structure-migration] failed:', error);
+                            });
                         }
                         const compactionCheckpoint = resolvedStructureState.compactionCheckpoint;
                         if (compactionCheckpoint?.checkpointMode === 'safe-prefix-v4') {
@@ -17290,7 +17637,9 @@ function attachCycleDataListeners(
                                     cycleRef,
                                     basePlan,
                                     resolvedStructureState
-                                );
+                                ).catch((error) => {
+                                    console.error('[supplement-structure-checkpoint] failed:', error);
+                                });
                             }
                         }
                         const planWithDoseEdits = applySupplementDoseEditsOverlay(
@@ -19084,6 +19433,10 @@ function hasActiveScrollLockGesture() {
 }
 
 function clearStaleAppScrollLocks(options = {}) {
+    if (options.force === true) {
+        cancelTransientGestures(options.reason || 'app-lifecycle');
+    }
+
     const hasLiveTrainingReorder = [
         __activeProgramReorder,
         __activeExerciseReorder,
@@ -19108,6 +19461,12 @@ function clearStaleAppScrollLocks(options = {}) {
     }
 
     if (options.force !== true && hasActiveScrollLockGesture()) return;
+
+    document.querySelectorAll(
+        '.meal-reorder-ghost, .meal-reorder-placeholder, '
+        + '.supplement-column-drag-chip, .supplement-column-drag-dose-overlay, '
+        + '.report-photo-reorder-ghost, .report-photo-reorder-placeholder'
+    ).forEach((element) => element.remove());
 
     const root = document.getElementById('root');
     root?.classList.remove('root-no-scroll', 'meal-calendar-root-locked');
@@ -19458,39 +19817,116 @@ function wakePendingMediaAfterForeground() {
     void armPendingMediaRetryWake();
 }
 
-window.addEventListener('pageshow', () => {
+function resetLifecycleInteractionState(reason) {
     cancelActiveTrainingReorders();
-    clearStaleAppScrollLocks({ force: true });
+    clearStaleAppScrollLocks({ force: true, reason });
     recoverMealPageAfterForeground();
+    scheduleRootScrollLockState();
+    requestAppViewportHeightSync();
     requestAppChromeSync();
+}
+
+function handleAppBackgrounded(source = 'unknown') {
+    if (!appBackgroundedAt) appBackgroundedAt = Date.now();
+    clearKeyboardHideFallbackTimer();
+    setKeyboardVisible(false, 0);
+    cancelActiveTrainingReorders();
+    clearStaleAppScrollLocks({ force: true, reason: `background-${source}` });
+}
+
+async function recoverForegroundConnectivity(source, backgroundDurationMs) {
+    const wasOnline = getAppNetworkStatus().online !== false;
+    const networkSnapshot = await refreshNetworkStatus(`foreground-${source}`);
+    state.networkStatus = networkSnapshot;
+    applyAppConnectivityState();
+
+    const user = auth.currentUser;
+    if (!user?.uid || userId !== user.uid) return;
+
+    if (networkSnapshot.online === false) {
+        markSessionWriteGateOffline({
+            ownerUid: user.uid,
+            deviceId: getOrCreateExclusiveSessionDeviceId()
+        });
+        syncExclusiveSessionWriteGuard();
+        await pauseFirestoreNetworkForSessionCheck();
+        return;
+    }
+
+    const shouldRevalidate = (
+        backgroundDurationMs >= 1_000
+        || !isSessionWriteSyncAllowed(user.uid)
+    );
+    if (shouldRevalidate) {
+        await ensureExclusiveSessionValidation(user, {
+            reason: 'foreground',
+            force: wasOnline,
+            claimIfMissing: true,
+            adoptLegacy: true
+        });
+    } else if (isSessionWriteSyncAllowed(user.uid)) {
+        await resumeFirestoreNetworkForVerifiedSession(user.uid);
+    }
+
+    if (!isSessionWriteSyncAllowed(user.uid)) return;
+
+    await resumeFirestoreNetworkForVerifiedSession(user.uid);
+    attachExclusiveSessionListener(user);
+    if (!shouldRevalidate) {
+        await releaseVerifiedSessionQueues(user, {
+            adoptLegacy: false,
+            retryNow: true
+        });
+    }
+    maybePreloadSelectedCycleAfterReconnect();
     wakeDurableMutationsAfterForeground();
     wakePendingMediaAfterForeground();
+}
+
+function recoverAppAfterForeground(source = 'unknown') {
+    const backgroundStartedAt = appBackgroundedAt;
+    const backgroundDurationMs = backgroundStartedAt
+        ? Math.max(0, Date.now() - backgroundStartedAt)
+        : 0;
+    appBackgroundedAt = 0;
+
+    resetLifecycleInteractionState(`foreground-${source}`);
+
+    if (!backgroundStartedAt) {
+        wakeDurableMutationsAfterForeground();
+        wakePendingMediaAfterForeground();
+        return foregroundRecoveryPromise || Promise.resolve();
+    }
+    if (foregroundRecoveryPromise) return foregroundRecoveryPromise;
+
+    foregroundRecoveryPromise = recoverForegroundConnectivity(source, backgroundDurationMs)
+        .catch((error) => {
+            console.warn('[lifecycle] foreground recovery failed:', error);
+        })
+        .finally(() => {
+            foregroundRecoveryPromise = null;
+            scheduleRootScrollLockState();
+            requestAppChromeSync();
+        });
+    return foregroundRecoveryPromise;
+}
+
+window.addEventListener('pageshow', () => {
+    void recoverAppAfterForeground('pageshow');
 });
 window.addEventListener('focus', () => {
-    clearStaleAppScrollLocks();
-    recoverMealPageAfterForeground();
-    requestAppChromeSync();
-    wakeDurableMutationsAfterForeground();
-    wakePendingMediaAfterForeground();
+    void recoverAppAfterForeground('focus');
 });
 document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
-        cancelActiveTrainingReorders();
-        clearStaleAppScrollLocks({ force: true });
-        recoverMealPageAfterForeground();
-        scheduleRootScrollLockState();
-        requestAppChromeSync();
-        wakeDurableMutationsAfterForeground();
-        wakePendingMediaAfterForeground();
+        void recoverAppAfterForeground('visibility');
     } else {
-        cancelActiveTrainingReorders();
-        clearStaleAppScrollLocks({ force: true });
+        handleAppBackgrounded('visibility');
     }
 });
 
 window.addEventListener('pagehide', () => {
-    cancelActiveTrainingReorders();
-    clearStaleAppScrollLocks({ force: true });
+    handleAppBackgrounded('pagehide');
 });
 
 runBootstrapStep('initBottomNav', initBottomNav);
@@ -19499,6 +19935,11 @@ void Promise.resolve()
     .catch((error) => {
         console.error('[bootstrap] installCapacitorAppleHealthReturnListener failed:', error);
         hideInitialLoadingScreen();
+    });
+void Promise.resolve()
+    .then(() => installCapacitorAppLifecycleListener())
+    .catch((error) => {
+        console.warn('[bootstrap] installCapacitorAppLifecycleListener failed:', error);
     });
 
 async function hideStatusBarEverywhere() {

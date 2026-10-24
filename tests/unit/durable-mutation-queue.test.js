@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto';
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const firestoreMocks = vi.hoisted(() => ({
     doc: vi.fn((firestore, path) => ({ firestore, path })),
@@ -52,17 +52,218 @@ vi.mock('firebase/firestore', () => ({
 
 let queue;
 let sessionGate;
+let offlinePolicy;
 
 beforeAll(async () => {
-    [queue, sessionGate] = await Promise.all([
+    [queue, sessionGate, offlinePolicy] = await Promise.all([
         import('../../offline/durable-mutation-queue.js'),
-        import('../../offline/session-write-gate.js')
+        import('../../offline/session-write-gate.js'),
+        import('../../offline/offline-work-policy.js')
     ]);
 });
 
 describe('durable mutation queue', () => {
     beforeEach(() => {
         vi.clearAllMocks();
+        offlinePolicy.setOfflineWorkPreference(true);
+    });
+
+    afterEach(() => {
+        offlinePolicy.setOfflineWorkPreference(true);
+    });
+
+    it('commits directly and leaves no local queue item in online-only mode', async () => {
+        const firestore = { id: 'test-db' };
+        const ownerUid = `owner-online-only-${Date.now()}`;
+        const path = `artifacts/app/users/${ownerUid}/reports/report-1`;
+        offlinePolicy.setOfflineWorkPreference(false, { ownerUid });
+
+        const result = await queue.scheduleDurableFirestoreMutation({
+            key: `firestore:${path}`,
+            firestore,
+            ownerUid,
+            operation: 'update',
+            path,
+            data: { weight: 105 },
+            delayMs: 60_000
+        });
+
+        expect(result).toMatchObject({ committed: true, onlineOnly: true, persisted: false });
+        expect(firestoreMocks.updateDoc).toHaveBeenCalledOnce();
+        expect(firestoreMocks.updateDoc.mock.calls[0][1]).toMatchObject({ weight: 105 });
+        expect(await queue.listPendingDurableFirestoreMutations({ ownerUid })).toEqual([]);
+    });
+
+    it('serializes rapid online-only writes for the same document', async () => {
+        const firestore = { id: 'test-db' };
+        const ownerUid = `owner-online-sequence-${Date.now()}`;
+        const path = `artifacts/app/users/${ownerUid}/cycles/cycle-1/programs/program-1`;
+        let releaseFirst;
+        const firstBlocked = new Promise((resolve) => {
+            releaseFirst = resolve;
+        });
+        firestoreMocks.updateDoc
+            .mockImplementationOnce(async () => firstBlocked)
+            .mockImplementationOnce(async () => {});
+        offlinePolicy.setOfflineWorkPreference(false, { ownerUid });
+
+        const first = queue.scheduleDurableFirestoreMutation({
+            key: `firestore:${path}`,
+            firestore,
+            ownerUid,
+            operation: 'update',
+            path,
+            data: { revision: 1 }
+        });
+        const second = queue.scheduleDurableFirestoreMutation({
+            key: `firestore:${path}`,
+            firestore,
+            ownerUid,
+            operation: 'update',
+            path,
+            data: { revision: 2 }
+        });
+
+        await vi.waitFor(() => expect(firestoreMocks.updateDoc).toHaveBeenCalledTimes(1));
+        releaseFirst();
+        await Promise.all([first, second]);
+
+        expect(firestoreMocks.updateDoc.mock.calls.map((call) => call[1].revision))
+            .toEqual([1, 2]);
+    });
+
+    it('rejects a failed online-only write instead of preserving it locally', async () => {
+        const firestore = { id: 'test-db' };
+        const ownerUid = `owner-online-failure-${Date.now()}`;
+        const path = `artifacts/app/users/${ownerUid}/healthDaily/2026-10-24`;
+        const onError = vi.fn();
+        firestoreMocks.updateDoc.mockRejectedValueOnce(new Error('server unavailable'));
+        offlinePolicy.setOfflineWorkPreference(false, { ownerUid });
+
+        await expect(queue.scheduleDurableFirestoreMutation({
+            key: `firestore:${path}`,
+            firestore,
+            ownerUid,
+            operation: 'update',
+            path,
+            data: { activeKcal: 500 },
+            onError
+        })).rejects.toThrow('server unavailable');
+
+        expect(onError).toHaveBeenCalledOnce();
+        expect(await queue.listPendingDurableFirestoreMutations({ ownerUid })).toEqual([]);
+    });
+
+    it('commits directly when a new mutation cannot be stored durably', async () => {
+        const firestore = { id: 'test-db' };
+        const ownerUid = `owner-storage-recovery-${Date.now()}`;
+        const path = `artifacts/app/users/${ownerUid}/reports/report-1`;
+        const originalTransaction = IDBDatabase.prototype.transaction;
+        const transactionSpy = vi.spyOn(IDBDatabase.prototype, 'transaction')
+            .mockImplementation(function transaction(storeNames, mode, options) {
+                if (mode === 'readwrite') throw new Error('storage quota exceeded');
+                return Reflect.apply(originalTransaction, this, [storeNames, mode, options]);
+            });
+
+        try {
+            const result = await queue.scheduleDurableFirestoreMutation({
+                key: `firestore:${path}`,
+                firestore,
+                ownerUid,
+                operation: 'update',
+                path,
+                data: { weight: 107 },
+                delayMs: 60_000
+            });
+
+            expect(result).toMatchObject({
+                committed: true,
+                persisted: false,
+                recoveredOnline: true
+            });
+            expect(firestoreMocks.updateDoc).toHaveBeenCalledOnce();
+            expect(firestoreMocks.updateDoc.mock.calls[0][1]).toMatchObject({ weight: 107 });
+            expect(await queue.listPendingDurableFirestoreMutations({ ownerUid })).toEqual([]);
+        } finally {
+            transactionSpy.mockRestore();
+        }
+    });
+
+    it('rejects instead of reporting success when neither storage nor server is available', async () => {
+        const firestore = { id: 'test-db' };
+        const ownerUid = `owner-storage-server-failure-${Date.now()}`;
+        const path = `artifacts/app/users/${ownerUid}/reports/report-1`;
+        const originalTransaction = IDBDatabase.prototype.transaction;
+        const transactionSpy = vi.spyOn(IDBDatabase.prototype, 'transaction')
+            .mockImplementation(function transaction(storeNames, mode, options) {
+                if (mode === 'readwrite') throw new Error('storage quota exceeded');
+                return Reflect.apply(originalTransaction, this, [storeNames, mode, options]);
+            });
+        firestoreMocks.updateDoc.mockRejectedValueOnce(new Error('server unavailable'));
+
+        try {
+            await expect(queue.scheduleDurableFirestoreMutation({
+                key: `firestore:${path}`,
+                firestore,
+                ownerUid,
+                operation: 'update',
+                path,
+                data: { weight: 108 },
+                delayMs: 60_000
+            })).rejects.toThrow('server unavailable');
+
+            expect(firestoreMocks.updateDoc).toHaveBeenCalledOnce();
+            expect(await queue.listPendingDurableFirestoreMutations({ ownerUid })).toEqual([]);
+        } finally {
+            transactionSpy.mockRestore();
+        }
+    });
+
+    it('does not replace an existing durable item with a memory-only revision', async () => {
+        const firestore = { id: 'test-db' };
+        const ownerUid = `owner-storage-preserve-${Date.now()}`;
+        const path = `artifacts/app/users/${ownerUid}/reports/report-1`;
+        const key = `firestore:${path}`;
+
+        await queue.scheduleDurableFirestoreMutation({
+            key,
+            firestore,
+            ownerUid,
+            operation: 'update',
+            path,
+            data: { weight: 100 },
+            delayMs: 60_000
+        });
+
+        const originalTransaction = IDBDatabase.prototype.transaction;
+        const transactionSpy = vi.spyOn(IDBDatabase.prototype, 'transaction')
+            .mockImplementation(function transaction(storeNames, mode, options) {
+                if (mode === 'readwrite') throw new Error('storage quota exceeded');
+                return Reflect.apply(originalTransaction, this, [storeNames, mode, options]);
+            });
+
+        try {
+            await expect(queue.scheduleDurableFirestoreMutation({
+                key,
+                firestore,
+                ownerUid,
+                operation: 'update',
+                path,
+                data: { weight: 110 },
+                delayMs: 60_000
+            })).rejects.toMatchObject({ code: 'offline-storage/unavailable' });
+        } finally {
+            transactionSpy.mockRestore();
+        }
+
+        const pendingItems = await queue.listPendingDurableFirestoreMutations({ ownerUid });
+        expect(pendingItems).toHaveLength(1);
+        expect(firestoreMocks.updateDoc).not.toHaveBeenCalled();
+
+        await queue.flushDurableFirestoreMutations({ firestore, ownerUid });
+
+        expect(firestoreMocks.updateDoc).toHaveBeenCalledOnce();
+        expect(firestoreMocks.updateDoc.mock.calls[0][1]).toMatchObject({ weight: 100 });
     });
 
     it('persists a delayed mutation and flushes it explicitly', async () => {

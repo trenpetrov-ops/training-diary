@@ -17700,6 +17700,99 @@ body.exercise-library-overlay-active {
 .profile-refresh-btn {
     border-radius: var(--ui-radius-md) !important;
 }
+.profile-offline-work-card {
+    margin-top: 14px;
+    padding: 16px;
+    border: 1px solid rgba(60, 60, 67, 0.12);
+    border-radius: 18px;
+    background:
+        radial-gradient(circle at 92% 0%, rgba(62, 140, 225, 0.12), transparent 46%),
+        rgba(255, 255, 255, 0.96);
+    box-shadow: 0 10px 26px rgba(15, 23, 42, 0.05);
+    transition: opacity 180ms ease;
+}
+.profile-offline-work-card.is-saving {
+    opacity: 0.68;
+}
+.profile-offline-work-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+}
+.profile-offline-work-copy {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    gap: 9px;
+}
+.profile-offline-work-title {
+    margin: 0;
+    color: #1c1c1e;
+    font-size: 1rem;
+    font-weight: 700;
+}
+.profile-offline-work-status {
+    padding: 4px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1;
+}
+.profile-offline-work-status.is-enabled {
+    color: #187347;
+    background: rgba(44, 171, 104, 0.12);
+}
+.profile-offline-work-status.is-disabled {
+    color: #687386;
+    background: rgba(104, 115, 134, 0.12);
+}
+.profile-offline-work-switch {
+    position: relative;
+    flex: 0 0 auto;
+    width: 50px;
+    height: 30px;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: #c7ccd4;
+    box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.05);
+    transition: background-color 180ms ease, opacity 180ms ease;
+    -webkit-tap-highlight-color: transparent;
+}
+.profile-offline-work-switch.is-enabled {
+    background: #3e8ce1;
+}
+.profile-offline-work-switch:disabled {
+    opacity: 0.58;
+}
+.profile-offline-work-switch-thumb {
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 2px 7px rgba(15, 23, 42, 0.24);
+    transform: translateX(0);
+    transition: transform 220ms cubic-bezier(0.2, 0.85, 0.25, 1.15);
+}
+.profile-offline-work-switch.is-enabled .profile-offline-work-switch-thumb {
+    transform: translateX(20px);
+}
+.profile-offline-work-text {
+    margin: 14px 0 0;
+    color: #425168;
+    font-size: 14px;
+    line-height: 1.48;
+}
+.profile-offline-work-hint {
+    margin: 8px 0 0;
+    color: #7a8492;
+    font-size: 12px;
+    line-height: 1.45;
+}
 .profile-apple-health-card {
     margin-top: 14px;
     padding: 16px;

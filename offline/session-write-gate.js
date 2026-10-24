@@ -138,16 +138,17 @@ export function subscribeSessionWriteGate(listener) {
 export function waitForSessionWriteAccess(ownerUid = '', options = {}) {
     const expectedOwnerUid = normalizeString(ownerUid);
     const timeoutMs = Math.max(0, Number(options.timeoutMs) || 0);
+    const requireVerified = options.requireVerified === true;
     const resolveSnapshot = (snapshot) => {
         const ownerMatches = (
             !expectedOwnerUid
             || !snapshot.ownerUid
             || snapshot.ownerUid === expectedOwnerUid
         );
-        if (
-            ownerMatches
-            && ['verified', 'unmanaged', 'offline-held'].includes(snapshot.status)
-        ) {
+        const allowedStatuses = requireVerified
+            ? ['verified', 'unmanaged']
+            : ['verified', 'unmanaged', 'offline-held'];
+        if (ownerMatches && allowedStatuses.includes(snapshot.status)) {
             return true;
         }
         if (snapshot.status === 'revoked') {

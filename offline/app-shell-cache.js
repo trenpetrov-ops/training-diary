@@ -1,3 +1,5 @@
+import { isOfflineWorkEnabled } from './offline-work-policy.js';
+
 const APP_SHELL_CACHE_PREFIX = 'trainingDiary:appShell:v1';
 const DEFAULT_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
 const PROGRAM_EXERCISES_DRAFT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
@@ -31,6 +33,7 @@ export function getAppShellCacheKey(kind, ownerUid, scope = '') {
 }
 
 export function readAppShellSnapshot(kind, ownerUid, scope = '', options = {}) {
+    if (!isOfflineWorkEnabled()) return null;
     const key = getAppShellCacheKey(kind, ownerUid, scope);
     if (!key) return null;
     const storages = getStorages(options.storage);
@@ -73,6 +76,7 @@ export function readAppShellSnapshot(kind, ownerUid, scope = '', options = {}) {
 }
 
 export function writeAppShellSnapshot(kind, ownerUid, scope = '', value, options = {}) {
+    if (!isOfflineWorkEnabled()) return false;
     const key = getAppShellCacheKey(kind, ownerUid, scope);
     if (!key || value === undefined) return false;
 

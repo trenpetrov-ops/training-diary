@@ -1,6 +1,7 @@
 import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { sanitizeMediaUrl } from '../utils/security.js';
+import { isOfflineWorkEnabled } from './offline-work-policy.js';
 
 const MEDIA_CACHE_DB_NAME = 'training-diary-media-cache-v1';
 const MEDIA_CACHE_STORE_NAME = 'mediaFiles';
@@ -44,6 +45,7 @@ function isSafeMediaContentType(value) {
 }
 
 function readMediaFastIndex() {
+    if (!isOfflineWorkEnabled()) return {};
     if (mediaFastIndexMemory && typeof mediaFastIndexMemory === 'object') {
         return mediaFastIndexMemory;
     }
@@ -64,6 +66,7 @@ function readMediaFastIndex() {
 }
 
 function writeMediaFastIndex(index) {
+    if (!isOfflineWorkEnabled()) return;
     const source = index && typeof index === 'object' && !Array.isArray(index) ? index : {};
     const entries = Object.entries(source)
         .filter(([url, entry]) => normalizeCacheUrl(url) && entry && typeof entry === 'object')
@@ -133,6 +136,7 @@ function wrapRequest(request) {
 }
 
 function openMediaCacheDb() {
+    if (!isOfflineWorkEnabled()) return Promise.resolve(null);
     if (!canUseIndexDb()) {
         return Promise.resolve(null);
     }
@@ -308,6 +312,7 @@ export function getCachedMediaObjectUrlSync(url) {
     const normalized = normalizeCacheUrl(url);
     if (!normalized) return null;
     if (/^(blob:|data:)/i.test(normalized)) return normalized;
+    if (!isOfflineWorkEnabled()) return null;
     const memoryUrl = mediaObjectUrlCache.get(normalized);
     if (memoryUrl) return memoryUrl;
     const fastEntry = getMediaFastIndexEntry(normalized);
@@ -315,6 +320,7 @@ export function getCachedMediaObjectUrlSync(url) {
 }
 
 async function isFilesystemCacheAvailable() {
+    if (!isOfflineWorkEnabled()) return false;
     if (filesystemCacheAvailablePromise) return filesystemCacheAvailablePromise;
 
     filesystemCacheAvailablePromise = (async () => {
@@ -543,6 +549,9 @@ async function deleteFilesystemMediaBlob(filePath) {
 }
 
 export async function reconcileMediaCacheStorage(options = {}) {
+    if (!isOfflineWorkEnabled()) {
+        return { ok: true, skipped: 'offline-cache-disabled', removedRecords: 0, removedFiles: 0 };
+    }
     if (
         !(await isFilesystemCacheAvailable())
         || typeof Filesystem?.readdir !== 'function'
@@ -652,6 +661,9 @@ async function prepareFilesystemMediaRecord(record) {
 }
 
 async function writeMediaBlobToCache(url, blob, options = {}) {
+    if (!isOfflineWorkEnabled()) {
+        return { ok: false, skipped: 'offline-cache-disabled' };
+    }
     const normalized = normalizeCacheUrl(url);
     if (!normalized || /^(blob:|data:)/i.test(normalized)) {
         return { ok: false, skipped: 'unsupported-url' };
@@ -768,6 +780,7 @@ export async function getCachedMediaObjectUrl(url, options = {}) {
     const normalized = normalizeCacheUrl(url);
     if (!normalized) return null;
     if (/^(blob:|data:)/i.test(normalized)) return normalized;
+    if (!isOfflineWorkEnabled()) return null;
 
     if (mediaObjectUrlCache.has(normalized)) {
         scheduleCachedMediaTouch(normalized, options);
@@ -791,6 +804,9 @@ export async function cacheMediaBlobForUrl(url, blob, options = {}) {
 }
 
 export async function cacheRemoteMediaUrl(url, options = {}) {
+    if (!isOfflineWorkEnabled()) {
+        return { ok: false, skipped: 'offline-cache-disabled' };
+    }
     const normalized = normalizeCacheUrl(url);
     if (!normalized || /^(blob:|data:)/i.test(normalized)) {
         return { ok: false, skipped: 'unsupported-url' };
@@ -876,6 +892,7 @@ export async function deleteCachedMediaUrl(url) {
 }
 
 export async function getMediaCacheStats() {
+    if (!isOfflineWorkEnabled()) return { entries: 0, totalBytes: 0, records: [] };
     const records = await listCachedMediaRecords();
     const totalBytes = records.reduce(
         (sum, record) => sum + Math.max(0, Number(record?.size || 0) || 0),
@@ -889,6 +906,9 @@ export async function getMediaCacheStats() {
 }
 
 export async function pruneMediaCache(options = {}) {
+    if (!isOfflineWorkEnabled()) {
+        return { ok: true, skipped: 'offline-cache-disabled', checked: 0, deleted: 0, freedBytes: 0, totalBytes: 0 };
+    }
     const maxBytes = Math.max(1, Number(options.maxBytes || MEDIA_CACHE_MAX_BYTES));
     const trimToBytes = Math.max(
         0,
@@ -972,6 +992,9 @@ function mergeMediaCacheMaintenanceOptions(previous = {}, next = {}) {
 }
 
 export function scheduleMediaCacheMaintenance(options = {}) {
+    if (!isOfflineWorkEnabled()) {
+        return Promise.resolve({ ok: true, skipped: 'offline-cache-disabled' });
+    }
     if (mediaCacheMaintenancePromise) {
         pendingMediaCacheMaintenanceOptions = mergeMediaCacheMaintenanceOptions(
             pendingMediaCacheMaintenanceOptions || {},
@@ -1007,6 +1030,9 @@ export function scheduleMediaCacheMaintenance(options = {}) {
 }
 
 export async function warmCachedMediaUrls(urls = [], options = {}) {
+    if (!isOfflineWorkEnabled()) {
+        return { ok: true, skipped: 'offline-cache-disabled', total: 0, warmed: 0, missing: 0 };
+    }
     const normalizedUrls = Array.from(new Set(
         (Array.isArray(urls) ? urls : [])
             .map((url) => normalizeCacheUrl(url))
@@ -1049,6 +1075,9 @@ export async function warmCachedMediaUrls(urls = [], options = {}) {
 }
 
 export async function preloadMediaUrls(urls = [], options = {}) {
+    if (!isOfflineWorkEnabled()) {
+        return { ok: true, skipped: 'offline-cache-disabled', total: 0, cached: 0, failed: 0 };
+    }
     const normalizedUrls = Array.from(new Set(
         (Array.isArray(urls) ? urls : [])
             .map((url) => normalizeCacheUrl(url))
@@ -1101,6 +1130,52 @@ export function releaseMediaObjectUrls() {
         }
     });
     mediaObjectUrlCache.clear();
+}
+
+export async function purgeAllCachedMediaStorage() {
+    releaseMediaObjectUrls();
+    mediaAccessTouchAt.clear();
+    mediaFastIndexMemory = {};
+    try {
+        localStorage.removeItem(MEDIA_CACHE_FAST_INDEX_KEY);
+    } catch (_) {}
+
+    try {
+        const db = await mediaCacheDbPromise;
+        db?.close?.();
+    } catch (_) {}
+    mediaCacheDbPromise = null;
+
+    const indexedDbCleanup = typeof indexedDB === 'undefined'
+        ? Promise.resolve(false)
+        : new Promise((resolve) => {
+            try {
+                const request = indexedDB.deleteDatabase(MEDIA_CACHE_DB_NAME);
+                request.onsuccess = () => resolve(true);
+                request.onerror = () => resolve(false);
+                request.onblocked = () => resolve(false);
+            } catch (_) {
+                resolve(false);
+            }
+        });
+
+    const filesystemCleanup = typeof Filesystem?.rmdir !== 'function'
+        ? Promise.resolve(false)
+        : Filesystem.rmdir({
+            path: MEDIA_CACHE_DIR,
+            directory: Directory.Data,
+            recursive: true
+        }).then(() => true).catch((error) => (
+            String(error?.message || error || '').toLowerCase().includes('not found')
+                ? true
+                : false
+        ));
+
+    const [indexedDb, filesystem] = await Promise.all([
+        indexedDbCleanup,
+        filesystemCleanup
+    ]);
+    return { indexedDb, filesystem };
 }
 
 if (typeof window !== 'undefined') {

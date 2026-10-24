@@ -7,6 +7,7 @@ import {
     evaluateSessionBoundRecord,
     getSessionWriteRecordContext
 } from './session-write-gate.js';
+import { isOfflineWorkEnabled } from './offline-work-policy.js';
 
 const PENDING_MEDIA_DB_NAME = 'training-diary-pending-media-v1';
 const PENDING_MEDIA_STORE_NAME = 'uploads';
@@ -99,6 +100,7 @@ function createPendingMediaUrl(id) {
 }
 
 function readPendingMediaResolutionCache() {
+    if (!isOfflineWorkEnabled()) return {};
     if (pendingMediaResolutionCache) return pendingMediaResolutionCache;
     if (typeof localStorage === 'undefined') {
         pendingMediaResolutionCache = {};
@@ -116,6 +118,7 @@ function readPendingMediaResolutionCache() {
 }
 
 function writePendingMediaResolutionCache() {
+    if (!isOfflineWorkEnabled()) return;
     const entries = Object.entries(readPendingMediaResolutionCache())
         .filter(([pendingUrl, entry]) => (
             isPendingMediaUrl(pendingUrl)
@@ -142,6 +145,7 @@ function rememberPendingMediaResolution(pendingUrl, remoteUrl) {
 }
 
 export function getPendingMediaResolvedUrlSync(idOrUrl) {
+    if (!isOfflineWorkEnabled()) return '';
     const pendingUrl = createPendingMediaUrl(idOrUrl);
     if (!pendingUrl) return '';
     return String(readPendingMediaResolutionCache()[pendingUrl]?.remoteUrl || '').trim();
@@ -298,6 +302,7 @@ function ensurePendingMediaRecord(record = {}) {
 }
 
 function openPendingMediaDb() {
+    if (!isOfflineWorkEnabled()) return Promise.resolve(null);
     if (!canUsePendingMediaQueue()) {
         return Promise.resolve(null);
     }
@@ -402,6 +407,11 @@ export function isPendingMediaUrl(url) {
 }
 
 export async function queuePendingMediaFile(file, options = {}) {
+    if (!isOfflineWorkEnabled()) {
+        const error = new Error('Офлайн-очередь отключена. Подключитесь к интернету и повторите загрузку.');
+        error.code = 'offline-work/queue-disabled';
+        throw error;
+    }
     const blob = file instanceof Blob ? file : null;
     if (!blob) {
         throw new Error('pending_media_file_missing');
@@ -649,6 +659,7 @@ export async function updatePendingMediaCacheState(idOrUrl, patch = {}) {
 }
 
 export async function listPendingMediaUploads(options = {}) {
+    if (!isOfflineWorkEnabled()) return [];
     const db = await openPendingMediaDb();
     if (!db) return [];
 

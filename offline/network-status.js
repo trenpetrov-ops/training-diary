@@ -61,6 +61,26 @@ export function isNetworkOffline() {
     return currentState.online === false;
 }
 
+export async function refreshNetworkStatus(source = 'refresh') {
+    let connected = typeof navigator === 'undefined'
+        ? currentState.online !== false
+        : navigator.onLine !== false;
+    let resolvedSource = source || 'refresh';
+
+    try {
+        const status = await Network.getStatus();
+        if (typeof status?.connected === 'boolean') {
+            connected = status.connected;
+            resolvedSource = `capacitor-${resolvedSource}`;
+        }
+    } catch (_) {
+        resolvedSource = `navigator-${resolvedSource}`;
+    }
+
+    updateState(connected, resolvedSource);
+    return snapshot();
+}
+
 export async function initNetworkMonitoring() {
     if (initialized) {
         return () => {};
@@ -80,12 +100,7 @@ export async function initNetworkMonitoring() {
         cleanupFns.push(() => window.removeEventListener('offline', handleOffline));
     }
 
-    try {
-        const status = await Network.getStatus();
-        updateState(Boolean(status?.connected), 'capacitor');
-    } catch (_) {
-        setSyncOnline(currentState.online);
-    }
+    await refreshNetworkStatus('init');
 
     try {
         const handle = await Network.addListener('networkStatusChange', (status) => {

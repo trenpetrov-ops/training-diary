@@ -1,3 +1,5 @@
+import { isOfflineWorkEnabled } from './offline-work-policy.js';
+
 const DB_NAME = 'training-diary-meal-cache-v1';
 const STORE_NAME = 'records';
 const INDEXED_DB_TIMEOUT_MS = 4_000;
@@ -42,6 +44,7 @@ function invalidateDbConnection(db = null) {
 }
 
 function openDb() {
+    if (!isOfflineWorkEnabled()) return Promise.resolve(null);
     if (!canUseIndexedDb()) return Promise.resolve(null);
     if (!dbPromise) {
         dbPromise = new Promise((resolve, reject) => {
@@ -114,6 +117,10 @@ async function runDbRequest(mode, createRequest, retries = 1) {
 }
 
 export function hydrateMealIndexedCache() {
+    if (!isOfflineWorkEnabled()) {
+        memory.clear();
+        return Promise.resolve(0);
+    }
     if (!hydrationPromise) {
         hydrationPromise = (async () => {
             const records = await runDbRequest('readonly', (store) => store.getAll()).catch(() => []);
@@ -130,10 +137,12 @@ export function hydrateMealIndexedCache() {
 }
 
 export function getMealIndexedCacheRecordSync(key) {
+    if (!isOfflineWorkEnabled()) return null;
     return memory.has(String(key)) ? memory.get(String(key)) : null;
 }
 
 export function setMealIndexedCacheRecord(key, value) {
+    if (!isOfflineWorkEnabled()) return Promise.resolve(false);
     const normalizedKey = String(key || '').trim();
     if (!normalizedKey) return Promise.resolve(false);
     memory.set(normalizedKey, value);
@@ -159,11 +168,13 @@ export function deleteMealIndexedCacheRecord(key) {
 }
 
 export function listMealIndexedCacheKeys(prefix = '') {
+    if (!isOfflineWorkEnabled()) return [];
     const normalizedPrefix = String(prefix || '');
     return Array.from(memory.keys()).filter((key) => key.startsWith(normalizedPrefix));
 }
 
 export async function reconcileMealCycleDaySnapshots(options = {}) {
+    if (!isOfflineWorkEnabled()) return [];
     await hydrateMealIndexedCache();
     const cycleId = String(options.cycleId || '').trim();
     const monthKey = String(options.monthKey || '').trim();

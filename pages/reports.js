@@ -26,6 +26,7 @@ import {
     releaseUserMediaReference
 } from '../script.js';
 import { openImageGallery } from '../media-picker.js';
+import { registerTransientGestureCleanup } from '../ui/transient-gesture-registry.js';
 import { sanitizeMediaUrl } from '../utils/security.js';
 
 function normalizeReportPhotoUrl(url) {
@@ -2741,6 +2742,7 @@ function renderPhotoControls(photos, container, reportId, options = {}) {
         let reorderPlaceholder = null;
         let dragGhost = null;
         let dragRect = null;
+        let unregisterTransientGestureCleanup = () => {};
 
         const clearPressTimer = () => {
             if (!pressTimer) return;
@@ -2862,6 +2864,7 @@ function renderPhotoControls(photos, container, reportId, options = {}) {
         };
 
         const finishDrag = (saveOrder) => {
+            clearRegisteredTransientGestureCleanup();
             clearPressTimer();
             removeWindowListeners();
             pointerId = null;
@@ -2885,6 +2888,19 @@ function renderPhotoControls(photos, container, reportId, options = {}) {
             if (saveOrder) commitPhotoOrderFromDom();
             else renderPhotoControls(photos, container, reportId, options);
             window.setTimeout(() => { suppressClick = false; }, 360);
+        };
+
+        const clearRegisteredTransientGestureCleanup = () => {
+            const unregister = unregisterTransientGestureCleanup;
+            unregisterTransientGestureCleanup = () => {};
+            unregister();
+        };
+
+        const armTransientGestureCleanup = () => {
+            clearRegisteredTransientGestureCleanup();
+            unregisterTransientGestureCleanup = registerTransientGestureCleanup(() => {
+                finishDrag(false);
+            });
         };
 
         function handlePointerEnd(event) {
@@ -2930,6 +2946,7 @@ function renderPhotoControls(photos, container, reportId, options = {}) {
             startX = event.clientX;
             startY = event.clientY;
             clearPressTimer();
+            armTransientGestureCleanup();
             pressTimer = window.setTimeout(beginDrag, 420);
             bindWindowListeners();
         }, { passive: true });
@@ -2942,6 +2959,7 @@ function renderPhotoControls(photos, container, reportId, options = {}) {
             startX = touch.clientX;
             startY = touch.clientY;
             clearPressTimer();
+            armTransientGestureCleanup();
             pressTimer = window.setTimeout(beginDrag, 420);
             bindWindowListeners();
         }, { passive: true });
@@ -3108,7 +3126,7 @@ async function saveProgressReport(reportData, reportId = null) {
 }
 
 // 🔥 НОВАЯ ФУНКЦИЯ: Удаление отчета
-function deleteReport(reportId) {
+async function deleteReport(reportId) {
     const reportsCollection = getReportsCollection();
     if (!reportsCollection) {
         showToast('Нет контекста цикла для удаления.');
@@ -3121,9 +3139,7 @@ function deleteReport(reportId) {
             .map((photo) => normalizeReportPhotoUrl(photo?.url))
             .filter(Boolean);
 
-        void deleteReportDocument(reportsCollection, reportId).catch((error) => {
-            console.error('[reports] delete queue failed:', error);
-        });
+        await deleteReportDocument(reportsCollection, reportId);
         void discardPendingMediaTargetsForDocument(getReportDocumentPath(reportId));
         state.reports = (Array.isArray(state.reports) ? state.reports : [])
             .filter((report) => report?.id !== reportId);

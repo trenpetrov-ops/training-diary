@@ -6,10 +6,12 @@ import {
     doc,
     documentId,
     endAt,
-    getDoc,
-    getDocFromCache,
-    getDocs,
-    getDocsFromCache,
+    getDoc as firebaseGetDoc,
+    getDocFromCache as firebaseGetDocFromCache,
+    getDocFromServer,
+    getDocs as firebaseGetDocs,
+    getDocsFromCache as firebaseGetDocsFromCache,
+    getDocsFromServer,
     limit,
     onSnapshot,
     orderBy,
@@ -27,10 +29,11 @@ import {
 } from 'firebase/firestore';
 
 import { isNetworkOffline } from './network-status.js';
+import { isOnlineOnlyWorkMode } from './offline-work-policy.js';
 import { trackFirestoreBackendPromise } from './sync-status.js';
 
 function shouldResolveOptimistically() {
-    return isNetworkOffline();
+    return !isOnlineOnlyWorkMode() && isNetworkOffline();
 }
 
 function trackWrite(promise, context) {
@@ -63,6 +66,44 @@ function ensureWriteAllowed(context) {
     if (state?.blocked) {
         throw createWriteLockError(state.message, context);
     }
+    if (isOnlineOnlyWorkMode() && isNetworkOffline()) {
+        const error = new Error('Нет интернета. В онлайн-режиме изменение не было сохранено.');
+        error.code = 'offline-work/network-required';
+        error.context = context || 'firestore-write';
+        throw error;
+    }
+}
+
+export function getDocFromCache(reference) {
+    if (isOnlineOnlyWorkMode()) {
+        return Promise.reject(Object.assign(
+            new Error('offline_cache_disabled'),
+            { code: 'offline-work/cache-disabled' }
+        ));
+    }
+    return firebaseGetDocFromCache(reference);
+}
+
+export function getDocsFromCache(reference) {
+    if (isOnlineOnlyWorkMode()) {
+        return Promise.reject(Object.assign(
+            new Error('offline_cache_disabled'),
+            { code: 'offline-work/cache-disabled' }
+        ));
+    }
+    return firebaseGetDocsFromCache(reference);
+}
+
+export function getDoc(reference) {
+    return isOnlineOnlyWorkMode()
+        ? getDocFromServer(reference)
+        : firebaseGetDoc(reference);
+}
+
+export function getDocs(reference) {
+    return isOnlineOnlyWorkMode()
+        ? getDocsFromServer(reference)
+        : firebaseGetDocs(reference);
 }
 
 export async function addDoc(collectionRef, data) {
@@ -158,10 +199,8 @@ export {
     doc,
     documentId,
     endAt,
-    getDoc,
-    getDocFromCache,
-    getDocs,
-    getDocsFromCache,
+    getDocFromServer,
+    getDocsFromServer,
     limit,
     onSnapshot,
     orderBy,

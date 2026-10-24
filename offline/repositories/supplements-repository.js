@@ -412,7 +412,19 @@ export function queueSupplementStructureMigration(cycleRef, planData) {
     ]).then(() => undefined);
 }
 
+const handledSupplementWriteErrors = new WeakSet();
+
 function handleSupplementWriteError(error, options, fallbackMessage) {
+    if (error && typeof error === 'object') {
+        if (handledSupplementWriteErrors.has(error)) return;
+        handledSupplementWriteErrors.add(error);
+        try {
+            Object.defineProperty(error, 'supplementWriteHandled', {
+                configurable: true,
+                value: true
+            });
+        } catch (_) {}
+    }
     console.error('[supplement-save] failed:', error);
     const errorMessage = options.errorMessage || fallbackMessage;
     options.onError?.(error, errorMessage);
@@ -524,11 +536,12 @@ export function queueSupplementPlanSave(cycleRef, planData, options = {}) {
         }
     } catch (error) {
         handleSupplementWriteError(error, options, 'Не удалось сохранить план добавок');
-        return Promise.resolve();
+        return Promise.reject(error);
     }
 
     return Promise.all(writes).catch((error) => {
         handleSupplementWriteError(error, options, 'Не удалось сохранить план добавок');
+        throw error;
     });
 }
 
@@ -844,31 +857,28 @@ export function setSupplementDoseTakenState(
     taken,
     supplementId = ''
 ) {
-    if (!cycleRef) return Promise.resolve();
-    const { dateKey, supplementKey } = getSupplementIntakePathParts(
+    return setSupplementDoseTakenStates(cycleRef, [{
         dateStr,
         supplementName,
-        supplementId
-    );
+        supplementId,
+        taken
+    }]);
+}
+
+export function setSupplementDoseTakenStates(cycleRef, updates = []) {
+    if (!cycleRef) return Promise.resolve();
+    const normalizedUpdates = normalizeSupplementIntakeUpdates(updates);
+    if (!normalizedUpdates.length) return Promise.resolve();
+
     return scheduleDurableFirestoreMutation({
         key: `firestore:${cycleRef.path}`,
         firestore: cycleRef.firestore,
         operation: 'update',
         path: cycleRef.path,
-        data: {
-            [`supplementIntake.${dateKey}.${supplementKey}`]: {
-                taken: Boolean(taken),
-                updatedAt: Date.now()
-            }
-        },
-        changeContext: createSupplementChangeContext([{
-            key: `intake:${dateStr}:${supplementId || supplementName}`,
-            type: 'intake',
-            dateStr,
-            supplementName,
-            supplementId,
-            taken: Boolean(taken)
-        }]),
+        data: buildSupplementCycleUpdatePayload({}, normalizedUpdates, false),
+        changeContext: createSupplementChangeContext(
+            buildSupplementIntakeChangeEvents(normalizedUpdates)
+        ),
         onError: (error) => {
             console.error('[supplement-intake-save] failed:', error);
         }

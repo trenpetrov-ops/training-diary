@@ -9,6 +9,7 @@ import {
     isLegacySessionClaimPayload,
     isSessionWriteSyncAllowed,
     isVerifiedSessionApiPayload,
+    markSessionWriteGateOffline,
     markSessionWriteGateRevoked,
     markSessionWriteGateVerified,
     waitForSessionWriteAccess
@@ -92,6 +93,39 @@ describe('exclusive session write gate', () => {
         const accessPromise = waitForSessionWriteAccess('owner', {
             timeoutMs: 1000
         });
+
+        markSessionWriteGateVerified({
+            ownerUid: 'owner',
+            deviceId: 'phone',
+            deviceHash: 'hash-phone',
+            sessionVersion: 4
+        });
+
+        await expect(accessPromise).resolves.toBe(true);
+    });
+
+    it('keeps an online-only action waiting while a trusted foreground session is still offline-held', async () => {
+        markSessionWriteGateVerified({
+            ownerUid: 'owner',
+            deviceId: 'phone',
+            deviceHash: 'hash-phone',
+            sessionVersion: 4
+        });
+        markSessionWriteGateOffline({
+            ownerUid: 'owner',
+            deviceId: 'phone'
+        });
+
+        let settled = false;
+        const accessPromise = waitForSessionWriteAccess('owner', {
+            timeoutMs: 1000,
+            requireVerified: true
+        }).then((allowed) => {
+            settled = true;
+            return allowed;
+        });
+        await Promise.resolve();
+        expect(settled).toBe(false);
 
         markSessionWriteGateVerified({
             ownerUid: 'owner',

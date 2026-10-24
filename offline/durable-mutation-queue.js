@@ -26,7 +26,8 @@ import {
     getSessionWriteGateSnapshot,
     getSessionWriteRecordContext,
     isSessionWriteSyncAllowed,
-    subscribeSessionWriteGate
+    subscribeSessionWriteGate,
+    waitForSessionWriteAccess
 } from './session-write-gate.js';
 import {
     attachDurableSyncMetadata,
@@ -35,6 +36,8 @@ import {
 } from './durable-mutation-reconciliation.js';
 import { buildDurableMutationChangeSummary } from './sync-change-summary.js';
 import { buildDurableMutationReview } from './sync-review-model.js';
+import { isNetworkOffline } from './network-status.js';
+import { isOnlineOnlyWorkMode } from './offline-work-policy.js';
 
 const DB_NAME = 'training-diary-durable-mutations-v1';
 const STORE_NAME = 'mutations';
@@ -729,6 +732,7 @@ function isMutationVisibleInProjection(record, ownerUid, gate) {
 }
 
 async function listPendingProjectionActions(options = {}) {
+    if (isOnlineOnlyWorkMode()) return [];
     const ownerUid = String(
         options.ownerUid
         || activeOwnerUid
@@ -1531,6 +1535,222 @@ function buildMutationKey(ownerUid, logicalKey, context) {
     return `${ownerUid}::session:${buildSessionQueueScope(context)}::${logicalKey}`;
 }
 
+function createOnlineOnlyMutationError(message, code) {
+    const error = new Error(message);
+    error.code = code;
+    return error;
+}
+
+function assertOnlineOnlyMutationAllowed(firestore, ownerUid, sessionContext) {
+    if (!firestore) {
+        throw createOnlineOnlyMutationError(
+            'Не удалось подключиться к серверу.',
+            'offline-work/firestore-missing'
+        );
+    }
+    if (isNetworkOffline()) {
+        throw createOnlineOnlyMutationError(
+            'Нет интернета. В онлайн-режиме изменение не было сохранено.',
+            'offline-work/network-required'
+        );
+    }
+    if (!sessionContext.canSynchronize || sessionContext.shouldQuarantine) {
+        throw createOnlineOnlyMutationError(
+            'Сессия ещё не подтверждена. Изменение не было сохранено.',
+            'offline-work/session-unverified'
+        );
+    }
+    if (ownerUid && !isSessionWriteSyncAllowed(ownerUid)) {
+        throw createOnlineOnlyMutationError(
+            'Сессия ещё не подтверждена. Изменение не было сохранено.',
+            'offline-work/session-unverified'
+        );
+    }
+}
+
+async function executeOnlineOnlyMutation(record, firestore) {
+    if (record.operation === 'batch') {
+        const batch = createWriteBatch(firestore);
+        (Array.isArray(record.actions) ? record.actions : []).forEach((action) => {
+            const reference = doc(firestore, action.path);
+            const actionData = decodeFirestoreValue(
+                action.operation === 'delete'
+                    ? {}
+                    : decorateMutationData(record, action.data || {}, action)
+            );
+            if (action.operation === 'delete') {
+                batch.delete(reference);
+            } else if (action.operation === 'update') {
+                batch.update(reference, actionData);
+            } else if (action.merge === true) {
+                batch.set(reference, actionData, { merge: true });
+            } else {
+                batch.set(reference, actionData);
+            }
+        });
+        await batch.commit();
+        return;
+    }
+
+    const reference = doc(firestore, record.path);
+    if (record.operation === 'update') {
+        await commitUpdateDoc(
+            reference,
+            decodeFirestoreValue(decorateMutationData(record, record.data || {}))
+        );
+    } else if (record.operation === 'delete') {
+        await commitDeleteDoc(reference);
+    } else if (record.merge === true) {
+        await commitSetDoc(
+            reference,
+            decodeFirestoreValue(decorateMutationData(record, record.data || {})),
+            { merge: true }
+        );
+    } else {
+        await commitSetDoc(
+            reference,
+            decodeFirestoreValue(decorateMutationData(record, record.data || {}))
+        );
+    }
+}
+
+function scheduleOnlineOnlyCommit(key, factory) {
+    const previousSchedule = mutationScheduleChains.get(key) || Promise.resolve();
+    const operation = previousSchedule
+        .catch(() => false)
+        .then(factory);
+    const trackedOperation = operation.finally(() => {
+        if (mutationScheduleChains.get(key) === trackedOperation) {
+            mutationScheduleChains.delete(key);
+        }
+    });
+    mutationScheduleChains.set(key, trackedOperation);
+    return trackedOperation;
+}
+
+function buildOnlineOnlyRecord(options, key, ownerUid, sessionContext, actions = null) {
+    const operation = actions
+        ? 'batch'
+        : ['set', 'update', 'delete'].includes(options.operation)
+            ? options.operation
+            : 'set';
+    return {
+        key,
+        revision: createRevision(),
+        ownerUid,
+        logicalKey: String(options.key || options.path || key),
+        originDeviceId: sessionContext.originDeviceId,
+        originDeviceHash: sessionContext.originDeviceHash,
+        sessionVersion: sessionContext.sessionVersion,
+        originSessionStatus: sessionContext.sessionStatus,
+        operation,
+        path: actions?.[0]?.path || String(options.path || '').trim(),
+        actions,
+        data: actions
+            ? null
+            : options.data === undefined
+                ? null
+                : encodeFirestoreValue(options.data),
+        merge: options.merge === true,
+        mutationAt: getSessionAdjustedNow(),
+        clockTrusted: sessionContext.clockTrusted === true
+    };
+}
+
+async function commitOnlineOnlyRecord(options, record, firestore, ownerUid) {
+    try {
+        if (
+            ownerUid
+            && !isNetworkOffline()
+            && !isSessionWriteSyncAllowed(ownerUid)
+        ) {
+            await waitForSessionWriteAccess(ownerUid, {
+                timeoutMs: 6_000,
+                requireVerified: true
+            });
+        }
+        const refreshedSessionContext = getSessionWriteRecordContext(ownerUid);
+        assertOnlineOnlyMutationAllowed(firestore, ownerUid, refreshedSessionContext);
+        const commitRecord = {
+            ...record,
+            originDeviceId: refreshedSessionContext.originDeviceId,
+            originDeviceHash: refreshedSessionContext.originDeviceHash,
+            sessionVersion: refreshedSessionContext.sessionVersion,
+            originSessionStatus: refreshedSessionContext.sessionStatus,
+            mutationAt: getSessionAdjustedNow(),
+            clockTrusted: refreshedSessionContext.clockTrusted === true
+        };
+        await executeOnlineOnlyMutation(commitRecord, firestore);
+        return {
+            persisted: false,
+            committed: true,
+            onlineOnly: true,
+            key: record.key,
+            revision: record.revision
+        };
+    } catch (error) {
+        try {
+            options.onError?.(error);
+        } catch (_) {}
+        throw error;
+    }
+}
+
+async function commitMutationWithoutDurableStorage(
+    options,
+    record,
+    firestore,
+    ownerUid,
+    sessionContext,
+    previousRecord = null
+) {
+    if (previousRecord) {
+        // Do not let a newer memory-only revision replace an older durable queue item.
+        putFallbackMutation(previousRecord);
+        const error = createOnlineOnlyMutationError(
+            'Не удалось надёжно сохранить изменение на устройстве. Освободите место и повторите.',
+            'offline-storage/unavailable'
+        );
+        try {
+            options.onError?.(error);
+        } catch (_) {}
+        throw error;
+    }
+
+    try {
+        assertOnlineOnlyMutationAllowed(firestore, ownerUid, sessionContext);
+        await executeOnlineOnlyMutation(record, firestore);
+        await deleteMutationIfCurrent(record.key, record.revision);
+        syncMutationJournal(record, {
+            status: 'success',
+            attempts: 1,
+            error: '',
+            detail: 'Отправлено сразу: локальное хранилище было недоступно'
+        });
+        return {
+            persisted: false,
+            committed: true,
+            recoveredOnline: true,
+            key: record.key,
+            revision: record.revision
+        };
+    } catch (error) {
+        await deleteMutationIfCurrent(record.key, record.revision);
+        syncMutationJournal(record, {
+            status: 'error',
+            attempts: 1,
+            error: String(error?.message || error || 'write_failed'),
+            retryable: false,
+            nextRetryAt: 0,
+            detail: 'Локальное хранилище было недоступно'
+        });
+        try {
+            options.onError?.(error);
+        } catch (_) {}
+        throw error;
+    }
+}
+
 async function scheduleDurableFirestoreMutationInternal(options = {}) {
     const path = String(options.path || '').trim();
     const logicalKey = String(options.key || path).trim();
@@ -1611,10 +1831,14 @@ async function scheduleDurableFirestoreMutationInternal(options = {}) {
         nextRetryAt: 0
     });
     if (!persisted) {
-        if (sessionContext.canSynchronize && record.status !== 'quarantined') {
-            armMutation(key, 0);
-        }
-        return { persisted: false, key, revision: record.revision };
+        return commitMutationWithoutDurableStorage(
+            options,
+            record,
+            activeFirestore,
+            ownerUid,
+            sessionContext,
+            previousRecord
+        );
     }
 
     if (sessionContext.canSynchronize && record.status !== 'quarantined') {
@@ -1634,6 +1858,15 @@ export function scheduleDurableFirestoreMutation(options = {}) {
     const ownerUid = resolveMutationOwnerUid(options, path);
     const sessionContext = getSessionWriteRecordContext(ownerUid);
     const key = buildMutationKey(ownerUid, logicalKey, sessionContext);
+    if (isOnlineOnlyWorkMode()) {
+        const record = buildOnlineOnlyRecord(options, key, ownerUid, sessionContext);
+        return scheduleOnlineOnlyCommit(key, () => commitOnlineOnlyRecord(
+            options,
+            record,
+            activeFirestore,
+            ownerUid
+        ));
+    }
     const previousSchedule = mutationScheduleChains.get(key) || Promise.resolve();
     const operation = previousSchedule
         .catch(() => false)
@@ -1673,6 +1906,15 @@ export async function scheduleDurableFirestoreBatch(options = {}) {
     );
     const sessionContext = getSessionWriteRecordContext(ownerUid);
     const key = buildMutationKey(ownerUid, logicalKey, sessionContext);
+    if (isOnlineOnlyWorkMode()) {
+        const record = buildOnlineOnlyRecord(options, key, ownerUid, sessionContext, actions);
+        return scheduleOnlineOnlyCommit(key, () => commitOnlineOnlyRecord(
+            options,
+            record,
+            activeFirestore,
+            ownerUid
+        ));
+    }
     const previousRecord = await getMutation(key);
     const preserveJournal = previousRecord && previousRecord.status !== 'syncing';
     const record = {
@@ -1727,10 +1969,14 @@ export async function scheduleDurableFirestoreBatch(options = {}) {
         nextRetryAt: 0
     });
     if (!persisted) {
-        if (sessionContext.canSynchronize && record.status !== 'quarantined') {
-            armMutation(key, 0);
-        }
-        return { persisted: false, key, revision: record.revision };
+        return commitMutationWithoutDurableStorage(
+            options,
+            record,
+            activeFirestore,
+            ownerUid,
+            sessionContext,
+            previousRecord
+        );
     }
 
     if (sessionContext.canSynchronize && record.status !== 'quarantined') {
@@ -1959,6 +2205,7 @@ export async function reconcileQuarantinedDurableFirestoreMutations(options = {}
 }
 
 export async function replayDurableFirestoreMutations(options = {}) {
+    if (isOnlineOnlyWorkMode()) return { replayed: 0, pending: 0, skipped: 'online-only' };
     activeFirestore = options.firestore || activeFirestore;
     activeOwnerUid = String(options.ownerUid || activeOwnerUid || '').trim();
     if (!activeFirestore || !activeOwnerUid) return { replayed: 0, pending: 0 };
@@ -2053,6 +2300,7 @@ export async function replayDurableFirestoreMutations(options = {}) {
 }
 
 export async function listPendingDurableFirestoreMutations(options = {}) {
+    if (isOnlineOnlyWorkMode()) return [];
     const ownerUid = String(options.ownerUid || '').trim();
     const records = await Promise.all((await listMutations())
         .filter((record) => !ownerUid || !record.ownerUid || record.ownerUid === ownerUid)
@@ -2348,6 +2596,9 @@ export function subscribeDurableMutationQueue(listener) {
 }
 
 export async function flushDurableFirestoreMutations(options = {}) {
+    if (isOnlineOnlyWorkMode()) {
+        return { flushed: 0, failed: 0, timedOut: false, skipped: 'online-only' };
+    }
     activeFirestore = options.firestore || activeFirestore;
     activeOwnerUid = String(options.ownerUid || activeOwnerUid || '').trim();
     if (!isSessionWriteSyncAllowed(activeOwnerUid)) {
