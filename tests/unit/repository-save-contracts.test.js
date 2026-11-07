@@ -6,11 +6,17 @@ const queueMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../../offline/firestore-ops.js', () => ({
-    doc: vi.fn((collectionRef, id) => ({
-        id: String(id || 'generated-id'),
-        path: id ? `${collectionRef.path}/${id}` : `${collectionRef.path}/generated-id`,
-        firestore: collectionRef.firestore
-    })),
+    doc: vi.fn((reference, ...segments) => {
+        const normalizedSegments = segments.map((segment) => String(segment || '')).filter(Boolean);
+        const id = normalizedSegments.at(-1) || 'generated-id';
+        return {
+            id,
+            path: `${reference.path}/${normalizedSegments.length
+                ? normalizedSegments.join('/')
+                : id}`,
+            firestore: reference.firestore
+        };
+    }),
     serverTimestamp: vi.fn(() => ({ _methodName: 'serverTimestamp' }))
 }));
 
@@ -20,7 +26,12 @@ vi.mock('../../offline/durable-mutation-queue.js', () => ({
 }));
 
 import { updateProgramOrder } from '../../offline/repositories/programs-repository.js';
-import { setSupplementDoseTakenStates } from '../../offline/repositories/supplements-repository.js';
+import { updateClient } from '../../offline/repositories/clients-repository.js';
+import {
+    queueSupplementPlanSave,
+    queueSupplementStructureMigration,
+    setSupplementDoseTakenStates
+} from '../../offline/repositories/supplements-repository.js';
 
 describe('repository save contracts', () => {
     beforeEach(() => {
@@ -84,6 +95,74 @@ describe('repository save contracts', () => {
         expect(Object.keys(options.data)).toHaveLength(2);
         expect(options.changeContext.events).toHaveLength(2);
         expect(options.changeContext.events.map((event) => event.taken)).toEqual([true, false]);
+    });
+
+    it('stores a structural supplement edit as one undoable atomic batch', async () => {
+        const cycleRef = {
+            path: 'artifacts/app/users/user-1/cycles/cycle-1',
+            firestore: { id: 'db' }
+        };
+        const previousPlan = { supplements: [], data: [], doseMerges: [] };
+        const nextPlan = {
+            supplements: [{ name: 'Magnesium', slot: 0 }],
+            data: [],
+            doseMerges: []
+        };
+
+        await queueSupplementPlanSave(cycleRef, nextPlan, {
+            previousPlan,
+            flushNow: true
+        });
+
+        expect(queueMocks.batch).toHaveBeenCalledOnce();
+        expect(queueMocks.mutation).not.toHaveBeenCalled();
+        const options = queueMocks.batch.mock.calls[0][0];
+        expect(options.actions).toHaveLength(3);
+        expect(options.actions.at(-1)).toMatchObject({
+            operation: 'update',
+            path: cycleRef.path
+        });
+        expect(options.changeContext.events).toEqual(expect.arrayContaining([
+            expect.objectContaining({ type: 'add', supplementName: 'Magnesium' })
+        ]));
+    });
+
+    it('keeps automatic supplement migration out of user action history', async () => {
+        const cycleRef = {
+            path: 'artifacts/app/users/user-1/cycles/cycle-1',
+            firestore: { id: 'db' }
+        };
+
+        await queueSupplementStructureMigration(cycleRef, {
+            supplements: [{ name: 'Magnesium', slot: 0 }],
+            data: [],
+            doseMerges: []
+        });
+
+        expect(queueMocks.mutation).toHaveBeenCalledTimes(2);
+        queueMocks.mutation.mock.calls.forEach(([options]) => {
+            expect(options.skipActionHistory).toBe(true);
+        });
+        expect(queueMocks.batch).not.toHaveBeenCalled();
+    });
+
+    it('can keep automatic client-card reconciliation out of action history', async () => {
+        const clientsCollection = {
+            path: 'artifacts/app/users/trainer-1/clients',
+            firestore: { id: 'db' }
+        };
+
+        await updateClient(
+            clientsCollection,
+            'client-1',
+            { linkStatus: 'active' },
+            { skipActionHistory: true }
+        );
+
+        expect(queueMocks.mutation).toHaveBeenCalledWith(expect.objectContaining({
+            path: `${clientsCollection.path}/client-1`,
+            skipActionHistory: true
+        }));
     });
 
     it('propagates an atomic repository failure to the UI handler', async () => {

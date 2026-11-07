@@ -2,10 +2,12 @@ import {
     arrayUnion,
     doc,
     getDoc,
-    serverTimestamp,
-    writeBatch
+    serverTimestamp
 } from '../firestore-ops.js';
-import { scheduleDurableFirestoreMutation } from '../durable-mutation-queue.js';
+import {
+    scheduleDurableFirestoreBatch,
+    scheduleDurableFirestoreMutation
+} from '../durable-mutation-queue.js';
 
 function scheduleCycleMutation(reference, operation, data = null, options = {}) {
     return scheduleDurableFirestoreMutation({
@@ -26,19 +28,44 @@ export async function createCycle(firestoreDb, cyclesCollection, cycleData, opti
 
     const linkedTrainerAccessRef = options.linkedTrainerAccessRef || null;
     if (firestoreDb && linkedTrainerAccessRef) {
-        const batch = writeBatch(firestoreDb);
         const cycleRef = doc(cyclesCollection);
-        batch.set(cycleRef, { ...cycleData });
-
         const linkedSnap = await getDoc(linkedTrainerAccessRef);
+        const actions = [{
+            operation: 'set',
+            path: cycleRef.path,
+            data: { ...cycleData },
+            baseSnapshot: { captured: true, exists: false, data: null }
+        }];
         if (linkedSnap.exists() && linkedSnap.data()?.fullCycleAccess !== true) {
-            batch.update(linkedTrainerAccessRef, {
-                allowedCycleIds: arrayUnion(cycleRef.id),
-                accessUpdatedAt: serverTimestamp()
+            actions.push({
+                operation: 'update',
+                path: linkedTrainerAccessRef.path,
+                data: {
+                    allowedCycleIds: arrayUnion(cycleRef.id),
+                    accessUpdatedAt: serverTimestamp()
+                },
+                baseSnapshot: {
+                    captured: true,
+                    exists: true,
+                    data: linkedSnap.data() || {}
+                }
             });
         }
 
-        await batch.commit();
+        await scheduleDurableFirestoreBatch({
+            key: `cycle:create-linked:${cycleRef.path}`,
+            firestore: firestoreDb,
+            actions,
+            actionHistoryUndoable: false,
+            changeContext: {
+                category: 'cycle',
+                events: [{
+                    key: cycleRef.id,
+                    type: 'cycle-created',
+                    cycleName: String(cycleData?.name || '').trim()
+                }]
+            }
+        });
         return cycleRef;
     }
 

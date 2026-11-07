@@ -41,6 +41,8 @@ let reportsPageModulePromise = null;
 let supplementPageModule = null;
 let supplementPageModulePromise = null;
 let syncHistoryPageModulePromise = null;
+let actionHistoryPageModule = null;
+let actionHistoryPageModulePromise = null;
 let supportPageModulePromise = null;
 let accountSecurityPageModulePromise = null;
 const lazyPageRenderTokens = new Map();
@@ -238,6 +240,74 @@ function renderSyncHistoryPage() {
         'renderSyncHistoryPage',
         'syncHistory'
     );
+}
+
+function loadActionHistoryPageModule() {
+    if (actionHistoryPageModule) return Promise.resolve(actionHistoryPageModule);
+    if (!actionHistoryPageModulePromise) {
+        actionHistoryPageModulePromise = import('./pages/action-history.js')
+            .then((module) => {
+                actionHistoryPageModule = module;
+                return module;
+            })
+            .catch((error) => {
+                actionHistoryPageModulePromise = null;
+                throw error;
+            });
+    }
+    return actionHistoryPageModulePromise;
+}
+
+function getActionHistoryPageContext() {
+    return {
+        firestore: db,
+        appId,
+        ownerUid: getCurrentAuthUid()
+    };
+}
+
+function updateActionHistoryTopBarControls(patch = {}) {
+    if (typeof patch.canUndo === 'boolean') state.actionHistoryCanUndo = patch.canUndo;
+    if (typeof patch.canRedo === 'boolean') state.actionHistoryCanRedo = patch.canRedo;
+    if (typeof patch.busy === 'boolean') state.actionHistoryBusy = patch.busy;
+    const undo = document.querySelector('.action-history-topbar__undo');
+    const redo = document.querySelector('.action-history-topbar__redo');
+    if (undo) undo.disabled = state.actionHistoryBusy || !state.actionHistoryCanUndo;
+    if (redo) redo.disabled = state.actionHistoryBusy || !state.actionHistoryCanRedo;
+}
+
+function renderActionHistoryPage() {
+    return renderLazyPage(
+        () => loadActionHistoryPageModule().then((module) => {
+            module.configureActionHistoryPage?.({
+                createElement,
+                showToast,
+                getContext: getActionHistoryPageContext,
+                updateControls: updateActionHistoryTopBarControls
+            });
+            return module;
+        }),
+        'renderActionHistoryPage',
+        'actionHistory'
+    );
+}
+
+function undoLatestAppAction() {
+    return loadActionHistoryPageModule()
+        .then((module) => module.undoLatestAction?.())
+        .catch((error) => {
+            console.error('[action-history] undo failed:', error);
+            showToast('Не удалось отменить действие');
+        });
+}
+
+function redoLatestAppAction() {
+    return loadActionHistoryPageModule()
+        .then((module) => module.redoLatestAction?.())
+        .catch((error) => {
+            console.error('[action-history] redo failed:', error);
+            showToast('Не удалось вернуть действие');
+        });
 }
 
 function renderSupportPage() {
@@ -444,6 +514,7 @@ import { createCycle, deleteCycle, updateCycle } from './offline/repositories/cy
 import { createSupportTicket } from './offline/repositories/support-repository.js';
 import {
     clearDurableMutationQueueSession,
+    configureDurableActionHistory,
     flushDurableFirestoreMutations,
     getDurableMutationDependencyForPath,
     getDurableMutationDependencyState,
@@ -455,6 +526,8 @@ import {
     replayDurableFirestoreMutations,
     resolveQuarantinedDurableMutation,
     retryDurableFirestoreMutation,
+    scheduleDurableFirestoreBatch,
+    scheduleDurableFirestoreMutation,
     subscribeDurableMutationQueue
 } from './offline/durable-mutation-queue.js';
 import {
@@ -493,6 +566,8 @@ import {
     moveCompletedJournalRecordToDate,
     replacePlannedTrainingWithCompleted
 } from './offline/repositories/journal-repository.js';
+
+configureDurableActionHistory({ enabled: true });
 
 const LocalBuildInfo = registerPlugin('LocalBuildInfo');
 
@@ -1187,6 +1262,9 @@ let state = {
     pendingMealSyncReview: null,
     pendingSyncHistoryQueueKey: '',
     pendingSyncHistoryFilter: '',
+    actionHistoryCanUndo: false,
+    actionHistoryCanRedo: false,
+    actionHistoryBusy: false,
     appleHealthSyncReturn: initialAppleHealthSyncReturn,
     appleHealthSyncToastShown: false,
 
@@ -1628,11 +1706,20 @@ export async function changeOfflineWorkEnabled(enabled) {
     }
 
     const profileRef = getUserAccountSettingsRef(ownerUid);
-    await setDoc(profileRef, {
-        offlineWorkEnabled: nextEnabled,
-        offlineWorkModeUpdatedAt: serverTimestamp(),
-        updatedAt: serverTimestamp()
-    }, { merge: true });
+    await commitOnlineFeatureDurableBatch({
+        key: 'profile:offline-work-mode',
+        ownerUid,
+        skipActionHistory: true,
+        actions: [{
+            operation: 'update',
+            path: profileRef.path,
+            data: {
+                offlineWorkEnabled: nextEnabled,
+                offlineWorkModeUpdatedAt: serverTimestamp(),
+                updatedAt: serverTimestamp()
+            }
+        }]
+    });
 
     state.userProfile = {
         ...(state.userProfile || {}),
@@ -5065,9 +5152,16 @@ async function syncTrainerClientCardsFromAcceptedInvites(options = {}) {
                 if (!inv.exists()) continue;
                 const st = inv.data()?.status;
                 if (st === 'accepted') {
-                    await updateClient(getClientsCollection(), c.id, { linkStatus: 'active' });
+                    await updateClient(
+                        getClientsCollection(),
+                        c.id,
+                        { linkStatus: 'active' },
+                        { skipActionHistory: true }
+                    );
                 } else if (st === 'rejected') {
-                    await deleteClient(getClientsCollection(), c.id);
+                    await deleteClient(getClientsCollection(), c.id, {
+                        skipActionHistory: true
+                    });
                 }
                 continue;
             }
@@ -5078,13 +5172,57 @@ async function syncTrainerClientCardsFromAcceptedInvites(options = {}) {
                 if (!isContextCurrent()) return;
                 const isLinked = linkedSnap.exists() && linkedSnap.data()?.active === true;
                 if (!isLinked) {
-                    await deleteClient(getClientsCollection(), c.id);
+                    await deleteClient(getClientsCollection(), c.id, {
+                        skipActionHistory: true
+                    });
                 }
             }
         } catch (e) {
             console.warn('sync invite', e);
         }
     }
+}
+
+function getDurableBaseSnapshot(snapshot) {
+    const exists = snapshot?.exists?.() === true;
+    return {
+        captured: true,
+        exists,
+        data: exists ? snapshot.data() || {} : null,
+        capturedAt: Date.now()
+    };
+}
+
+async function commitOnlineFeatureDurableBatch(options = {}) {
+    const ownerUid = String(options.ownerUid || userId || '').trim();
+    const result = await scheduleDurableFirestoreBatch({
+        key: options.key,
+        firestore: db,
+        ownerUid,
+        actions: options.actions,
+        changeContext: options.changeContext,
+        actionHistoryUndoable: options.actionHistoryUndoable !== false,
+        skipActionHistory: options.skipActionHistory === true,
+        delayMs: 0
+    });
+    if (result?.committed === true) return result;
+
+    await flushDurableFirestoreMutations({
+        firestore: db,
+        ownerUid,
+        timeoutMs: 15_000
+    });
+    const pending = await listPendingDurableFirestoreMutations({ ownerUid });
+    const ownRecord = pending.find((record) => record.key === result?.key);
+    if (ownRecord) {
+        const error = new Error(
+            ownRecord.lastError
+            || 'Изменение сохранено в очереди, но сервер пока его не подтвердил.'
+        );
+        error.code = ownRecord.lastErrorCode || 'durable-mutation/pending';
+        throw error;
+    }
+    return result;
 }
 
 async function createTrainerInviteByPublicCode(codeRaw) {
@@ -5114,25 +5252,49 @@ async function createTrainerInviteByPublicCode(codeRaw) {
     const clientsCol = getClientsCollection();
     const newCardRef = doc(clientsCol);
     const inviteRef = doc(getTrainerInvitesCollection(clientUid));
-    const batch = writeBatch(db);
-    batch.set(newCardRef, {
-        name: displayName,
-        linkedUserUid: clientUid,
-        linkStatus: 'pending',
-        inviteId: inviteRef.id,
-        invitedPublicCode: code,
-        createdAt: serverTimestamp()
+    await commitOnlineFeatureDurableBatch({
+        key: `trainer-invite:create:${inviteRef.id}`,
+        ownerUid: trainerUid,
+        actionHistoryUndoable: false,
+        actions: [
+            {
+                operation: 'set',
+                path: newCardRef.path,
+                data: {
+                    name: displayName,
+                    linkedUserUid: clientUid,
+                    linkStatus: 'pending',
+                    inviteId: inviteRef.id,
+                    invitedPublicCode: code,
+                    createdAt: serverTimestamp()
+                },
+                baseSnapshot: { captured: true, exists: false, data: null }
+            },
+            {
+                operation: 'set',
+                path: inviteRef.path,
+                data: {
+                    trainerUid,
+                    trainerClientCardId: newCardRef.id,
+                    trainerFirstName: trainerName.firstName,
+                    trainerLastName: trainerName.lastName,
+                    trainerName: trainerName.fullName,
+                    status: 'pending',
+                    createdAt: serverTimestamp()
+                },
+                baseSnapshot: { captured: true, exists: false, data: null }
+            }
+        ],
+        changeContext: {
+            category: 'trainer-access',
+            events: [{
+                key: inviteRef.id,
+                type: 'invite-created',
+                trainerName: trainerName.fullName,
+                clientName: displayName
+            }]
+        }
     });
-    batch.set(inviteRef, {
-        trainerUid: trainerUid,
-        trainerClientCardId: newCardRef.id,
-        trainerFirstName: trainerName.firstName,
-        trainerLastName: trainerName.lastName,
-        trainerName: trainerName.fullName,
-        status: 'pending',
-        createdAt: serverTimestamp()
-    });
-    await batch.commit();
 }
 
 export async function fetchPendingTrainerInvites() {
@@ -5155,20 +5317,47 @@ export async function acceptTrainerInviteClient(inviteId) {
     const trainerUid = data.trainerUid;
     if (typeof trainerUid !== 'string' || !trainerUid) throw new Error('Некорректные данные приглашения');
 
-    const batch = writeBatch(db);
-    batch.update(invRef, { status: 'accepted', acceptedAt: serverTimestamp() });
-    batch.set(getLinkedTrainerDocRef(userId, trainerUid), {
-        active: true,
-        trainerClientCardId: data.trainerClientCardId || '',
-        inviteId: inviteId,
-        trainerFirstName: String(data.trainerFirstName || '').trim(),
-        trainerLastName: String(data.trainerLastName || '').trim(),
-        trainerName: String(data.trainerName || '').trim(),
-        fullCycleAccess: false,
-        allowedCycleIds: [],
-        linkedAt: serverTimestamp()
+    const linkedRef = getLinkedTrainerDocRef(userId, trainerUid);
+    const linkedSnap = await getDoc(linkedRef);
+    const trainerDisplayName = String(data.trainerName || '').trim()
+        || [data.trainerFirstName, data.trainerLastName].filter(Boolean).join(' ').trim()
+        || 'Тренер';
+    await commitOnlineFeatureDurableBatch({
+        key: `trainer-invite:accept:${inviteId}`,
+        ownerUid: userId,
+        actions: [
+            {
+                operation: 'update',
+                path: invRef.path,
+                data: { status: 'accepted', acceptedAt: serverTimestamp() },
+                baseSnapshot: getDurableBaseSnapshot(snap)
+            },
+            {
+                operation: 'set',
+                path: linkedRef.path,
+                data: {
+                    active: true,
+                    trainerClientCardId: data.trainerClientCardId || '',
+                    inviteId,
+                    trainerFirstName: String(data.trainerFirstName || '').trim(),
+                    trainerLastName: String(data.trainerLastName || '').trim(),
+                    trainerName: String(data.trainerName || '').trim(),
+                    fullCycleAccess: false,
+                    allowedCycleIds: [],
+                    linkedAt: serverTimestamp()
+                },
+                baseSnapshot: getDurableBaseSnapshot(linkedSnap)
+            }
+        ],
+        changeContext: {
+            category: 'trainer-access',
+            events: [{
+                key: inviteId,
+                type: 'invite-accepted',
+                trainerName: trainerDisplayName
+            }]
+        }
     });
-    await batch.commit();
 }
 
 export async function rejectTrainerInviteClient(inviteId) {
@@ -5178,7 +5367,29 @@ export async function rejectTrainerInviteClient(inviteId) {
     const snap = await getDoc(invRef);
     if (!snap.exists()) return;
     if (snap.data()?.status !== 'pending') return;
-    await updateDoc(invRef, { status: 'rejected', rejectedAt: serverTimestamp() });
+    const data = snap.data() || {};
+    const trainerDisplayName = String(data.trainerName || '').trim()
+        || [data.trainerFirstName, data.trainerLastName].filter(Boolean).join(' ').trim()
+        || 'Тренер';
+    await commitOnlineFeatureDurableBatch({
+        key: `trainer-invite:reject:${inviteId}`,
+        ownerUid: userId,
+        actionHistoryUndoable: false,
+        actions: [{
+            operation: 'update',
+            path: invRef.path,
+            data: { status: 'rejected', rejectedAt: serverTimestamp() },
+            baseSnapshot: getDurableBaseSnapshot(snap)
+        }],
+        changeContext: {
+            category: 'trainer-access',
+            events: [{
+                key: inviteId,
+                type: 'invite-rejected',
+                trainerName: trainerDisplayName
+            }]
+        }
+    });
 }
 
 export async function fetchLinkedTrainersForClient() {
@@ -5260,27 +5471,74 @@ export async function saveLinkedTrainerCycleAccess(trainerUid, options = {}) {
     );
 
     const ownCycles = await fetchOwnCyclesForClientAccessRaw();
-    const batch = writeBatch(db);
-    batch.update(linkedRef, {
-        fullCycleAccess,
-        allowedCycleIds: [...allowedCycleIds],
-        accessUpdatedAt: serverTimestamp()
-    });
+    const actions = [{
+        operation: 'update',
+        path: linkedRef.path,
+        data: {
+            fullCycleAccess,
+            allowedCycleIds: [...allowedCycleIds],
+            accessUpdatedAt: serverTimestamp()
+        },
+        baseSnapshot: getDurableBaseSnapshot(linkedSnap)
+    }];
 
     for (const cycle of ownCycles) {
-        const cycleRef = doc(db, 'artifacts', appId, 'users', userId, 'cycles', cycle.id);
         const fieldName = `trainerAccess.${normalizedTrainerUid}`;
         const shouldGrant = allowedCycleIds.has(cycle.id);
         const alreadyGranted = cycleHasTrainerDirectAccess(cycle, normalizedTrainerUid);
 
         if (shouldGrant) {
-            batch.update(cycleRef, { [fieldName]: true });
+            actions.push({
+                operation: 'update',
+                path: doc(db, 'artifacts', appId, 'users', userId, 'cycles', cycle.id).path,
+                data: { [fieldName]: true },
+                baseSnapshot: {
+                    captured: true,
+                    exists: true,
+                    data: cycle,
+                    capturedAt: Date.now()
+                }
+            });
         } else if (alreadyGranted) {
-            batch.update(cycleRef, { [fieldName]: deleteField() });
+            actions.push({
+                operation: 'update',
+                path: doc(db, 'artifacts', appId, 'users', userId, 'cycles', cycle.id).path,
+                data: { [fieldName]: deleteField() },
+                baseSnapshot: {
+                    captured: true,
+                    exists: true,
+                    data: cycle,
+                    capturedAt: Date.now()
+                }
+            });
         }
     }
 
-    await batch.commit();
+    const linkedData = linkedSnap.data() || {};
+    const trainerDisplayName = String(linkedData.trainerName || '').trim()
+        || [linkedData.trainerFirstName, linkedData.trainerLastName]
+            .filter(Boolean)
+            .join(' ')
+            .trim()
+        || 'Тренер';
+    await commitOnlineFeatureDurableBatch({
+        key: `trainer-access:update:${normalizedTrainerUid}`,
+        ownerUid: userId,
+        actions,
+        changeContext: {
+            category: 'trainer-access',
+            events: [{
+                key: normalizedTrainerUid,
+                type: 'access-updated',
+                trainerName: trainerDisplayName,
+                fullCycleAccess,
+                cycleNames: ownCycles
+                    .filter((cycle) => allowedCycleIds.has(cycle.id))
+                    .map((cycle) => String(cycle.name || '').trim())
+                    .filter(Boolean)
+            }]
+        }
+    });
 
     const nextCycles = ownCycles.map((cycle) => {
         const nextAccessMap = { ...getCycleTrainerAccessMap(cycle) };
@@ -5313,33 +5571,67 @@ export async function disconnectLinkedTrainerClient(trainerUid) {
     const trainerClientCardId = String(linkedData.trainerClientCardId || '').trim();
     const inviteId = String(linkedData.inviteId || '').trim();
     const ownCycles = await fetchOwnCyclesForClientAccessRaw();
-    const batch = writeBatch(db);
-
-    batch.delete(linkedRef);
+    const actions = [{
+        operation: 'delete',
+        path: linkedRef.path,
+        baseSnapshot: getDurableBaseSnapshot(linkedSnap)
+    }];
 
     if (inviteId) {
-        batch.delete(
-            doc(
-                db,
-                'artifacts',
-                appId,
-                'users',
-                userId,
-                'trainerInvites',
-                inviteId
-            )
+        const inviteRef = doc(
+            db,
+            'artifacts',
+            appId,
+            'users',
+            userId,
+            'trainerInvites',
+            inviteId
         );
+        const inviteSnap = await getDoc(inviteRef);
+        if (inviteSnap.exists()) {
+            actions.push({
+                operation: 'delete',
+                path: inviteRef.path,
+                baseSnapshot: getDurableBaseSnapshot(inviteSnap)
+            });
+        }
     }
 
     for (const cycle of ownCycles) {
         if (!cycleHasTrainerDirectAccess(cycle, normalizedTrainerUid)) continue;
-        batch.update(
-            doc(db, 'artifacts', appId, 'users', userId, 'cycles', cycle.id),
-            { [`trainerAccess.${normalizedTrainerUid}`]: deleteField() }
-        );
+        actions.push({
+            operation: 'update',
+            path: doc(db, 'artifacts', appId, 'users', userId, 'cycles', cycle.id).path,
+            data: { [`trainerAccess.${normalizedTrainerUid}`]: deleteField() },
+            baseSnapshot: {
+                captured: true,
+                exists: true,
+                data: cycle,
+                capturedAt: Date.now()
+            }
+        });
     }
 
-    await batch.commit();
+    const trainerDisplayName = String(linkedData.trainerName || '').trim()
+        || [linkedData.trainerFirstName, linkedData.trainerLastName]
+            .filter(Boolean)
+            .join(' ')
+            .trim()
+        || 'Тренер';
+    await commitOnlineFeatureDurableBatch({
+        key: `trainer-access:disconnect:${normalizedTrainerUid}`,
+        ownerUid: userId,
+        actionHistoryUndoable: false,
+        actions,
+        changeContext: {
+            category: 'trainer-access',
+            events: [{
+                key: normalizedTrainerUid,
+                type: 'trainer-disconnected',
+                trainerName: trainerDisplayName
+            }]
+        }
+    });
 
     if (trainerClientCardId) {
         try {
@@ -16793,7 +17085,7 @@ function setupProfileCabinetTopBarTitleSync() {
     const rootScroll = document.getElementById('root');
     const topBar = document.querySelector('.top-bar.top-bar--profile');
     const barTitle = topBar?.querySelector('.top-bar-profile-title');
-    const historyButton = topBar?.querySelector('.top-profile-sync-history-btn');
+    const historyActions = topBar?.querySelector('.top-profile-history-actions');
     const pageTitle = document.querySelector('.profile-cabinet-page > .profile-cabinet-title');
     if (!rootScroll || !topBar || !barTitle || !pageTitle) return;
 
@@ -16813,9 +17105,9 @@ function setupProfileCabinetTopBarTitleSync() {
         const shouldShowBorder = hiddenPx > EPS;
 
         barTitle.style.opacity = shouldSwapTitles ? '1' : '0';
-        if (historyButton) {
-            historyButton.style.opacity = shouldSwapTitles ? '0' : '1';
-            historyButton.style.pointerEvents = shouldSwapTitles ? 'none' : 'auto';
+        if (historyActions) {
+            historyActions.style.opacity = shouldSwapTitles ? '0' : '1';
+            historyActions.style.pointerEvents = shouldSwapTitles ? 'none' : 'auto';
         }
         pageTitle.style.opacity = shouldSwapTitles ? '0' : '1';
         topBar.classList.toggle('top-bar-stuck-border', shouldShowBorder);
@@ -16843,9 +17135,9 @@ function setupProfileCabinetTopBarTitleSync() {
         rootScroll.removeEventListener('scroll', requestUpdate);
         window.removeEventListener('resize', requestUpdate);
         barTitle.style.opacity = '0';
-        if (historyButton) {
-            historyButton.style.opacity = '1';
-            historyButton.style.pointerEvents = 'auto';
+        if (historyActions) {
+            historyActions.style.opacity = '1';
+            historyActions.style.pointerEvents = 'auto';
         }
         pageTitle.style.opacity = '1';
         topBar.classList.remove('top-bar-stuck-border');
@@ -18056,6 +18348,9 @@ export function renderTopBar() {
     if (state.currentPage === 'syncHistory') {
         topBar.classList.add('top-bar--sync-history');
     }
+    if (state.currentPage === 'actionHistory') {
+        topBar.classList.add('top-bar--action-history');
+    }
     if (state.currentPage === 'journal' && state.selectedJournalRecord) {
         topBar.classList.add('top-bar--journal-record-details');
     }
@@ -18219,6 +18514,15 @@ export function renderTopBar() {
         showBack = true;
     }
 
+    if (state.currentPage === 'actionHistory') {
+        backBtn.innerHTML = TOPBAR_BACK_ARROW_MARKUP;
+        backBtn.onclick = () => {
+            state.currentPage = 'profile';
+            render();
+        };
+        showBack = true;
+    }
+
     if (state.currentPage === 'syncHistory') {
         backBtn.innerHTML = TOPBAR_BACK_ARROW_MARKUP;
         backBtn.onclick = () => {
@@ -18306,6 +18610,44 @@ export function renderTopBar() {
         return;
     }
 
+    if (state.currentPage === 'actionHistory') {
+        const barTitle = document.createElement('div');
+        barTitle.className = 'top-bar-action-history-title';
+        barTitle.textContent = 'История';
+
+        const actions = document.createElement('div');
+        actions.className = 'action-history-topbar__actions';
+        const createHistoryArrow = (className, label, svg, onClick, disabled) => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = `action-history-topbar__button ${className}`;
+            button.setAttribute('aria-label', label);
+            button.innerHTML = svg;
+            button.disabled = disabled;
+            button.addEventListener('click', onClick);
+            return button;
+        };
+        const undo = createHistoryArrow(
+            'action-history-topbar__undo',
+            'Отменить последнее действие',
+            '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M7.825 13H15q1.25 0 2.125.875T18 16t-.875 2.125T15 19H8q-.425 0-.712-.288T7 18t.288-.712T8 17h7q.425 0 .713-.288T16 16t-.288-.712T15 15H7.825l1.6 1.6q.275.275.275.7t-.275.7t-.7.275t-.7-.275l-3.3-3.3q-.15-.15-.213-.325T4.45 14t.063-.375t.212-.325l3.3-3.3q.275-.275.7-.275t.7.275t.275.7t-.275.7z"/></svg>',
+            () => void undoLatestAppAction(),
+            !state.actionHistoryCanUndo || state.actionHistoryBusy
+        );
+        const redo = createHistoryArrow(
+            'action-history-topbar__redo',
+            'Вернуть отменённое действие',
+            '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M16.175 13H9q-1.25 0-2.125.875T6 16t.875 2.125T9 19h7q.425 0 .713-.288T17 18t-.288-.712T16 17H9q-.425 0-.712-.288T8 16t.288-.712T9 15h7.175l-1.6 1.6q-.275.275-.275.7t.275.7t.7.275t.7-.275l3.3-3.3q.15-.15.213-.325T19.55 14t-.062-.375t-.213-.325l-3.3-3.3q-.275-.275-.7-.275t-.7.275t-.275.7t.275.7z"/></svg>',
+            () => void redoLatestAppAction(),
+            !state.actionHistoryCanRedo || state.actionHistoryBusy
+        );
+        actions.append(undo, redo);
+        topBar.append(barTitle, actions);
+        root.prepend(topBar);
+        setupFloatingTimer(topBar);
+        return;
+    }
+
     if (state.currentPage === 'reports' && state.reportsView === 'summary') {
         const barTitle = document.createElement('div');
         barTitle.className = 'reports-summary-topbar-title reports-details-topbar-title';
@@ -18366,22 +18708,42 @@ export function renderTopBar() {
         const historyBtn = document.createElement('button');
         historyBtn.type = 'button';
         historyBtn.className = 'top-profile-sync-history-btn';
-        historyBtn.setAttribute('aria-label', 'История синхронизации');
+        historyBtn.setAttribute('aria-label', 'Синхронизация');
         historyBtn.innerHTML = `
             <svg xmlns="http://www.w3.org/2000/svg" width="23" height="23" viewBox="0 0 24 24" aria-hidden="true">
                 <path fill="currentColor" d="M12 3a9 9 0 1 1-8.49 6H1l3.25-3.25L7.5 9H5.58A7 7 0 1 0 12 5zm-1 4h2v4.59l3.2 3.2l-1.41 1.42L11 12.41z"/>
             </svg>
+            <span>Синхронизация</span>
         `;
         historyBtn.onclick = () => {
             state.currentPage = 'syncHistory';
             render();
         };
 
+        const actionHistoryBtn = document.createElement('button');
+        actionHistoryBtn.type = 'button';
+        actionHistoryBtn.className = 'top-profile-action-history-btn';
+        actionHistoryBtn.setAttribute('aria-label', 'История действий');
+        actionHistoryBtn.innerHTML = `
+            <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="currentColor" d="M5 3h14q.825 0 1.413.588T21 5v14q0 .825-.587 1.413T19 21H5q-.825 0-1.412-.587T3 19V5q0-.825.588-1.412T5 3m2 5h10V6H7zm0 5h10v-2H7zm0 5h7v-2H7z"/>
+            </svg>
+            <span>История</span>
+        `;
+        actionHistoryBtn.onclick = () => {
+            state.currentPage = 'actionHistory';
+            render();
+        };
+
+        const profileActions = document.createElement('div');
+        profileActions.className = 'top-profile-history-actions';
+        profileActions.append(historyBtn, actionHistoryBtn);
+
         const barTitle = document.createElement('div');
         barTitle.className = 'top-bar-profile-title top-bar-program-title';
         barTitle.textContent = 'Личный кабинет';
         barTitle.style.opacity = '0';
-        center.append(historyBtn, barTitle);
+        center.append(profileActions, barTitle);
         topBar.appendChild(center);
 
         const settingsBtn = document.createElement('button');
@@ -19669,6 +20031,9 @@ applyAppConnectivityState();
 
 export function render() {
     cancelActiveTrainingReorders();
+    if (state.currentPage !== 'actionHistory') {
+        actionHistoryPageModule?.teardownActionHistoryPage?.();
+    }
 
     if ((state.currentPage === 'meal' || state.currentPage === 'mealsReport') && !mealPageModule) {
         deferFullRenderUntilPageModuleReady(state.currentPage, loadMealPageModule);
@@ -19778,6 +20143,8 @@ export function render() {
         });
     } else if (state.currentPage === 'syncHistory') {
         void renderSyncHistoryPage();
+    } else if (state.currentPage === 'actionHistory') {
+        void renderActionHistoryPage();
     } else if (state.currentPage === 'support') {
         renderSupportPage();
     } else if (state.currentPage === 'accountSecurity') {

@@ -59,4 +59,15 @@ describe('app view policy', () => {
         expect(policy.nativeStatusBarVisible).toBe(false);
         expect(policy.standaloneTopGap).toBe(true);
     });
+
+    it('hides native chrome and bottom navigation in action history', () => {
+        const policy = deriveAppViewPolicy(
+            { currentPage: 'actionHistory' },
+            { authenticated: true, modeSelected: true }
+        );
+
+        expect(policy.bottomNavVisible).toBe(false);
+        expect(policy.nativeStatusBarVisible).toBe(false);
+        expect(policy.standaloneTopGap).toBe(true);
+    });
 });

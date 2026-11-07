@@ -407,4 +407,49 @@ describe('sync change summary', () => {
         expect(result.compactTitle).toBe('Обновлён профиль');
         expect(result.compactDetail).toBe('Изменено: имя, дата рождения');
     });
+
+    it('describes trainer access changes from an atomic batch', () => {
+        const result = buildDurableMutationChangeSummary({
+            path: 'artifacts/app/users/user/linkedTrainers/trainer-1',
+            operation: 'batch',
+            actions: [],
+            changeContext: {
+                category: 'trainer-access',
+                events: [{
+                    type: 'access-updated',
+                    trainerName: 'Анна Иванова',
+                    fullCycleAccess: false,
+                    cycleNames: ['Набор массы', 'Сушка']
+                }]
+            }
+        });
+
+        expect(result).toMatchObject({
+            category: 'trainer-access',
+            sectionTitle: 'Клиенты и доступ',
+            compactTitle: 'Изменены права тренера «Анна Иванова»',
+            compactDetail: 'Доступные циклы: Набор массы, Сушка'
+        });
+    });
+
+    it('describes client cycle creation from an atomic trainer batch', () => {
+        const result = buildDurableMutationChangeSummary({
+            path: 'artifacts/app/users/client/cycles/cycle-1',
+            operation: 'batch',
+            actions: [],
+            changeContext: {
+                category: 'cycle',
+                events: [{
+                    type: 'cycle-created',
+                    cycleName: 'Подготовка к старту'
+                }]
+            }
+        });
+
+        expect(result).toMatchObject({
+            category: 'cycle',
+            sectionTitle: 'Тренировки',
+            compactTitle: 'Создан цикл «Подготовка к старту»'
+        });
+    });
 });

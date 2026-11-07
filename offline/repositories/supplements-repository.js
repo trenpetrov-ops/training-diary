@@ -1,5 +1,8 @@
 import { doc, serverTimestamp } from '../firestore-ops.js';
-import { scheduleDurableFirestoreMutation } from '../durable-mutation-queue.js';
+import {
+    scheduleDurableFirestoreBatch,
+    scheduleDurableFirestoreMutation
+} from '../durable-mutation-queue.js';
 import {
     createSupplementStructureCompactionCheckpoint,
     createSupplementStructureOperation,
@@ -348,22 +351,20 @@ function writeSupplementDoseUpdates(cycleRef, updates) {
     );
 }
 
-function writeSupplementStructureOperation(cycleRef, previousPlan, nextPlan, options = {}) {
+function createSupplementStructureOperationAction(previousPlan, nextPlan, options = {}) {
     const operation = createSupplementStructureOperation(previousPlan, nextPlan, {
         deviceId: getSupplementDoseWriterDeviceId(),
         clientUpdatedAt: nextSupplementDoseEditTimestamp(),
         resolvedConflictKeys: options.resolvedConflictKeys
     });
-    if (!operation) return Promise.resolve();
+    if (!operation) return null;
 
     const structureRef = doc(
-        cycleRef,
+        options.cycleRef,
         'supplements',
         `structure_op_${operation.operationId}`
     );
-    return scheduleDurableFirestoreMutation({
-        key: `firestore:${structureRef.path}`,
-        firestore: cycleRef.firestore,
+    return {
         operation: 'set',
         path: structureRef.path,
         data: {
@@ -371,19 +372,36 @@ function writeSupplementStructureOperation(cycleRef, previousPlan, nextPlan, opt
             updatedAt: serverTimestamp()
         },
         merge: false,
+        baseSnapshot: {
+            captured: true,
+            exists: false,
+            data: null
+        }
+    };
+}
+
+function writeSupplementStructureOperation(cycleRef, previousPlan, nextPlan, options = {}) {
+    const action = createSupplementStructureOperationAction(previousPlan, nextPlan, {
+        ...options,
+        cycleRef
+    });
+    if (!action) return Promise.resolve();
+    return scheduleDurableFirestoreMutation({
+        key: `firestore:${action.path}`,
+        firestore: cycleRef.firestore,
+        ...action,
         reconcileMode: 'create-if-absent',
+        skipActionHistory: options.skipActionHistory === true,
         onError: (error) => {
             console.error('[supplement-structure-v3-save] failed:', error);
         }
     });
 }
 
-function writeSupplementStructureSnapshot(cycleRef, snapshot) {
+function createSupplementStructureSnapshotAction(cycleRef, snapshot) {
     const writerDeviceKey = `w_${encodeSupplementKey(getSupplementDoseWriterDeviceId())}`;
     const structureRef = doc(cycleRef, 'supplements', `structure_${writerDeviceKey}`);
-    return scheduleDurableFirestoreMutation({
-        key: `firestore:${structureRef.path}`,
-        firestore: cycleRef.firestore,
+    return {
         operation: 'set',
         path: structureRef.path,
         data: {
@@ -392,7 +410,17 @@ function writeSupplementStructureSnapshot(cycleRef, snapshot) {
             clientUpdatedAt: nextSupplementDoseEditTimestamp(),
             updatedAt: serverTimestamp()
         },
-        merge: true,
+        merge: true
+    };
+}
+
+function writeSupplementStructureSnapshot(cycleRef, snapshot, options = {}) {
+    const action = createSupplementStructureSnapshotAction(cycleRef, snapshot);
+    return scheduleDurableFirestoreMutation({
+        key: `firestore:${action.path}`,
+        firestore: cycleRef.firestore,
+        ...action,
+        skipActionHistory: options.skipActionHistory === true,
         onError: (error) => {
             console.error('[supplement-structure-save] failed:', error);
         }
@@ -406,9 +434,12 @@ export function queueSupplementStructureMigration(cycleRef, planData) {
         writeSupplementStructureOperation(
             cycleRef,
             { supplements: [], data: [], doseMerges: [] },
-            snapshot
+            snapshot,
+            { skipActionHistory: true }
         ),
-        writeSupplementStructureSnapshot(cycleRef, snapshot)
+        writeSupplementStructureSnapshot(cycleRef, snapshot, {
+            skipActionHistory: true
+        })
     ]).then(() => undefined);
 }
 
@@ -498,21 +529,34 @@ export function queueSupplementPlanSave(cycleRef, planData, options = {}) {
         ]);
         if (Object.keys(cyclePayload).length > 0) {
             if (shouldWriteFullPlan) {
-                writes.push(writeSupplementStructureOperation(
-                    cycleRef,
+                const structureOperationAction = createSupplementStructureOperationAction(
                     previousPlan || { supplements: [], data: [], doseMerges: [] },
                     snapshot,
                     {
+                        cycleRef,
                         resolvedConflictKeys: options.resolvedConflictKeys
                     }
-                ));
-                writes.push(writeSupplementStructureSnapshot(cycleRef, snapshot));
-                writes.push(scheduleDurableFirestoreMutation({
-                    key: `firestore:${cycleRef.path}`,
+                );
+                const structureSnapshotAction = createSupplementStructureSnapshotAction(
+                    cycleRef,
+                    snapshot
+                );
+                const batchId = String(
+                    structureOperationAction?.data?.operationId
+                    || structureSnapshotAction.data.clientUpdatedAt
+                );
+                writes.push(scheduleDurableFirestoreBatch({
+                    key: `supplement-plan:${cycleRef.path}:${batchId}`,
                     firestore: cycleRef.firestore,
-                    operation: 'update',
-                    path: cycleRef.path,
-                    data: cyclePayload,
+                    actions: [
+                        structureOperationAction,
+                        structureSnapshotAction,
+                        {
+                            operation: 'update',
+                            path: cycleRef.path,
+                            data: cyclePayload
+                        }
+                    ].filter(Boolean),
                     changeContext: cycleChangeContext,
                     delayMs: options.flushNow === true ? 0 : delayMs,
                     onError: (error) => {
@@ -804,6 +848,7 @@ export function queueSupplementStructureCheckpoint(
             updatedAt: serverTimestamp()
         },
         merge: true,
+        skipActionHistory: true,
         onError: (error) => {
             console.error('[supplement-structure-checkpoint] failed:', error);
         }

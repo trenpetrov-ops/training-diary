@@ -38,12 +38,24 @@ import { buildDurableMutationChangeSummary } from './sync-change-summary.js';
 import { buildDurableMutationReview } from './sync-review-model.js';
 import { isNetworkOffline } from './network-status.js';
 import { isOnlineOnlyWorkMode } from './offline-work-policy.js';
+import {
+    ACTION_HISTORY_MISSING_FIELD,
+    cloneActionHistoryValue,
+    isActionHistoryMissingField,
+    serializeActionHistoryEntryForServer
+} from './action-history-model.js';
+import {
+    listActionHistoryEntries,
+    patchActionHistoryEntry,
+    saveActionHistoryEntry
+} from './action-history-store.js';
 
 const DB_NAME = 'training-diary-durable-mutations-v1';
 const STORE_NAME = 'mutations';
 const FALLBACK_STORAGE_KEY = 'training-diary-durable-mutations-fallback-v1';
 const INDEXED_DB_TIMEOUT_MS = 1_500;
 const RECONCILIATION_SCHEMA_VERSION = 2;
+export const ACTION_HISTORY_CONFLICT_DIAGNOSTIC_CODE = 'TD-ACT-CONFLICT-001';
 
 const timers = new Map();
 const reconciliationTimers = new Map();
@@ -57,6 +69,7 @@ let activeDb = null;
 let activeFirestore = null;
 let activeOwnerUid = '';
 let revisionCounter = 0;
+let actionHistoryCaptureEnabled = false;
 const TRANSFORM_MARKER = '__tdFirestoreTransform';
 const TIMESTAMP_MARKER = '__tdFirestoreTimestamp';
 const DATE_MARKER = '__tdFirestoreDate';
@@ -90,6 +103,10 @@ const PERMANENT_ERROR_CODES = new Set([
     'unauthenticated',
     'unimplemented'
 ]);
+
+export function configureDurableActionHistory(options = {}) {
+    actionHistoryCaptureEnabled = options.enabled === true;
+}
 
 function normalizeMutationErrorCode(error) {
     const explicit = String(error?.code || '')
@@ -713,6 +730,287 @@ function applyProjectionAction(snapshot, action) {
     return { exists: true, data: next };
 }
 
+function cloneHistorySnapshotValue(value) {
+    if (value === undefined) return cloneActionHistoryValue(ACTION_HISTORY_MISSING_FIELD);
+    return encodeFirestoreValue(cloneProjectionValue(value));
+}
+
+function collectServerTimestampPaths(value, prefix = '', paths = []) {
+    if (!value || typeof value !== 'object') return paths;
+    if (String(value[TRANSFORM_MARKER] || '') === 'serverTimestamp') {
+        if (prefix) paths.push(prefix);
+        return paths;
+    }
+    if (Array.isArray(value)) {
+        value.forEach((item, index) => {
+            collectServerTimestampPaths(item, prefix ? `${prefix}.${index}` : String(index), paths);
+        });
+        return paths;
+    }
+    Object.entries(value).forEach(([key, item]) => {
+        if (key === TRANSFORM_MARKER) return;
+        collectServerTimestampPaths(item, prefix ? `${prefix}.${key}` : key, paths);
+    });
+    return paths;
+}
+
+function getActionHistoryContext(beforeSnapshot, afterSnapshot) {
+    const source = afterSnapshot?.exists === true
+        ? afterSnapshot.data
+        : beforeSnapshot?.exists === true
+            ? beforeSnapshot.data
+            : {};
+    const fields = [
+        'name',
+        'title',
+        'programName',
+        'exerciseName',
+        'date',
+        'cycleName',
+        'mealId'
+    ];
+    return Object.fromEntries(fields
+        .filter((field) => source?.[field] !== undefined)
+        .map((field) => [field, cloneHistorySnapshotValue(source[field])]));
+}
+
+function buildActionHistoryTarget(action, providedBaseSnapshot = null) {
+    const baseSnapshot = providedBaseSnapshot || action?.baseSnapshot || {};
+    const before = {
+        captured: baseSnapshot?.captured === true,
+        exists: baseSnapshot?.exists === true,
+        data: baseSnapshot?.exists === true && baseSnapshot?.data != null
+            ? cloneProjectionValue(baseSnapshot.data)
+            : null
+    };
+    const projected = applyProjectionAction(before, {
+        operation: action.operation,
+        data: action.data,
+        merge: action.merge === true,
+        mutationAt: action.mutationAt
+    });
+    const isPatch = action.operation === 'update' || action.merge === true;
+    const volatilePaths = collectServerTimestampPaths(action.data || {});
+    const volatilePathSet = new Set(volatilePaths);
+    const changedPaths = isPatch
+        ? Object.keys(action.data || {}).filter((path) => (
+            path !== '__tdSync' && !volatilePathSet.has(path)
+        ))
+        : [];
+    const context = getActionHistoryContext(before, projected);
+
+    if (isPatch) {
+        const beforeFields = {};
+        const afterFields = {};
+        changedPaths.forEach((path) => {
+            beforeFields[path] = cloneHistorySnapshotValue(
+                before.exists ? readProjectionPath(before.data, path) : undefined
+            );
+            afterFields[path] = cloneHistorySnapshotValue(
+                projected.exists ? readProjectionPath(projected.data, path) : undefined
+            );
+        });
+        return {
+            path: String(action.path || ''),
+            kind: 'patch',
+            changedPaths,
+            before: {
+                captured: before.captured,
+                exists: before.exists,
+                data: beforeFields
+            },
+            after: {
+                captured: true,
+                exists: projected.exists,
+                data: afterFields
+            },
+            volatilePaths,
+            context
+        };
+    }
+
+    return {
+        path: String(action.path || ''),
+        kind: 'document',
+        changedPaths: [],
+        before: {
+            captured: before.captured,
+            exists: before.exists,
+            data: before.exists ? cloneHistorySnapshotValue(before.data || {}) : null
+        },
+        after: {
+            captured: true,
+            exists: projected.exists,
+            data: projected.exists ? cloneHistorySnapshotValue(projected.data || {}) : null,
+            writeData: projected.exists
+                ? cloneActionHistoryValue(action.data || {})
+                : null
+        },
+        volatilePaths,
+        context
+    };
+}
+
+function buildActionHistoryTargets(record = {}) {
+    if (record.operation === 'batch') {
+        return (Array.isArray(record.actions) ? record.actions : []).map((action) => (
+            buildActionHistoryTarget({
+                ...action,
+                mutationAt: record.mutationAt
+            }, action.baseSnapshot)
+        )).filter((target) => target.kind !== 'patch' || target.changedPaths.length > 0);
+    }
+    return [buildActionHistoryTarget({
+        operation: record.operation,
+        path: record.path,
+        data: record.data,
+        merge: record.merge === true,
+        mutationAt: record.mutationAt
+    }, record.baseSnapshot)].filter((target) => (
+        target.kind !== 'patch' || target.changedPaths.length > 0
+    ));
+}
+
+function isActionHistoryInternalPath(path = '') {
+    return /\/private\/activity_[^/]+$/.test(String(path || ''));
+}
+
+async function markActionHistoryServerWriteCommitted(record = {}) {
+    const match = String(record.path || '').match(/\/private\/(activity_[^/]+)$/);
+    if (!match) return;
+    await patchActionHistoryEntry(decodeURIComponent(match[1]), {
+        syncState: 'synced',
+        syncError: ''
+    });
+}
+
+async function markActionHistorySourceCancelled(record = {}) {
+    if (!record?.key || !record.ownerUid) return;
+    const entries = await listActionHistoryEntries({ ownerUid: record.ownerUid });
+    const affectedEntries = entries.filter((entry) => entry.sourceQueueKey === record.key);
+    await Promise.all(affectedEntries.map((entry) => patchActionHistoryEntry(entry.id, {
+        syncState: 'error',
+        syncError: 'Изменение не отправлено: оставлены данные сервера.',
+        undoable: false
+    })));
+
+    const dependentHistoryWrites = (await listMutations()).filter((candidate) => (
+        isActionHistoryInternalPath(candidate.path)
+        && normalizeMutationDependencyKeys(candidate.dependsOnKeys, candidate.key)
+            .includes(record.key)
+    ));
+    await Promise.all(dependentHistoryWrites.map((candidate) => {
+        cancelMutationTimer(candidate.key);
+        return deleteMutationIfCurrent(candidate.key, candidate.revision);
+    }));
+}
+
+function createActionHistoryId() {
+    revisionCounter = (revisionCounter + 1) % 1000000;
+    return `activity_${Date.now().toString(36)}_${revisionCounter.toString(36)}`;
+}
+
+function getActionHistoryPrivatePath(sourcePath, entryId, ownerUid = '') {
+    const match = String(sourcePath || '').match(/^(.*\/users\/)([^/]+)(?:\/|$)/);
+    const owner = String(ownerUid || '').trim();
+    return match && owner
+        ? `${match[1]}${encodeURIComponent(owner)}/private/${entryId}`
+        : '';
+}
+
+async function scheduleActionHistoryServerWrite(record, entry, options = {}) {
+    const path = getActionHistoryPrivatePath(record.path, entry.id, record.ownerUid);
+    if (!path) return false;
+    await scheduleDurableFirestoreMutation({
+        key: `action-history:${entry.id}`,
+        firestore: options.firestore || activeFirestore,
+        ownerUid: record.ownerUid,
+        operation: 'set',
+        path,
+        data: serializeActionHistoryEntryForServer({
+            ...entry,
+            syncState: 'synced'
+        }),
+        merge: false,
+        dependsOnKeys: entry.sourceQueueKey ? [entry.sourceQueueKey] : [],
+        delayMs: 0,
+        skipActionHistory: true,
+        onError: (error) => {
+            void patchActionHistoryEntry(entry.id, {
+                syncState: 'error',
+                syncError: String(error?.message || error || 'history_sync_failed')
+            });
+        }
+    });
+    return true;
+}
+
+async function persistMutationActionHistory(record, options = {}) {
+    if (
+        !actionHistoryCaptureEnabled
+        ||
+        options.skipActionHistory === true
+        || !record?.ownerUid
+        || isActionHistoryInternalPath(record.path)
+        || /\/private\/authSession$/.test(String(record.path || ''))
+    ) {
+        return null;
+    }
+    const summary = getMutationChangeSummary(record);
+    const targets = buildActionHistoryTargets(record);
+    const undoable = options.actionHistoryUndoable !== false
+        && targets.length > 0 && targets.every((target) => (
+        target.before?.captured === true
+        ));
+    const entryValue = {
+        id: createActionHistoryId(),
+        ownerUid: record.ownerUid,
+        coalesceKey: String(record.logicalKey || record.path || ''),
+        category: summary?.category || 'data',
+        sectionTitle: summary?.sectionTitle || 'Данные',
+        title: summary?.compactTitle || getDataSyncTitle(record.path, record.operation),
+        detail: summary?.compactDetail || '',
+        changes: Array.isArray(summary?.lines) ? summary.lines : [],
+        targets,
+        undoable,
+        allowCoalesce: record.operation !== 'delete' && record.operation !== 'batch',
+        state: 'done',
+        transition: '',
+        redoAvailable: false,
+        syncState: 'pending',
+        createdAt: Number(record.mutationAt || record.createdAt) || Date.now(),
+        updatedAt: Date.now(),
+        sourceMutationAt: Number(record.mutationAt || record.createdAt) || Date.now(),
+        sourceQueueKey: String(record.key || '')
+    };
+
+    try {
+        const saved = await saveActionHistoryEntry(entryValue);
+        const writes = [scheduleActionHistoryServerWrite(record, saved.entry, options)];
+        saved.closedRedoEntries.forEach((entry) => {
+            writes.push(scheduleActionHistoryServerWrite(record, entry, options));
+        });
+        saved.evictedIds.forEach((entryId) => {
+            const path = getActionHistoryPrivatePath(record.path, entryId, record.ownerUid);
+            if (!path) return;
+            writes.push(scheduleDurableFirestoreMutation({
+                key: `action-history:${entryId}`,
+                firestore: options.firestore || activeFirestore,
+                ownerUid: record.ownerUid,
+                operation: 'delete',
+                path,
+                delayMs: 0,
+                skipActionHistory: true
+            }));
+        });
+        await Promise.allSettled(writes);
+        return saved.entry;
+    } catch (error) {
+        console.warn('[action-history] failed to record mutation:', error);
+        return null;
+    }
+}
+
 function isMutationVisibleInProjection(record, ownerUid, gate) {
     if (!record?.key || record.__deleted === true || record.status === 'quarantined') return false;
     if (ownerUid && record.ownerUid && String(record.ownerUid) !== ownerUid) return false;
@@ -859,6 +1157,44 @@ function normalizeProvidedBaseSnapshot(baseSnapshot) {
     };
 }
 
+function normalizeMutationPrecondition(precondition) {
+    if (!precondition || typeof precondition !== 'object') return null;
+    const mode = String(precondition.mode || '').trim();
+    if (mode === 'document-match') {
+        return {
+            mode,
+            exists: precondition.exists === true,
+            data: precondition.exists === true
+                ? encodeFirestoreValue(precondition.data || {})
+                : null,
+            ignoredPaths: (Array.isArray(precondition.ignoredPaths)
+                ? precondition.ignoredPaths
+                : [])
+                .map((path) => String(path || '').trim())
+                .filter(Boolean)
+        };
+    }
+    if (mode === 'fields-match') {
+        return {
+            mode,
+            exists: precondition.exists !== false,
+            fields: encodeFirestoreValue(
+                precondition.fields && typeof precondition.fields === 'object'
+                    ? precondition.fields
+                    : {}
+            )
+        };
+    }
+    return null;
+}
+
+function normalizeMutationDependencyKeys(value, ownKey = '') {
+    const normalizedOwnKey = String(ownKey || '').trim();
+    return Array.from(new Set((Array.isArray(value) ? value : [])
+        .map((key) => String(key || '').trim())
+        .filter((key) => key && key !== normalizedOwnKey)));
+}
+
 async function captureMutationBaseSnapshot(options, firestore, path, previousRecord = null) {
     if (previousRecord?.baseSnapshot?.captured === true) {
         return previousRecord.baseSnapshot;
@@ -888,6 +1224,18 @@ async function captureMutationBaseSnapshot(options, firestore, path, previousRec
             capturedAt: Date.now()
         };
     } catch (_) {
+        if (isOnlineOnlyWorkMode() && !isNetworkOffline()) {
+            try {
+                const snapshot = await fetchDoc(doc(firestore, path));
+                const exists = snapshot?.exists?.() === true;
+                return {
+                    captured: true,
+                    exists,
+                    data: exists ? encodeFirestoreValue(snapshot.data() || {}) : null,
+                    capturedAt: Date.now()
+                };
+            } catch (_) {}
+        }
         return { captured: false, exists: false, data: null, capturedAt: Date.now() };
     }
 }
@@ -914,6 +1262,217 @@ function decorateMutationData(record, encodedData, action = null) {
         getMutationCommitContext(record)
     );
     return attachDurableSyncMetadata(encodedData || {}, metadata);
+}
+
+function normalizeMutationComparable(value, omitSyncMetadata = false) {
+    if (value instanceof Date) return { __tdDate: value.getTime() };
+    if (Array.isArray(value)) {
+        return value.map((item) => normalizeMutationComparable(item, false));
+    }
+    if (!value || typeof value !== 'object') return value;
+    if (
+        value?.constructor?.name === 'Timestamp'
+        && Number.isFinite(value.seconds)
+        && Number.isFinite(value.nanoseconds)
+    ) {
+        return {
+            __tdTimestamp: true,
+            seconds: Number(value.seconds),
+            nanoseconds: Number(value.nanoseconds)
+        };
+    }
+    return Object.fromEntries(Object.keys(value)
+        .filter((key) => !(omitSyncMetadata && key === '__tdSync'))
+        .sort()
+        .map((key) => [key, normalizeMutationComparable(value[key], false)]));
+}
+
+function mutationValuesEqual(left, right, omitSyncMetadata = false) {
+    try {
+        return JSON.stringify(normalizeMutationComparable(left, omitSyncMetadata))
+            === JSON.stringify(normalizeMutationComparable(right, omitSyncMetadata));
+    } catch (_) {
+        return false;
+    }
+}
+
+function omitMutationComparablePaths(value, paths = []) {
+    const cloned = cloneProjectionValue(value);
+    if (!isPlainProjectionObject(cloned)) return cloned;
+    paths.forEach((path) => {
+        if (!String(path || '').trim()) return;
+        writeProjectionPath(cloned, path, PROJECTION_DELETE_FIELD);
+    });
+    return cloned;
+}
+
+function mutationDocumentsEqual(left, right, ignoredPaths = []) {
+    return mutationValuesEqual(
+        omitMutationComparablePaths(left, ignoredPaths),
+        omitMutationComparablePaths(right, ignoredPaths),
+        true
+    );
+}
+
+function readMutationDocumentPath(source, path) {
+    const parts = String(path || '').split('.').filter(Boolean);
+    let cursor = source;
+    for (const part of parts) {
+        if (!cursor || typeof cursor !== 'object' || !(part in cursor)) return undefined;
+        cursor = cursor[part];
+    }
+    return cursor;
+}
+
+function createActionHistoryConflictError(path, fields = []) {
+    const error = new Error(
+        'Отмена не выполнена: данные уже изменились на сервере. Новые данные не были перезаписаны.'
+    );
+    error.code = 'action-history/conflict';
+    error.diagnosticCode = ACTION_HISTORY_CONFLICT_DIAGNOSTIC_CODE;
+    error.conflictPath = String(path || '');
+    error.conflictFields = fields;
+    return error;
+}
+
+function assertMutationPrecondition(snapshot, precondition, path) {
+    if (!precondition) return;
+    const exists = snapshot?.exists?.() === true;
+    const currentData = exists ? (snapshot.data() || {}) : null;
+
+    if (precondition.mode === 'document-match') {
+        if (exists !== (precondition.exists === true)) {
+            throw createActionHistoryConflictError(path);
+        }
+        if (exists) {
+            const expected = decodeFirestoreValue(precondition.data || {});
+            if (!mutationDocumentsEqual(
+                currentData,
+                expected,
+                precondition.ignoredPaths || []
+            )) {
+                throw createActionHistoryConflictError(path);
+            }
+        }
+        return;
+    }
+
+    if (precondition.mode === 'fields-match') {
+        if (exists !== (precondition.exists !== false)) {
+            throw createActionHistoryConflictError(path);
+        }
+        const conflicts = [];
+        const fields = decodeFirestoreValue(precondition.fields || {});
+        Object.entries(fields).forEach(([fieldPath, expected]) => {
+            const current = exists ? readMutationDocumentPath(currentData, fieldPath) : undefined;
+            if (isActionHistoryMissingField(expected)) {
+                if (current !== undefined) conflicts.push(fieldPath);
+                return;
+            }
+            if (!mutationValuesEqual(current, expected)) conflicts.push(fieldPath);
+        });
+        if (conflicts.length) throw createActionHistoryConflictError(path, conflicts);
+    }
+}
+
+function getMutationExecutionActions(record = {}) {
+    if (record.operation === 'batch') {
+        return (Array.isArray(record.actions) ? record.actions : []);
+    }
+    return [{
+        operation: record.operation,
+        path: record.path,
+        data: record.data,
+        merge: record.merge === true,
+        precondition: record.precondition || null
+    }];
+}
+
+function applyMutationTransactionWrite(transaction, reference, record, action) {
+    const actionData = decodeFirestoreValue(
+        action.operation === 'delete'
+            ? {}
+            : decorateMutationData(record, action.data || {}, action)
+    );
+    if (action.operation === 'delete') {
+        transaction.delete(reference);
+    } else if (action.operation === 'update') {
+        transaction.update(reference, actionData);
+    } else if (action.merge === true) {
+        transaction.set(reference, actionData, { merge: true });
+    } else {
+        transaction.set(reference, actionData);
+    }
+}
+
+async function executeMutationRecord(record, firestore) {
+    const actions = getMutationExecutionActions(record);
+    const hasPreconditions = actions.some((action) => action.precondition);
+    if (hasPreconditions) {
+        await commitRunTransaction(firestore, async (transaction) => {
+            const references = actions.map((action) => doc(firestore, action.path));
+            const snapshots = [];
+            for (const reference of references) {
+                snapshots.push(await transaction.get(reference));
+            }
+            actions.forEach((action, index) => {
+                assertMutationPrecondition(
+                    snapshots[index],
+                    action.precondition,
+                    action.path
+                );
+            });
+            actions.forEach((action, index) => {
+                applyMutationTransactionWrite(
+                    transaction,
+                    references[index],
+                    record,
+                    action
+                );
+            });
+        });
+        return;
+    }
+
+    if (record.operation === 'batch') {
+        const batch = createWriteBatch(firestore);
+        actions.forEach((action) => {
+            const reference = doc(firestore, action.path);
+            const actionData = decodeFirestoreValue(
+                action.operation === 'delete'
+                    ? {}
+                    : decorateMutationData(record, action.data || {}, action)
+            );
+            if (action.operation === 'delete') {
+                batch.delete(reference);
+            } else if (action.operation === 'update') {
+                batch.update(reference, actionData);
+            } else if (action.merge === true) {
+                batch.set(reference, actionData, { merge: true });
+            } else {
+                batch.set(reference, actionData);
+            }
+        });
+        await batch.commit();
+        return;
+    }
+
+    const action = actions[0];
+    const reference = doc(firestore, record.path);
+    const actionData = decodeFirestoreValue(
+        action.operation === 'delete'
+            ? {}
+            : decorateMutationData(record, action.data || {}, action)
+    );
+    if (action.operation === 'delete') {
+        await commitDeleteDoc(reference);
+    } else if (action.operation === 'update') {
+        await commitUpdateDoc(reference, actionData);
+    } else if (action.merge === true) {
+        await commitSetDoc(reference, actionData, { merge: true });
+    } else {
+        await commitSetDoc(reference, actionData);
+    }
 }
 
 function mergeMutationData(previous, next) {
@@ -1275,9 +1834,54 @@ async function ensureMutationJournalRecord(record) {
     return next;
 }
 
+async function getUnresolvedMutationDependencies(record = {}) {
+    const dependencyKeys = normalizeMutationDependencyKeys(
+        record.dependsOnKeys,
+        record.key
+    );
+    if (!dependencyKeys.length) return [];
+    const dependencies = await Promise.all(dependencyKeys.map((key) => getMutation(key)));
+    return dependencies.filter(Boolean);
+}
+
+async function armMutationDependents(completedKey) {
+    const normalizedKey = String(completedKey || '').trim();
+    if (!normalizedKey) return;
+    const records = await listMutations();
+    records.forEach((record) => {
+        if (!normalizeMutationDependencyKeys(record.dependsOnKeys, record.key)
+            .includes(normalizedKey)) {
+            return;
+        }
+        if (
+            record.status !== 'quarantined'
+            && isSessionWriteSyncAllowed(record.ownerUid)
+        ) {
+            armMutation(record.key, 0);
+        }
+    });
+}
+
 async function executeMutation(record, firestore = activeFirestore) {
     if (!record?.path || !firestore) return false;
     if (activeOwnerUid && record.ownerUid && record.ownerUid !== activeOwnerUid) return false;
+
+    const unresolvedDependencies = await getUnresolvedMutationDependencies(record);
+    if (unresolvedDependencies.length) {
+        await updateMutationAttempt(record, {
+            status: 'held',
+            lastError: '',
+            lastErrorCode: '',
+            retryable: true,
+            nextRetryAt: 0
+        });
+        syncMutationJournal(record, {
+            status: 'held',
+            error: '',
+            detail: 'Ожидает исходное действие'
+        });
+        return false;
+    }
 
     const initialDisposition = evaluateSessionBoundRecord(record);
     if (!initialDisposition.allowed) {
@@ -1359,47 +1963,11 @@ async function executeMutation(record, firestore = activeFirestore) {
             return false;
         }
 
-        if (record.operation === 'batch') {
-            const batch = createWriteBatch(firestore);
-            (Array.isArray(record.actions) ? record.actions : []).forEach((action) => {
-                const reference = doc(firestore, action.path);
-                const actionData = decodeFirestoreValue(
-                    action.operation === 'delete'
-                        ? {}
-                        : decorateMutationData(record, action.data || {}, action)
-                );
-                if (action.operation === 'delete') {
-                    batch.delete(reference);
-                } else if (action.operation === 'update') {
-                    batch.update(reference, actionData);
-                } else if (action.merge === true) {
-                    batch.set(reference, actionData, { merge: true });
-                } else {
-                    batch.set(reference, actionData);
-                }
-            });
-            await batch.commit();
-        } else if (record.operation === 'update') {
-            await commitUpdateDoc(
-                doc(firestore, record.path),
-                decodeFirestoreValue(decorateMutationData(record, record.data || {}))
-            );
-        } else if (record.operation === 'delete') {
-            await commitDeleteDoc(doc(firestore, record.path));
-        } else if (record.merge === true) {
-            await commitSetDoc(
-                doc(firestore, record.path),
-                decodeFirestoreValue(decorateMutationData(record, record.data || {})),
-                { merge: true }
-            );
-        } else {
-            await commitSetDoc(
-                doc(firestore, record.path),
-                decodeFirestoreValue(decorateMutationData(record, record.data || {}))
-            );
-        }
+        await executeMutationRecord(record, firestore);
+        await markActionHistoryServerWriteCommitted(record);
 
         await deleteMutationIfCurrent(record.key, record.revision);
+        await armMutationDependents(record.key);
         syncMutationJournal(record, {
             status: 'success',
             attempts,
@@ -1446,6 +2014,7 @@ async function executeMutation(record, firestore = activeFirestore) {
             lastAttemptAt: Date.now(),
             lastError: message,
             lastErrorCode: failure.code,
+            diagnosticCode: String(error?.diagnosticCode || ''),
             retryable: failure.retryable,
             retryAttempt,
             nextRetryAt
@@ -1569,49 +2138,7 @@ function assertOnlineOnlyMutationAllowed(firestore, ownerUid, sessionContext) {
 }
 
 async function executeOnlineOnlyMutation(record, firestore) {
-    if (record.operation === 'batch') {
-        const batch = createWriteBatch(firestore);
-        (Array.isArray(record.actions) ? record.actions : []).forEach((action) => {
-            const reference = doc(firestore, action.path);
-            const actionData = decodeFirestoreValue(
-                action.operation === 'delete'
-                    ? {}
-                    : decorateMutationData(record, action.data || {}, action)
-            );
-            if (action.operation === 'delete') {
-                batch.delete(reference);
-            } else if (action.operation === 'update') {
-                batch.update(reference, actionData);
-            } else if (action.merge === true) {
-                batch.set(reference, actionData, { merge: true });
-            } else {
-                batch.set(reference, actionData);
-            }
-        });
-        await batch.commit();
-        return;
-    }
-
-    const reference = doc(firestore, record.path);
-    if (record.operation === 'update') {
-        await commitUpdateDoc(
-            reference,
-            decodeFirestoreValue(decorateMutationData(record, record.data || {}))
-        );
-    } else if (record.operation === 'delete') {
-        await commitDeleteDoc(reference);
-    } else if (record.merge === true) {
-        await commitSetDoc(
-            reference,
-            decodeFirestoreValue(decorateMutationData(record, record.data || {})),
-            { merge: true }
-        );
-    } else {
-        await commitSetDoc(
-            reference,
-            decodeFirestoreValue(decorateMutationData(record, record.data || {}))
-        );
-    }
+    await executeMutationRecord(record, firestore);
 }
 
 function scheduleOnlineOnlyCommit(key, factory) {
@@ -1646,12 +2173,22 @@ function buildOnlineOnlyRecord(options, key, ownerUid, sessionContext, actions =
         operation,
         path: actions?.[0]?.path || String(options.path || '').trim(),
         actions,
+        baseSnapshot: options.baseSnapshot || {
+            captured: false,
+            exists: false,
+            data: null,
+            capturedAt: Date.now()
+        },
         data: actions
             ? null
             : options.data === undefined
                 ? null
                 : encodeFirestoreValue(options.data),
         merge: options.merge === true,
+        precondition: normalizeMutationPrecondition(options.precondition),
+        dependsOnKeys: normalizeMutationDependencyKeys(options.dependsOnKeys, key),
+        changeContext: normalizeMutationChangeContext(options.changeContext),
+        createdAt: Date.now(),
         mutationAt: getSessionAdjustedNow(),
         clockTrusted: sessionContext.clockTrusted === true
     };
@@ -1681,6 +2218,11 @@ async function commitOnlineOnlyRecord(options, record, firestore, ownerUid) {
             clockTrusted: refreshedSessionContext.clockTrusted === true
         };
         await executeOnlineOnlyMutation(commitRecord, firestore);
+        await markActionHistoryServerWriteCommitted(commitRecord);
+        await persistMutationActionHistory(commitRecord, {
+            ...options,
+            firestore
+        });
         return {
             persisted: false,
             committed: true,
@@ -1720,6 +2262,7 @@ async function commitMutationWithoutDurableStorage(
     try {
         assertOnlineOnlyMutationAllowed(firestore, ownerUid, sessionContext);
         await executeOnlineOnlyMutation(record, firestore);
+        await markActionHistoryServerWriteCommitted(record);
         await deleteMutationIfCurrent(record.key, record.revision);
         syncMutationJournal(record, {
             status: 'success',
@@ -1789,6 +2332,8 @@ async function scheduleDurableFirestoreMutationInternal(options = {}) {
         data: options.data === undefined ? null : encodeFirestoreValue(options.data),
         changeContext: normalizeMutationChangeContext(options.changeContext),
         merge: options.merge === true,
+        precondition: normalizeMutationPrecondition(options.precondition),
+        dependsOnKeys: normalizeMutationDependencyKeys(options.dependsOnKeys, key),
         createdAt: Date.now(),
         mutationAt: getSessionAdjustedNow(),
         clockTrusted: sessionContext.clockTrusted === true,
@@ -1814,6 +2359,8 @@ async function scheduleDurableFirestoreMutationInternal(options = {}) {
             previousRecord?.changeContext,
             nextRecord.changeContext
         ),
+        precondition: nextRecord.precondition,
+        dependsOnKeys: nextRecord.dependsOnKeys,
         mutationAt: nextRecord.mutationAt,
         clockTrusted: nextRecord.clockTrusted
     };
@@ -1831,7 +2378,7 @@ async function scheduleDurableFirestoreMutationInternal(options = {}) {
         nextRetryAt: 0
     });
     if (!persisted) {
-        return commitMutationWithoutDurableStorage(
+        const result = await commitMutationWithoutDurableStorage(
             options,
             record,
             activeFirestore,
@@ -1839,7 +2386,11 @@ async function scheduleDurableFirestoreMutationInternal(options = {}) {
             sessionContext,
             previousRecord
         );
+        await persistMutationActionHistory(record, options);
+        return result;
     }
+
+    await persistMutationActionHistory(record, options);
 
     if (sessionContext.canSynchronize && record.status !== 'quarantined') {
         armMutation(key, options.delayMs);
@@ -1859,13 +2410,20 @@ export function scheduleDurableFirestoreMutation(options = {}) {
     const sessionContext = getSessionWriteRecordContext(ownerUid);
     const key = buildMutationKey(ownerUid, logicalKey, sessionContext);
     if (isOnlineOnlyWorkMode()) {
-        const record = buildOnlineOnlyRecord(options, key, ownerUid, sessionContext);
-        return scheduleOnlineOnlyCommit(key, () => commitOnlineOnlyRecord(
-            options,
-            record,
-            activeFirestore,
-            ownerUid
-        ));
+        return scheduleOnlineOnlyCommit(key, async () => {
+            const baseSnapshot = await captureMutationBaseSnapshot(
+                options,
+                activeFirestore,
+                path
+            );
+            const record = buildOnlineOnlyRecord(
+                { ...options, baseSnapshot },
+                key,
+                ownerUid,
+                sessionContext
+            );
+            return commitOnlineOnlyRecord(options, record, activeFirestore, ownerUid);
+        });
     }
     const previousSchedule = mutationScheduleChains.get(key) || Promise.resolve();
     const operation = previousSchedule
@@ -1883,14 +2441,16 @@ export function scheduleDurableFirestoreMutation(options = {}) {
 
 export async function scheduleDurableFirestoreBatch(options = {}) {
     const rawActions = Array.isArray(options.actions) ? options.actions : [];
-    const actions = rawActions
+    let actions = rawActions
         .map((action) => ({
             operation: ['set', 'update', 'delete'].includes(action?.operation)
                 ? action.operation
                 : 'set',
             path: String(action?.path || '').trim(),
             data: action?.data === undefined ? null : encodeFirestoreValue(action.data),
-            merge: action?.merge === true
+            merge: action?.merge === true,
+            precondition: normalizeMutationPrecondition(action?.precondition),
+            providedBaseSnapshot: action?.baseSnapshot || null
         }))
         .filter((action) => action.path);
     if (!actions.length) throw new Error('durable_mutation_batch_empty');
@@ -1906,6 +2466,20 @@ export async function scheduleDurableFirestoreBatch(options = {}) {
     );
     const sessionContext = getSessionWriteRecordContext(ownerUid);
     const key = buildMutationKey(ownerUid, logicalKey, sessionContext);
+    const previousRecord = isOnlineOnlyWorkMode() ? null : await getMutation(key);
+    actions = await Promise.all(actions.map(async (action) => {
+        const previousAction = (Array.isArray(previousRecord?.actions)
+            ? previousRecord.actions
+            : []).find((candidate) => candidate.path === action.path);
+        const baseSnapshot = await captureMutationBaseSnapshot(
+            { baseSnapshot: action.providedBaseSnapshot },
+            activeFirestore,
+            action.path,
+            previousAction || null
+        );
+        const { providedBaseSnapshot, ...rest } = action;
+        return { ...rest, baseSnapshot };
+    }));
     if (isOnlineOnlyWorkMode()) {
         const record = buildOnlineOnlyRecord(options, key, ownerUid, sessionContext, actions);
         return scheduleOnlineOnlyCommit(key, () => commitOnlineOnlyRecord(
@@ -1915,7 +2489,6 @@ export async function scheduleDurableFirestoreBatch(options = {}) {
             ownerUid
         ));
     }
-    const previousRecord = await getMutation(key);
     const preserveJournal = previousRecord && previousRecord.status !== 'syncing';
     const record = {
         key,
@@ -1940,6 +2513,7 @@ export async function scheduleDurableFirestoreBatch(options = {}) {
         path: actions[0].path,
         actions,
         changeContext: normalizeMutationChangeContext(options.changeContext),
+        dependsOnKeys: normalizeMutationDependencyKeys(options.dependsOnKeys, key),
         createdAt: Date.now(),
         mutationAt: getSessionAdjustedNow(),
         clockTrusted: sessionContext.clockTrusted === true,
@@ -1969,7 +2543,7 @@ export async function scheduleDurableFirestoreBatch(options = {}) {
         nextRetryAt: 0
     });
     if (!persisted) {
-        return commitMutationWithoutDurableStorage(
+        const result = await commitMutationWithoutDurableStorage(
             options,
             record,
             activeFirestore,
@@ -1977,7 +2551,11 @@ export async function scheduleDurableFirestoreBatch(options = {}) {
             sessionContext,
             previousRecord
         );
+        await persistMutationActionHistory(record, options);
+        return result;
     }
+
+    await persistMutationActionHistory(record, options);
 
     if (sessionContext.canSynchronize && record.status !== 'quarantined') {
         armMutation(key, options.delayMs);
@@ -2096,6 +2674,7 @@ async function reconcileQuarantinedMutationRecord(record, firestore, sessionCont
     }
 
     if (outcome.resolution === 'apply' || outcome.resolution === 'skip') {
+        await markActionHistoryServerWriteCommitted(record);
         await deleteMutationIfCurrent(record.key, record.revision);
         syncMutationJournal(record, {
             status: 'success',
@@ -2335,6 +2914,10 @@ export async function listPendingDurableFirestoreMutations(options = {}) {
             quarantineReason: String(record.quarantineReason || ''),
             quarantinedAt: Number(record.quarantinedAt || 0),
             reconcileMode: String(record.reconcileMode || 'manual'),
+            dependsOnKeys: normalizeMutationDependencyKeys(
+                record.dependsOnKeys,
+                record.key
+            ),
             baseSnapshotCaptured: record.baseSnapshot?.captured === true,
             conflictPaths: Array.isArray(record.conflictPaths)
                 ? record.conflictPaths.map((path) => String(path || '')).filter(Boolean)
@@ -2343,6 +2926,7 @@ export async function listPendingDurableFirestoreMutations(options = {}) {
             lastAttemptAt: Number(record.lastAttemptAt || 0),
             lastError: String(record.lastError || ''),
             lastErrorCode: String(record.lastErrorCode || ''),
+            diagnosticCode: String(record.diagnosticCode || ''),
             retryable: getRecordRetryMetadata(record).retryable,
             retryAttempt: Math.max(0, Number(record.retryAttempt) || 0),
             nextRetryAt: Math.max(0, Number(record.nextRetryAt) || 0),
@@ -2493,6 +3077,7 @@ export async function resolveQuarantinedDurableMutation(key, resolution) {
     }
 
     if (normalizedResolution === 'keep-server') {
+        await markActionHistorySourceCancelled(record);
         await deleteMutationIfCurrent(record.key, record.revision);
         syncMutationJournal(record, {
             status: 'cancelled',
@@ -2588,6 +3173,81 @@ export async function resolveQuarantinedDurableMutation(key, resolution) {
     });
     const ok = await executeKey(normalizedKey);
     return { ok, resolution: normalizedResolution };
+}
+
+function decodeActionHistoryPatch(data = {}) {
+    return Object.fromEntries(Object.entries(data || {}).map(([path, value]) => [
+        path,
+        isActionHistoryMissingField(value)
+            ? deleteField()
+            : decodeFirestoreValue(value)
+    ]));
+}
+
+function buildActionHistoryTransitionAction(target, direction) {
+    const expected = direction === 'undo' ? target.after : target.before;
+    const desired = direction === 'undo' ? target.before : target.after;
+    if (!expected || !desired || expected.captured !== true || desired.captured !== true) {
+        const error = new Error('Для этого действия не сохранено безопасное состояние документа.');
+        error.code = 'action-history/state-unavailable';
+        error.diagnosticCode = 'TD-ACT-STATE-001';
+        throw error;
+    }
+
+    if (target.kind === 'patch') {
+        return {
+            operation: 'update',
+            path: target.path,
+            data: decodeActionHistoryPatch(desired.data || {}),
+            precondition: {
+                mode: 'fields-match',
+                exists: expected.exists !== false,
+                fields: decodeFirestoreValue(expected.data || {})
+            }
+        };
+    }
+
+    return {
+        operation: desired.exists === true ? 'set' : 'delete',
+        path: target.path,
+        data: desired.exists === true
+            ? decodeFirestoreValue(desired.writeData || desired.data || {})
+            : null,
+        merge: false,
+        precondition: {
+            mode: 'document-match',
+            exists: expected.exists === true,
+            data: expected.exists === true
+                ? decodeFirestoreValue(expected.data || {})
+                : null,
+            ignoredPaths: Array.isArray(target.volatilePaths)
+                ? target.volatilePaths
+                : []
+        }
+    };
+}
+
+export async function scheduleDurableActionHistoryTransition(options = {}) {
+    const entry = options.entry && typeof options.entry === 'object' ? options.entry : null;
+    const direction = options.direction === 'redo' ? 'redo' : 'undo';
+    if (!entry?.id || !Array.isArray(entry.targets) || !entry.targets.length) {
+        const error = new Error('Действие не содержит данных для отмены.');
+        error.code = 'action-history/entry-invalid';
+        throw error;
+    }
+    const actions = entry.targets.map((target) => (
+        buildActionHistoryTransitionAction(target, direction)
+    ));
+    return scheduleDurableFirestoreBatch({
+        key: `action-history-transition:${entry.id}:${direction}`,
+        firestore: options.firestore || activeFirestore,
+        ownerUid: options.ownerUid || entry.ownerUid,
+        actions,
+        dependsOnKeys: entry.sourceQueueKey ? [entry.sourceQueueKey] : [],
+        delayMs: 0,
+        skipActionHistory: true,
+        onError: options.onError
+    });
 }
 
 export function subscribeDurableMutationQueue(listener) {

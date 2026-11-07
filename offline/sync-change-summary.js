@@ -697,6 +697,86 @@ function getExerciseName(exercise = {}) {
     return normalizeText(exercise.name || exercise.title, 'Упражнение');
 }
 
+function getSetApproachOrdinal(sets = [], index = 0) {
+    let ordinal = 0;
+    for (let cursor = 0; cursor <= index; cursor += 1) {
+        if (cursor === 0 || sets[cursor]?.continuation !== true) ordinal += 1;
+    }
+    return Math.max(1, ordinal);
+}
+
+function appendExerciseSetChanges(lines, beforeExercise = {}, afterExercise = {}) {
+    const beforeSets = Array.isArray(beforeExercise.sets) ? beforeExercise.sets : [];
+    const afterSets = Array.isArray(afterExercise.sets) ? afterExercise.sets : [];
+    const exerciseName = getExerciseName(afterExercise);
+    const total = Math.max(beforeSets.length, afterSets.length);
+
+    for (let index = 0; index < total; index += 1) {
+        const before = beforeSets[index];
+        const after = afterSets[index];
+        const ordinal = getSetApproachOrdinal(afterSets.length ? afterSets : beforeSets, index);
+        const target = `подходе ${ordinal} упражнения ${quote(exerciseName, 'Упражнение')}`;
+        if (!before && after) {
+            appendLine(
+                lines,
+                after.continuation === true
+                    ? `Добавлен дроп-сет в ${target}`
+                    : `Добавлен подход в упражнение ${quote(exerciseName, 'Упражнение')}`,
+                [normalizeText(after.weight) ? `${normalizeText(after.weight)} кг` : '', normalizeText(after.reps) ? `${normalizeText(after.reps)} повт.` : '']
+                    .filter(Boolean)
+                    .join(' × ')
+            );
+            continue;
+        }
+        if (before && !after) {
+            appendLine(
+                lines,
+                before.continuation === true
+                    ? `Удалён дроп-сет из ${target}`
+                    : `Удалён подход из упражнения ${quote(exerciseName, 'Упражнение')}`
+            );
+            continue;
+        }
+        if (!before || !after) continue;
+
+        const beforeWeight = normalizeText(before.weight);
+        const afterWeight = normalizeText(after.weight);
+        if (beforeWeight !== afterWeight) {
+            appendLine(
+                lines,
+                `Изменён вес в ${target}`,
+                `${beforeWeight || 'не указан'} → ${afterWeight || 'не указан'} кг`
+            );
+        }
+        const beforeReps = normalizeText(before.reps);
+        const afterReps = normalizeText(after.reps);
+        if (beforeReps !== afterReps) {
+            appendLine(
+                lines,
+                `Изменены повторения в ${target}`,
+                `${beforeReps || 'не указаны'} → ${afterReps || 'не указаны'}`
+            );
+        }
+        if (before.isMain !== after.isMain) {
+            appendLine(
+                lines,
+                after.isMain === true
+                    ? `Рабочим отмечен подход ${ordinal} упражнения ${quote(exerciseName, 'Упражнение')}`
+                    : `Снята отметка рабочего подхода ${ordinal} упражнения ${quote(exerciseName, 'Упражнение')}`
+            );
+        }
+        if (before.continuation !== after.continuation) {
+            appendLine(
+                lines,
+                after.continuation === true
+                    ? `Подход ${ordinal} преобразован в дроп-сет`
+                    : `Дроп-сет ${ordinal} преобразован в отдельный подход`,
+                `Упражнение ${quote(exerciseName, 'Упражнение')}`
+            );
+        }
+    }
+}
+
 function appendExerciseChanges(lines, beforeExercises = [], afterExercises = []) {
     const beforeMap = new Map(
         (Array.isArray(beforeExercises) ? beforeExercises : [])
@@ -714,6 +794,7 @@ function appendExerciseChanges(lines, beforeExercises = [], afterExercises = [])
         const nextExercise = afterMap.get(key);
         if (JSON.stringify(exercise) !== JSON.stringify(nextExercise)) {
             const details = [];
+            const lineCountBeforeSets = lines.length;
             if (getExerciseName(exercise) !== getExerciseName(nextExercise)) {
                 details.push(`Было: ${quote(getExerciseName(exercise), 'Упражнение')}`);
             }
@@ -721,6 +802,7 @@ function appendExerciseChanges(lines, beforeExercises = [], afterExercises = [])
                 const beforeSets = Array.isArray(exercise.sets) ? exercise.sets.length : 0;
                 const afterSets = Array.isArray(nextExercise.sets) ? nextExercise.sets.length : 0;
                 if (beforeSets !== afterSets) details.push(`Подходы: ${beforeSets} → ${afterSets}`);
+                appendExerciseSetChanges(lines, exercise, nextExercise);
             }
             if (normalizeText(exercise.note) !== normalizeText(nextExercise.note)) {
                 details.push(normalizeText(nextExercise.note) ? 'изменён комментарий' : 'удалён комментарий');
@@ -733,11 +815,13 @@ function appendExerciseChanges(lines, beforeExercises = [], afterExercises = [])
                     ? 'изменено фото упражнения'
                     : 'удалено фото упражнения');
             }
-            appendLine(
-                lines,
-                `Изменено упражнение ${quote(getExerciseName(nextExercise), 'Упражнение')}`,
-                details.join(' · ')
-            );
+            if (details.length || lines.length === lineCountBeforeSets) {
+                appendLine(
+                    lines,
+                    `Изменено упражнение ${quote(getExerciseName(nextExercise), 'Упражнение')}`,
+                    details.join(' · ')
+                );
+            }
         }
     });
     afterMap.forEach((exercise, key) => {
@@ -963,6 +1047,62 @@ function buildProfileSummary(record = {}) {
     });
 }
 
+function buildTrainerAccessSummary(record = {}) {
+    const context = isObject(record.changeContext) ? record.changeContext : {};
+    if (context.category !== 'trainer-access') return null;
+    const events = Array.isArray(context.events) ? context.events : [];
+    const event = events.at(-1) || {};
+    const trainerName = normalizeText(event.trainerName, 'Тренер');
+    const clientName = normalizeText(event.clientName, 'Клиент');
+    const cycleNames = (Array.isArray(event.cycleNames) ? event.cycleNames : [])
+        .map((name) => normalizeText(name))
+        .filter(Boolean);
+    let title = 'Изменены права доступа тренера';
+    let detail = '';
+
+    if (event.type === 'invite-created') {
+        title = `Отправлено приглашение клиенту ${quote(clientName, 'Клиент')}`;
+        detail = `Тренер: ${trainerName}`;
+    } else if (event.type === 'invite-accepted') {
+        title = `Принято приглашение тренера ${quote(trainerName, 'Тренер')}`;
+    } else if (event.type === 'invite-rejected') {
+        title = `Отклонено приглашение тренера ${quote(trainerName, 'Тренер')}`;
+    } else if (event.type === 'access-updated') {
+        title = `Изменены права тренера ${quote(trainerName, 'Тренер')}`;
+        detail = event.fullCycleAccess === true
+            ? 'Открыт доступ ко всем циклам'
+            : cycleNames.length
+                ? `Доступные циклы: ${cycleNames.join(', ')}`
+                : 'Доступ к циклам закрыт';
+    } else if (event.type === 'trainer-disconnected') {
+        title = `Разорвана связь с тренером ${quote(trainerName, 'Тренер')}`;
+    }
+
+    return createActionSummary({
+        category: 'trainer-access',
+        sectionTitle: 'Клиенты и доступ',
+        exact: true,
+        lines: [{ title, detail }]
+    });
+}
+
+function buildCycleContextSummary(record = {}) {
+    const context = isObject(record.changeContext) ? record.changeContext : {};
+    if (context.category !== 'cycle') return null;
+    const event = (Array.isArray(context.events) ? context.events : []).at(-1) || {};
+    if (event.type !== 'cycle-created') return null;
+    const cycleName = normalizeText(event.cycleName, 'Цикл');
+    return createActionSummary({
+        category: 'cycle',
+        sectionTitle: 'Тренировки',
+        exact: true,
+        lines: [{
+            title: `Создан цикл ${quote(cycleName, 'Цикл')}`,
+            detail: ''
+        }]
+    });
+}
+
 function getMealGoalDetail(config = {}) {
     if (!isObject(config)) return '';
     const parts = [];
@@ -1092,6 +1232,10 @@ function buildHealthDailySummary(record = {}) {
 
 export function buildDurableMutationChangeSummary(record = {}) {
     const path = String(record.path || '');
+    const accessSummary = buildTrainerAccessSummary(record);
+    if (accessSummary) return accessSummary;
+    const cycleContextSummary = buildCycleContextSummary(record);
+    if (cycleContextSummary) return cycleContextSummary;
     if (MEAL_PATH_PATTERN.test(path)) {
         return buildMealSummary({
             path,

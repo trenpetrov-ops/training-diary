@@ -36,14 +36,14 @@ export function deriveAppViewPolicy(state = {}, context = {}) {
     const bottomNavVisible = authenticated
         && modeSelected
         && !(
-            ['cycleReport', 'mealsReport', 'profile', 'syncHistory', 'support', 'accountSecurity', 'modeSelect', 'auth'].includes(page)
+            ['cycleReport', 'mealsReport', 'profile', 'syncHistory', 'actionHistory', 'support', 'accountSecurity', 'modeSelect', 'auth'].includes(page)
             || reportsFullscreen
             || supplementsDetailActive
         );
 
     let nativeStatusBarVisible = authenticated && modeSelected;
     if (
-        ['auth', 'modeSelect', 'profile', 'syncHistory', 'support', 'accountSecurity', 'journalRecordDetails'].includes(page)
+        ['auth', 'modeSelect', 'profile', 'syncHistory', 'actionHistory', 'support', 'accountSecurity', 'journalRecordDetails'].includes(page)
         || reportsFullscreen
         || journalDetailsActive
         || mealStatusBarHidden
@@ -67,7 +67,7 @@ export function deriveAppViewPolicy(state = {}, context = {}) {
     }
 
     const standaloneTopGap = (
-        ['auth', 'modeSelect', 'syncHistory', 'support', 'accountSecurity', 'journalRecordDetails'].includes(page)
+        ['auth', 'modeSelect', 'syncHistory', 'actionHistory', 'support', 'accountSecurity', 'journalRecordDetails'].includes(page)
         || reportsFullscreen
         || journalDetailsActive
         || mealStatusBarHidden

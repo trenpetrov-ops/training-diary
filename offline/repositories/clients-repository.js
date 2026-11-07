@@ -9,6 +9,7 @@ function scheduleClientMutation(reference, operation, data = null, options = {})
         path: reference.path,
         data,
         reconcileMode: options.reconcileMode,
+        skipActionHistory: options.skipActionHistory === true,
         onError: (error) => {
             console.error(`[client-${operation}] failed:`, error);
         }
@@ -25,21 +26,24 @@ export function createClient(clientsCollection, data) {
         .then(() => clientRef);
 }
 
-export function updateClient(clientsCollection, clientId, patch) {
+export function updateClient(clientsCollection, clientId, patch, options = {}) {
     if (!clientsCollection || !clientId) return Promise.reject(new Error('client_ref_missing'));
 
     return scheduleClientMutation(
         doc(clientsCollection, clientId),
         'update',
-        { ...patch }
+        { ...patch },
+        options
     ).then(() => undefined);
 }
 
-export function deleteClient(clientsCollection, clientId) {
+export function deleteClient(clientsCollection, clientId, options = {}) {
     if (!clientsCollection || !clientId) return Promise.reject(new Error('client_ref_missing'));
 
     return scheduleClientMutation(
         doc(clientsCollection, clientId),
-        'delete'
+        'delete',
+        null,
+        options
     ).then(() => undefined);
 }

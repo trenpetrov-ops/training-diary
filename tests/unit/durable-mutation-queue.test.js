@@ -6,6 +6,9 @@ const firestoreMocks = vi.hoisted(() => ({
     setDoc: vi.fn(async () => {}),
     updateDoc: vi.fn(async () => {}),
     deleteDoc: vi.fn(async () => {}),
+    getDoc: vi.fn(async () => {
+        throw new Error('server-unavailable');
+    }),
     getDocFromCache: vi.fn(async () => {
         throw new Error('cache-miss');
     }),
@@ -40,6 +43,7 @@ vi.mock('firebase/firestore', () => ({
     setDoc: firestoreMocks.setDoc,
     updateDoc: firestoreMocks.updateDoc,
     deleteDoc: firestoreMocks.deleteDoc,
+    getDoc: firestoreMocks.getDoc,
     getDocFromCache: firestoreMocks.getDocFromCache,
     runTransaction: firestoreMocks.runTransaction,
     writeBatch: vi.fn(() => ({

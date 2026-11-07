@@ -114,6 +114,55 @@ describe('exclusive session write rules', () => {
     });
 });
 
+describe('private action history rules', () => {
+    it('allows the active owner to read and write private activity documents', async () => {
+        const ownerDb = authenticatedUser('owner').firestore();
+        const activityRef = doc(
+            ownerDb,
+            userPath('owner', 'private/activity_test-owner')
+        );
+
+        await assertSucceeds(setDoc(activityRef, {
+            schemaVersion: 1,
+            ownerUid: 'owner',
+            title: 'Изменён вес в подходе',
+            state: 'done',
+            createdAt: 1_000,
+            updatedAt: 1_000
+        }));
+        await assertSucceeds(getDoc(activityRef));
+    });
+
+    it('blocks another user from reading or writing owner action history', async () => {
+        const strangerDb = authenticatedUser('stranger').firestore();
+        const activityRef = doc(
+            strangerDb,
+            userPath('owner', 'private/activity_test-stranger')
+        );
+
+        await assertFails(getDoc(activityRef));
+        await assertFails(setDoc(activityRef, {
+            ownerUid: 'owner',
+            title: 'Поддельная запись'
+        }));
+    });
+
+    it('blocks an action-history write from a stale owner session', async () => {
+        const staleDb = authenticatedUser('owner', {
+            sessionVersion: 2,
+            deviceHash: 'stale-device'
+        }).firestore();
+
+        await assertFails(setDoc(
+            doc(staleDb, userPath('owner', 'private/activity_test-stale')),
+            {
+                ownerUid: 'owner',
+                title: 'Запись старой сессии'
+            }
+        ));
+    });
+});
+
 describe('manual Apple Health rules', () => {
     function manualHealthPayload(overrides = {}) {
         return {

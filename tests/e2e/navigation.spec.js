@@ -5,8 +5,65 @@ import {
     provisionE2eAccount
 } from './support/emulator-fixture.js';
 
+let account;
+
+async function installActionHistorySeed(page, ownerUid) {
+    await page.addInitScript(({ uid }) => {
+        const request = indexedDB.open('training-diary-action-history-v1', 1);
+        request.onupgradeneeded = () => {
+            const db = request.result;
+            if (!db.objectStoreNames.contains('actions')) {
+                const store = db.createObjectStore('actions', { keyPath: 'id' });
+                store.createIndex('ownerUid', 'ownerUid', { unique: false });
+            }
+        };
+        request.onsuccess = () => {
+            const db = request.result;
+            const now = Date.now();
+            const tx = db.transaction('actions', 'readwrite');
+            tx.objectStore('actions').put({
+                schemaVersion: 1,
+                id: 'activity_e2e_history',
+                ownerUid: uid,
+                coalesceKey: 'program:e2e:set-1',
+                category: 'programs',
+                sectionTitle: 'Тренировки',
+                title: 'Изменён вес в подходе 1 упражнения «Squat»',
+                detail: '80 → 85 кг',
+                changes: [{
+                    title: 'Изменён вес в подходе 1 упражнения «Squat»',
+                    detail: '80 → 85 кг'
+                }],
+                targets: [{
+                    path: `artifacts/demo-training-diary-e2e/users/${uid}/cycles/cycle-main/programs/program-main`,
+                    kind: 'patch',
+                    changedPaths: ['exercises'],
+                    before: { captured: true, exists: true, data: { exercises: [] } },
+                    after: { captured: true, exists: true, data: { exercises: [] } }
+                }],
+                undoable: true,
+                allowCoalesce: true,
+                state: 'done',
+                transition: '',
+                transitionQueueKey: '',
+                syncState: 'synced',
+                redoAvailable: false,
+                createdAt: now,
+                updatedAt: now,
+                lastTransitionAt: 0,
+                sourceMutationAt: now
+            });
+            tx.oncomplete = () => db.close();
+            tx.onabort = () => db.close();
+        };
+    }, { uid: ownerUid });
+}
+
 test.beforeEach(async ({ page }, testInfo) => {
-    const account = await provisionE2eAccount(testInfo);
+    account = await provisionE2eAccount(testInfo);
+    if (testInfo.title.includes('profile action history')) {
+        await installActionHistorySeed(page, account.uid);
+    }
     await enterOwnMode(page, account);
 });
 
@@ -153,4 +210,25 @@ test('legacy review entries without details remain visible and resolvable', asyn
     await reviewEntry.click();
     await expect(page.locator('.sync-history-details-modal')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Оставить данные сервера' })).toBeVisible();
+});
+
+test('profile action history opens with persistent controls and local entries', async ({ page }) => {
+    await page.evaluate(() => {
+        window.state.profileOriginPage = 'programs';
+        window.state.currentPage = 'profile';
+        window.render();
+    });
+
+    await expect(page.getByRole('button', { name: 'Синхронизация' })).toBeVisible();
+    const historyButton = page.getByRole('button', { name: 'История действий' });
+    await expect(historyButton).toBeVisible();
+    await historyButton.click();
+
+    await expect(page.locator('.action-history-page')).toBeVisible();
+    await expect(page.locator('.action-history-card')).toHaveCount(1);
+    await expect(page.locator('.action-history-card', { hasText: '80 → 85 кг' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Отменить последнее действие' }))
+        .toBeEnabled();
+    await expect(page.getByRole('button', { name: 'Вернуть отменённое действие' }))
+        .toBeDisabled();
 });
