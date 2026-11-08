@@ -1019,6 +1019,7 @@ const tdE2eEmulatorHost = TD_E2E_MODE
 if (TD_E2E_MODE) {
     connectFirestoreEmulator(db, tdE2eEmulatorHost, 8080);
 }
+const keepOnlineOnlyFirestoreReadsEnabled = isOnlineOnlyWorkMode();
 let firestoreNetworkGatePromise = offlineStoragePreparationPromise
     .then(async () => {
         if (isOnlineOnlyWorkMode()) {
@@ -1028,14 +1029,36 @@ let firestoreNetworkGatePromise = offlineStoragePreparationPromise
                 }
             });
         }
-        return disableNetwork(db);
+        // Online-only mode has no durable queue or persistent Firestore cache.
+        // Keep reads available while the exclusive session is checked; the
+        // write guard still blocks every mutation until verification succeeds.
+        return keepOnlineOnlyFirestoreReadsEnabled ? undefined : disableNetwork(db);
     })
     .catch((error) => {
         console.warn('[session] initial Firestore network pause failed:', error);
     });
-let firestoreNetworkEnabledForSession = false;
+let firestoreNetworkEnabledForSession = keepOnlineOnlyFirestoreReadsEnabled;
 
-async function pauseFirestoreNetworkForSessionCheck() {
+async function pauseFirestoreNetworkForSessionCheck(options = {}) {
+    const keepOnlineOnlyReads = (
+        options.keepOnlineOnlyReads === true
+        && isOnlineOnlyWorkMode()
+        && getAppNetworkStatus().online !== false
+    );
+    if (keepOnlineOnlyReads) {
+        await firestoreNetworkGatePromise.catch(() => {});
+        if (!firestoreNetworkEnabledForSession) {
+            firestoreNetworkGatePromise = enableNetwork(db).then(() => {
+                firestoreNetworkEnabledForSession = true;
+            }).catch((error) => {
+                firestoreNetworkEnabledForSession = false;
+                console.warn('[session] online-only read channel resume failed:', error);
+                throw error;
+            });
+            await firestoreNetworkGatePromise;
+        }
+        return;
+    }
     if (!firestoreNetworkEnabledForSession) {
         await firestoreNetworkGatePromise.catch(() => {});
         return;
@@ -20880,7 +20903,7 @@ onAuthStateChanged(auth, async (user) => {
     teardownExclusiveSessionListener();
 
     if (user) {
-        await pauseFirestoreNetworkForSessionCheck();
+        await pauseFirestoreNetworkForSessionCheck({ keepOnlineOnlyReads: true });
         beginSessionWriteCheck({
             ownerUid: user.uid,
             deviceId: getOrCreateExclusiveSessionDeviceId(),

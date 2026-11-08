@@ -186,6 +186,9 @@ import {
 let unsubscribeMeals = null;
 let foodsMapCache = null;
 let foodsMapLibraryKey = null;
+let foodsMapCachePromise = null;
+let foodsMapCachePromiseKey = null;
+let foodsMapCacheGeneration = 0;
 let recipesCache = null;
 let recipesCacheLibraryKey = null;
 let recipesCachePromise = null;
@@ -850,6 +853,12 @@ function getMealDocLiveWithTimeout(ref, timeoutMs = MEAL_CACHE_LIVE_FALLBACK_TIM
 }
 
 async function getMealDocsCacheAware(refOrQuery, options = {}) {
+    if (isOnlineOnlyWorkMode()) {
+        // There is intentionally no disk cache in this mode. A short cache
+        // fallback timeout would turn a slow server response into a false
+        // empty/error state, so wait for the authoritative server result.
+        return getDocs(refOrQuery);
+    }
     try {
         const cacheSnap = await getDocsFromCache(refOrQuery);
         const cacheDocs = Array.isArray(cacheSnap?.docs) ? cacheSnap.docs : [];
@@ -1508,6 +1517,9 @@ export function resetMealsState() {
     resetMealsListener();
     foodsMapCache = null;
     foodsMapLibraryKey = null;
+    foodsMapCachePromise = null;
+    foodsMapCachePromiseKey = null;
+    foodsMapCacheGeneration += 1;
     recipesCache = null;
     recipesCacheLibraryKey = null;
     recipesCachePromise = null;
@@ -17862,6 +17874,8 @@ function renderMealSearch() {
         query: '',
         pages: [],
         loading: false,
+        loadPromise: null,
+        generation: 0,
         exhausted: false
     };
     const recipesPager = {
@@ -17870,6 +17884,8 @@ function renderMealSearch() {
         query: '',
         pages: [],
         loading: false,
+        loadPromise: null,
+        generation: 0,
         exhausted: false
     };
 
@@ -17879,11 +17895,13 @@ function renderMealSearch() {
     }
 
     function resetPager(pager, { sortId, query }) {
+        pager.generation = (pager.generation || 0) + 1;
         pager.pageIndex = 0;
         pager.sortId = sortId || null;
         pager.query = query || '';
         pager.pages = [];
         pager.loading = false;
+        pager.loadPromise = null;
         pager.exhausted = false;
     }
 
@@ -18033,14 +18051,18 @@ function renderMealSearch() {
 
     async function ensureNextPageLoaded(pager, requestId) {
         if (requestId !== loadRequestId) return;
-        if (pager.loading) return;
+        if (pager.loadPromise) {
+            await pager.loadPromise;
+            return;
+        }
         if (pager.exhausted) return;
 
         const foodsCol = getMealLibraryFoodsCollection();
         const recipesCol = getMealLibraryRecipesCollection();
+        const generation = pager.generation || 0;
 
         pager.loading = true;
-        try {
+        const loadPromise = (async () => {
             const lastPage = pager.pages[pager.pages.length - 1] || null;
             const afterDoc = lastPage?.lastDoc || null;
 
@@ -18058,6 +18080,7 @@ function renderMealSearch() {
                 try {
                     snap = await getMealDocsCacheAware(qRef);
                 } catch (e) {
+                    if (pager.generation !== generation) return;
                     console.warn('foods page query failed', e);
                     const hint = e?.code === 'permission-denied'
                         ? ' Войдите в аккаунт или проверьте правила Firestore для mealLibraryFoods.'
@@ -18067,7 +18090,7 @@ function renderMealSearch() {
                     pager.exhausted = true;
                     return;
                 }
-                if (requestId !== loadRequestId) return;
+                if (pager.generation !== generation) return;
                 const docs = snap.docs || [];
                 const serverItems = docs.map(d => ({ id: d.id, ...d.data() }));
                 const projectedItems = await projectPendingDurableCollectionSnapshot(
@@ -18075,7 +18098,7 @@ function renderMealSearch() {
                     serverItems,
                     { ownerUid: getCurrentAuthUid() }
                 );
-                if (requestId !== loadRequestId) return;
+                if (pager.generation !== generation) return;
                 const serverIds = new Set(serverItems.map((item) => item.id));
                 const rawItems = afterDoc
                     ? projectedItems.filter((item) => serverIds.has(item.id))
@@ -18109,6 +18132,7 @@ function renderMealSearch() {
                 try {
                     snap = await getMealDocsCacheAware(qRef);
                 } catch (e) {
+                    if (pager.generation !== generation) return;
                     console.warn('recipes page query failed', e);
                     const hint = e?.code === 'permission-denied'
                         ? ' Войдите в аккаунт или проверьте правила Firestore для mealLibraryRecipes.'
@@ -18118,7 +18142,7 @@ function renderMealSearch() {
                     pager.exhausted = true;
                     return;
                 }
-                if (requestId !== loadRequestId) return;
+                if (pager.generation !== generation) return;
                 const docs = snap.docs || [];
                 const serverItems = docs.map(d => ({ id: d.id, ...d.data() }));
                 const projectedItems = await projectPendingDurableCollectionSnapshot(
@@ -18126,7 +18150,7 @@ function renderMealSearch() {
                     serverItems,
                     { ownerUid: getCurrentAuthUid() }
                 );
-                if (requestId !== loadRequestId) return;
+                if (pager.generation !== generation) return;
                 const serverIds = new Set(serverItems.map((item) => item.id));
                 const rawItems = afterDoc
                     ? projectedItems.filter((item) => serverIds.has(item.id))
@@ -18145,8 +18169,16 @@ function renderMealSearch() {
                 });
                 pager.exhausted = docs.length < Math.max(localPageSize, hasSearch ? 80 : localPageSize);
             }
+        })();
+
+        pager.loadPromise = loadPromise;
+        try {
+            await loadPromise;
         } finally {
-            pager.loading = false;
+            if (pager.loadPromise === loadPromise) {
+                pager.loadPromise = null;
+                pager.loading = false;
+            }
         }
     }
 
@@ -18856,39 +18888,50 @@ function renderMealSearch() {
         ensureLoadingIfEmpty(listRecipes, 'Загрузка рецептов…');
         ensureLoadingIfEmpty(listBase, 'Загрузка…');
 
-        const historyPreview = await getHistoryPreview('recentlyUsed', 20, {
-            onLiveRefresh: (freshPreview) => {
-                if (requestId !== loadRequestId || !listAll?.isConnected) return;
-                renderHistoryPreviewPreservingScroll(freshPreview);
-            }
-        });
-        if (requestId !== loadRequestId) return;
-        renderHistoryPreviewPreservingScroll(historyPreview, historyScrollTopBeforeLoad);
-
         // Продукты / рецепты: постранично по сортировке + поиск по searchTokens любого слова.
         const sortProducts = state.mealSearchSortByTab?.products || 'new';
         const sortRecipes = state.mealSearchSortByTab?.recipes || 'new';
 
-        // Foods
-        if (!productsPager.pages.length || productsPager.sortId !== sortProducts || productsPager.query !== qProducts) {
-            productsPager.type = 'foods';
-            resetPager(productsPager, { sortId: sortProducts, query: qProducts });
-            await ensureNextPageLoaded(productsPager, requestId);
-        }
-        // Recipes
-        if (!recipesPager.pages.length || recipesPager.sortId !== sortRecipes || recipesPager.query !== qRecipes) {
-            recipesPager.type = 'recipes';
-            resetPager(recipesPager, { sortId: sortRecipes, query: qRecipes });
-            await ensureNextPageLoaded(recipesPager, requestId);
-        }
+        const historyTask = getHistoryPreview('recentlyUsed', 20, {
+            onLiveRefresh: (freshPreview) => {
+                if (requestId !== loadRequestId || !listAll?.isConnected) return;
+                renderHistoryPreviewPreservingScroll(freshPreview);
+            }
+        }).then((historyPreview) => {
+            if (requestId !== loadRequestId) return;
+            renderHistoryPreviewPreservingScroll(historyPreview, historyScrollTopBeforeLoad);
+        });
 
+        const productsTask = (async () => {
+            if (productsPager.sortId !== sortProducts || productsPager.query !== qProducts) {
+                productsPager.type = 'foods';
+                resetPager(productsPager, { sortId: sortProducts, query: qProducts });
+            }
+            if (!productsPager.pages.length && !productsPager.exhausted) {
+                await ensureNextPageLoaded(productsPager, requestId);
+            }
+            if (requestId !== loadRequestId) return;
+            renderProductsOrRecipesPage(listProducts, productsPager, requestId);
+            listProducts.scrollTop = state.mealSearchScrollByTab.products || 0;
+        })();
+
+        const recipesTask = (async () => {
+            if (recipesPager.sortId !== sortRecipes || recipesPager.query !== qRecipes) {
+                recipesPager.type = 'recipes';
+                resetPager(recipesPager, { sortId: sortRecipes, query: qRecipes });
+            }
+            if (!recipesPager.pages.length && !recipesPager.exhausted) {
+                await ensureNextPageLoaded(recipesPager, requestId);
+            }
+            if (requestId !== loadRequestId) return;
+            renderProductsOrRecipesPage(listRecipes, recipesPager, requestId);
+            listRecipes.scrollTop = state.mealSearchScrollByTab.recipes || 0;
+        })();
+
+        await Promise.all([historyTask, productsTask, recipesTask]);
         if (requestId !== loadRequestId) return;
-        renderProductsOrRecipesPage(listProducts, productsPager, requestId);
-        renderProductsOrRecipesPage(listRecipes, recipesPager, requestId);
 
         listAll.scrollTop = state.mealSearchScrollByTab.all || 0;
-        listProducts.scrollTop = state.mealSearchScrollByTab.products || 0;
-        listRecipes.scrollTop = state.mealSearchScrollByTab.recipes || 0;
         listBase.scrollTop = state.mealSearchScrollByTab.base || 0;
 
         // Вкладка "база": FatSecret (англ.) или общий каталог Firestore «база пользователей».
@@ -22744,37 +22787,13 @@ async function getFoodsMap(force = false) {
     if (!force && foodsMapCache && foodsMapLibraryKey === libKey) {
         return foodsMapCache;
     }
+    if (foodsMapCachePromise && foodsMapCachePromiseKey === libKey) {
+        return foodsMapCachePromise;
+    }
 
-    const map = {};
     const cycleRef = getCycleDocRef();
     const libCol = getMealLibraryFoodsCollection();
-
-    if (libCol) {
-        try {
-            const libSnap = await getMealDocsCacheAware(libCol);
-            const projectedFoods = await projectPendingDurableCollectionSnapshot(
-                libCol.path,
-                libSnap.docs.map((foodDoc) => ({ id: foodDoc.id, ...foodDoc.data() })),
-                { ownerUid: getCurrentAuthUid() }
-            );
-            projectedFoods.forEach((food) => {
-                map[food.id] = food;
-            });
-        } catch (e) {
-            console.warn('getFoodsMap: library read failed', e?.code);
-        }
-    }
-
-    if (cycleRef) {
-        try {
-            const legacySnap = await getMealDocsCacheAware(collection(cycleRef, 'foods'));
-            legacySnap.forEach(d => {
-                if (!map[d.id]) map[d.id] = d.data();
-            });
-        } catch (e) {
-            console.warn('getFoodsMap: cycle foods read skipped', e?.code);
-        }
-    }
+    const loadGeneration = foodsMapCacheGeneration;
 
     if (!libCol && !cycleRef) {
         foodsMapCache = null;
@@ -22782,10 +22801,59 @@ async function getFoodsMap(force = false) {
         return {};
     }
 
-    foodsMapCache = map;
-    foodsMapLibraryKey = libKey;
+    const loadPromise = (async () => {
+        const map = {};
+        const [libraryResult, legacyResult] = await Promise.allSettled([
+            libCol
+                ? getMealDocsCacheAware(libCol).then((libSnap) => (
+                    projectPendingDurableCollectionSnapshot(
+                        libCol.path,
+                        libSnap.docs.map((foodDoc) => ({ id: foodDoc.id, ...foodDoc.data() })),
+                        { ownerUid: getCurrentAuthUid() }
+                    )
+                ))
+                : Promise.resolve([]),
+            cycleRef
+                ? getMealDocsCacheAware(collection(cycleRef, 'foods'))
+                : Promise.resolve(null)
+        ]);
 
-    return map;
+        if (libraryResult.status === 'fulfilled') {
+            libraryResult.value.forEach((food) => {
+                map[food.id] = food;
+            });
+        } else {
+            console.warn('getFoodsMap: library read failed', libraryResult.reason?.code);
+        }
+
+        if (legacyResult.status === 'fulfilled') {
+            legacyResult.value?.forEach?.((foodDoc) => {
+                if (!map[foodDoc.id]) map[foodDoc.id] = foodDoc.data();
+            });
+        } else {
+            console.warn('getFoodsMap: cycle foods read skipped', legacyResult.reason?.code);
+        }
+
+        if (
+            foodsMapCacheGeneration === loadGeneration
+            && getMealLibraryContextKey() === libKey
+        ) {
+            foodsMapCache = map;
+            foodsMapLibraryKey = libKey;
+        }
+        return map;
+    })();
+
+    foodsMapCachePromise = loadPromise;
+    foodsMapCachePromiseKey = libKey;
+    try {
+        return await loadPromise;
+    } finally {
+        if (foodsMapCachePromise === loadPromise) {
+            foodsMapCachePromise = null;
+            foodsMapCachePromiseKey = null;
+        }
+    }
 }
 
 // =================================================================
@@ -23076,8 +23144,10 @@ async function buildHistoryPreviewFromMealDocs(mealDocs = [], take = 20, options
         );
     }
 
-    const foodsMap = await getFoodsMap();
-    const recipesAll = await getRecipes('');
+    const [foodsMap, recipesAll] = await Promise.all([
+        getFoodsMap(),
+        getRecipes('')
+    ]);
     const recipeById = new Map((recipesAll || []).map(r => [String(r.id), r]));
 
     const allEntries = [];
