@@ -441,6 +441,11 @@ exports.appleHealthImport = onRequest(
       const rawDate = String(req.body?.date || '').trim();
       const date = normalizeImportedDayString(rawDate);
       const metrics = req.body?.metrics && typeof req.body.metrics === 'object' ? req.body.metrics : {};
+      const importRequestId = String(req.body?.requestId || '').trim().slice(0, 160);
+      const rawImportStartedAt = Number(req.body?.startedAt || 0);
+      const importStartedAt = Number.isFinite(rawImportStartedAt) && rawImportStartedAt > 0
+        ? Math.round(rawImportStartedAt)
+        : 0;
       const authHeader = String(req.headers.authorization || '');
       const tokenMatch = authHeader.match(/^Bearer\s+(.+)$/i);
       const token = tokenMatch?.[1]?.trim() || '';
@@ -548,13 +553,23 @@ exports.appleHealthImport = onRequest(
         standHours: toWholeMetric(metrics.standHours, { nullable: true }),
         source: 'apple_shortcuts',
         importSchemaVersion: 2,
+        importRequestId: importRequestId || null,
+        importStartedAt: importStartedAt || null,
+        importedAt: FieldValue.serverTimestamp(),
+        // A Shortcut import is not a successor of an older queued write. Do
+        // not retain stale reconciliation metadata from a manual correction.
+        __tdSync: FieldValue.delete(),
         updatedAt: FieldValue.serverTimestamp()
       };
 
       const healthRef = db.doc(`artifacts/${APP_ARTIFACT_ID}/users/${uid}/healthDaily/${date}`);
       await healthRef.set(payload, { merge: true });
 
-      return jsonResponse(res, 200, { ok: true, date });
+      return jsonResponse(res, 200, {
+        ok: true,
+        date,
+        requestId: importRequestId || null
+      });
     } catch (error) {
       console.error('appleHealthImport failed', error);
       return jsonResponse(res, 500, {

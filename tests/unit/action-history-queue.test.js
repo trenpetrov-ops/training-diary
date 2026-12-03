@@ -188,6 +188,32 @@ describe('action history durable undo/redo', () => {
         expect(entries[0].targets[0].volatilePaths).toContain('updatedAt');
     });
 
+    it('records deferred action history after the primary mutation is accepted', async () => {
+        const ownerUid = `owner-history-deferred-${Date.now()}`;
+        const path = `artifacts/app/users/${ownerUid}/cycles/cycle-1/meals/27.11.2026`;
+        queue.configureDurableActionHistory({ enabled: true });
+        holdSession(ownerUid);
+
+        const result = await queue.scheduleDurableFirestoreMutation({
+            key: `meal:${path}`,
+            firestore: { id: 'history-db' },
+            ownerUid,
+            operation: 'set',
+            path,
+            data: {
+                meal1: [{ id: 'item-1', foodId: 'food-1', grams: 100 }]
+            },
+            deferActionHistory: true,
+            delayMs: 60_000
+        });
+
+        expect(result.persisted).toBe(true);
+        await vi.waitFor(async () => {
+            const entries = await historyStore.listActionHistoryEntries({ ownerUid });
+            expect(entries).toHaveLength(1);
+        });
+    });
+
     it('stores trainer history in the acting trainer private area', async () => {
         const ownerUid = `trainer-history-${Date.now()}`;
         const clientUid = `client-history-${Date.now()}`;

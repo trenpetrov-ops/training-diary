@@ -1,6 +1,10 @@
 import { expect } from '@playwright/test';
 import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
+import {
+    MEAL_SEARCH_INDEX_VERSION,
+    buildMealSearchTokens
+} from '../../../pages/meal/search-query.js';
 
 export const E2E_PROJECT_ID = 'demo-training-diary-e2e';
 export const E2E_PASSWORD = 'Test-pass-2026!';
@@ -57,6 +61,10 @@ function userPath(uid, suffix = '') {
     return `artifacts/${E2E_PROJECT_ID}/users/${uid}${suffix ? `/${suffix}` : ''}`;
 }
 
+function appPath(suffix = '') {
+    return `artifacts/${E2E_PROJECT_ID}${suffix ? `/${suffix}` : ''}`;
+}
+
 async function createAuthUser(email, password = E2E_PASSWORD) {
     const response = await fetch(
         'http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1/accounts:signUp?key=demo-api-key',
@@ -96,9 +104,20 @@ export async function provisionE2eAccount(testInfo, options = {}) {
     const programId = options.programId || 'program-main';
     const secondProgramId = 'program-second';
     const foodId = 'food-e2e';
+    const sameNameFoodId = 'food-personal-seeds';
+    const sameNameGlobalFoodId = 'global-other-seeds';
+    const legacyFoodId = 'food-legacy-seeds';
+    const legacyGlobalFoodId = 'global-legacy-seeds';
     const currentDate = todayHuman();
     const previousDate = yesterdayHuman();
     const reportDate = todayIso();
+    const needsCatalogOwner = options.seedSameNameFoods === true
+        || options.seedLegacyMealFood === true;
+    const catalogOwner = needsCatalogOwner
+        ? await createAuthUser(
+            `catalog-owner-${Date.now()}-${accountSequence}@example.test`
+        )
+        : null;
 
     const cycle = {
         name: 'E2E Cycle',
@@ -211,6 +230,7 @@ export async function provisionE2eAccount(testInfo, options = {}) {
             }),
             setDoc(doc(firestore, userPath(account.uid, `mealLibraryFoods/${foodId}`)), {
                 name: 'E2E Rice',
+                nameLower: 'e2e rice',
                 description: 'Immediate meal rendering fixture',
                 baseAmount: 100,
                 defaultAmount: 100,
@@ -220,9 +240,122 @@ export async function provisionE2eAccount(testInfo, options = {}) {
                 fat: 0.3,
                 carbs: 28,
                 usageCount: 0,
+                lastUsedAt: 0,
                 createdAt: Date.now(),
-                searchTokens: ['e2e', 'rice']
-            })
+                searchTokens: buildMealSearchTokens(
+                    'E2E Rice Immediate meal rendering fixture'
+                ),
+                searchTokensVersion: MEAL_SEARCH_INDEX_VERSION,
+                source: 'user',
+                libraryOwnerUid: account.uid,
+                libraryContextKey: `userLib:${account.uid}`
+            }),
+            ...(options.seedMealMove === true ? [
+                setDoc(doc(
+                    firestore,
+                    userPath(account.uid, `cycles/${cycleId}/meals/${reportDate}`)
+                ), {
+                    meal2: [{
+                        foodId,
+                        addedAt: Date.now() - 1_000,
+                        grams: 180,
+                        name: 'E2E Rice',
+                        description: 'Legacy meal item without stable id',
+                        baseAmount: 100,
+                        baseUnit: 'г',
+                        calories: 130,
+                        protein: 2.7,
+                        fat: 0.3,
+                        carbs: 28
+                    }]
+                })
+            ] : []),
+            ...(options.seedSameNameFoods === true ? [
+                setDoc(doc(
+                    firestore,
+                    userPath(account.uid, `mealLibraryFoods/${sameNameFoodId}`)
+                ), {
+                    name: 'Семечки',
+                    nameLower: 'семечки',
+                    description: 'Личные семечки жены',
+                    baseAmount: 100,
+                    defaultAmount: 35,
+                    baseUnit: 'г',
+                    calories: 584,
+                    protein: 20.7,
+                    fat: 51.5,
+                    carbs: 10.5,
+                    usageCount: 0,
+                    lastUsedAt: 0,
+                    createdAt: Date.now(),
+                    searchTokens: buildMealSearchTokens(
+                        'Семечки Личные семечки жены'
+                    ),
+                    searchTokensVersion: MEAL_SEARCH_INDEX_VERSION,
+                    source: 'user',
+                    libraryOwnerUid: account.uid,
+                    libraryContextKey: `userLib:${account.uid}`
+                }),
+                setDoc(doc(
+                    firestore,
+                    appPath(`globalFoodCatalog/${sameNameGlobalFoodId}`)
+                ), {
+                    name: 'Семечки',
+                    nameLower: 'семечки',
+                    description: 'Семечки другого пользователя из общей базы',
+                    baseAmount: 100,
+                    defaultAmount: 50,
+                    baseUnit: 'г',
+                    calories: 650,
+                    protein: 33,
+                    fat: 44,
+                    carbs: 22,
+                    usageCount: 0,
+                    lastUsedAt: 0,
+                    createdAt: Date.now(),
+                    createdByUid: catalogOwner.uid,
+                    searchTokens: ['се', 'сем', 'семе', 'семеч', 'семечк', 'семечки'],
+                    searchTokensVersion: 1
+                })
+            ] : []),
+            ...(options.seedLegacyMealFood === true ? [
+                setDoc(doc(
+                    firestore,
+                    userPath(account.uid, `mealLibraryFoods/${legacyFoodId}`)
+                ), {
+                    name: 'Семечки старые',
+                    description: 'Личный продукт до появления полей сортировки',
+                    baseAmount: 100,
+                    defaultAmount: 25,
+                    baseUnit: 'г',
+                    calories: 570,
+                    protein: 19,
+                    fat: 49,
+                    carbs: 12,
+                    source: 'user'
+                }),
+                setDoc(doc(
+                    firestore,
+                    appPath(`globalFoodCatalog/${legacyGlobalFoodId}`)
+                ), {
+                    name: 'Семечки старые',
+                    nameLower: 'семечки старые',
+                    description: 'Одноимённая запись другого пользователя',
+                    baseAmount: 100,
+                    defaultAmount: 40,
+                    baseUnit: 'г',
+                    calories: 700,
+                    protein: 35,
+                    fat: 45,
+                    carbs: 20,
+                    usageCount: 0,
+                    lastUsedAt: 0,
+                    createdAt: Date.now(),
+                    createdByUid: catalogOwner.uid,
+                    searchTokens: ['се', 'сем', 'семе', 'семеч', 'семечк', 'семечки', 'ст', 'ста', 'стар', 'стары', 'старые'],
+                    searchTokensVersion: 1
+                })
+            ] : [])
         ]);
 
         const requiredSeedPaths = [
@@ -233,7 +366,18 @@ export async function provisionE2eAccount(testInfo, options = {}) {
             userPath(account.uid, 'journal/planned-second'),
             userPath(account.uid, `cycles/${cycleId}/reports/report-main`),
             userPath(account.uid, `cycles/${cycleId}/reports/report-second`),
-            userPath(account.uid, `mealLibraryFoods/${foodId}`)
+            userPath(account.uid, `mealLibraryFoods/${foodId}`),
+            ...(options.seedMealMove === true ? [
+                userPath(account.uid, `cycles/${cycleId}/meals/${reportDate}`)
+            ] : []),
+            ...(options.seedSameNameFoods === true ? [
+                userPath(account.uid, `mealLibraryFoods/${sameNameFoodId}`),
+                appPath(`globalFoodCatalog/${sameNameGlobalFoodId}`)
+            ] : []),
+            ...(options.seedLegacyMealFood === true ? [
+                userPath(account.uid, `mealLibraryFoods/${legacyFoodId}`),
+                appPath(`globalFoodCatalog/${legacyGlobalFoodId}`)
+            ] : [])
         ];
         const seededSnapshots = await Promise.all(
             requiredSeedPaths.map((path) => getDoc(doc(firestore, path)))
@@ -250,10 +394,49 @@ export async function provisionE2eAccount(testInfo, options = {}) {
         programId,
         secondProgramId,
         foodId,
+        sameNameFoodId,
+        sameNameGlobalFoodId,
+        legacyFoodId,
+        legacyGlobalFoodId,
+        catalogOwnerUid: catalogOwner?.uid || '',
         currentDate,
         previousDate,
         reportDate
     };
+}
+
+export async function readE2eDocument(path) {
+    const normalizedPath = String(path || '').trim();
+    if (!normalizedPath) return null;
+    const environment = await getTestEnvironment();
+    let result = null;
+    await environment.withSecurityRulesDisabled(async (context) => {
+        const snapshot = await getDoc(doc(context.firestore(), normalizedPath));
+        result = snapshot.exists() ? { id: snapshot.id, ...snapshot.data() } : null;
+    });
+    return result;
+}
+
+export async function writeE2eDocument(path, data, options = {}) {
+    const normalizedPath = String(path || '').trim();
+    if (!normalizedPath) throw new Error('E2E document path is required');
+    const environment = await getTestEnvironment();
+    await environment.withSecurityRulesDisabled(async (context) => {
+        const reference = doc(context.firestore(), normalizedPath);
+        if (options.merge === true) {
+            await setDoc(reference, data, { merge: true });
+        } else {
+            await setDoc(reference, data);
+        }
+    });
+}
+
+export function getE2eUserPath(uid, suffix = '') {
+    return userPath(uid, suffix);
+}
+
+export function getE2eAppPath(suffix = '') {
+    return appPath(suffix);
 }
 
 export async function loginE2eUser(page, account) {

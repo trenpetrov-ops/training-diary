@@ -2,8 +2,10 @@
     doc,
     getDoc,
     getDocFromCache,
+    getDocFromServer,
     getDocs,
     getDocsFromCache,
+    getDocsFromServer,
     collection,
     onSnapshot,
     deleteField,
@@ -41,6 +43,7 @@ import {
     render,
     getAuthenticatedApiHeaders,
     resolveServerApiUrl,
+    supersedeAppleHealthSyncForManualEntry,
     requestAppChromeSync,
     requestAppViewportHeightSync,
     showToast,
@@ -125,7 +128,8 @@ import {
 } from '../offline/offline-work-policy.js';
 import {
     canQueueSessionBoundLocalMutation,
-    getSessionAdjustedNow
+    getSessionAdjustedNow,
+    isSessionWriteSyncAllowed
 } from '../offline/session-write-gate.js';
 import {
     buildMealBarcodeSummaryMarkup,
@@ -159,7 +163,10 @@ import {
     normalizeFoodPortionUnit,
     resolveFoodNutritionBasis
 } from './meal/editor-model.js';
-import { collectMealHistoryEntries } from './meal/search-history-model.js';
+import {
+    buildMealHistoryFoodPreview,
+    collectMealHistoryEntries
+} from './meal/search-history-model.js';
 import {
     formatMealSummaryMonthLabel,
     formatMealSummaryStubDateLabel,
@@ -183,6 +190,16 @@ import {
     sortMealSearchFoods,
     sortMealSearchRecipes
 } from './meal/search-sort.js';
+import {
+    MEAL_LIBRARY_INDEX_MIGRATION_VERSION,
+    buildLocalFoodIndexMigrationPatch,
+    buildLocalRecipeIndexMigrationPatch
+} from './meal/library-index-migration.js';
+import {
+    buildCanonicalMealFoodItem,
+    findMealItemIndex,
+    getCompleteMealItemFoodSnapshot
+} from './meal/meal-item-model.js';
 let unsubscribeMeals = null;
 let foodsMapCache = null;
 let foodsMapLibraryKey = null;
@@ -200,6 +217,7 @@ let historyPreviewCache = null;
 let historyPreviewCacheKey = null;
 let historyPreviewSourceSignature = '';
 const mealHistoryLiveRefreshInFlight = new Map();
+const mealLibraryIndexMigrationInFlight = new Map();
 let mealSearchReloadCurrent = null;
 let lastRenderedMealStructure = '';
 let mealListRenderRevision = 0;
@@ -385,10 +403,10 @@ function invalidateMealHistoryPreviewCache() {
     historyPreviewSourceSignature = '';
 }
 
-function requestActiveMealSearchRefresh() {
+function requestActiveMealSearchRefresh(options = {}) {
     invalidateMealHistoryPreviewCache();
     if (typeof mealSearchReloadCurrent === 'function') {
-        void mealSearchReloadCurrent();
+        void mealSearchReloadCurrent(options);
     }
 }
 let monthMealsPresenceCache = {};
@@ -927,7 +945,9 @@ const MEAL_SWIPE_PRESS_MOVE_CANCEL_PX = 6;
 const MEAL_FOOD_SWIPE_EDGE_WIDTH = 40;
 const MEAL_PRESS_NAVIGATION_DELAY_MS = 90;
 const MEAL_SEARCH_ADD_CONFIRM_MS = 700;
+const MEAL_SEARCH_ADD_PENDING_SYNC_CONFIRM_MS = 1_400;
 const MEAL_SEARCH_ADD_CONFIRM_PRESS_MS = 90;
+const mealSearchAddButtonTimerStates = new WeakMap();
 
 function getMealSearchAddButtonPlusMarkup() {
     return `
@@ -949,8 +969,17 @@ function getMealSearchAddButtonConfirmMarkup() {
     `;
 }
 
+function getMealSearchAddButtonPendingMarkup() {
+    return `
+        <svg class="meal-search-add-spinner" xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="34 18"></circle>
+        </svg>
+    `;
+}
+
 function clearMealSearchAddButtonTimers(button) {
     if (!(button instanceof HTMLElement)) return;
+    const timerState = mealSearchAddButtonTimerStates.get(button);
     const timerId = Number(button.dataset.mealSearchAddConfirmTimer || 0);
     if (timerId) {
         window.clearTimeout(timerId);
@@ -961,6 +990,8 @@ function clearMealSearchAddButtonTimers(button) {
     }
     delete button.dataset.mealSearchAddConfirmTimer;
     delete button.dataset.mealSearchAddConfirmStartTimer;
+    mealSearchAddButtonTimerStates.delete(button);
+    timerState?.resolve?.();
 }
 
 function attachMealSearchAddButtonPressEffect(button) {
@@ -991,8 +1022,12 @@ function setMealSearchAddButtonIdle(button, options = {}) {
     const animateRestore = options.animateRestore === true;
     clearMealSearchAddButtonTimers(button);
     button.classList.remove('meal-search-add-btn--confirmed');
+    button.classList.remove('meal-search-add-btn--pending');
+    button.classList.remove('meal-search-add-btn--awaiting-sync');
     button.classList.remove('meal-search-add-btn--pressed');
     button.classList.remove('meal-search-add-btn--restoring');
+    button.removeAttribute('aria-busy');
+    button.setAttribute('aria-label', 'Добавить');
     button.innerHTML = getMealSearchAddButtonPlusMarkup();
     attachMealSearchAddButtonPressEffect(button);
 
@@ -1006,20 +1041,68 @@ function setMealSearchAddButtonIdle(button, options = {}) {
     }
 }
 
-function showMealSearchAddButtonConfirm(button, durationMs = MEAL_SEARCH_ADD_CONFIRM_MS) {
-    if (!(button instanceof HTMLElement)) return Promise.resolve();
+function setMealSearchAddButtonPending(button) {
+    if (!(button instanceof HTMLElement)) return;
     clearMealSearchAddButtonTimers(button);
-    button.classList.remove('meal-search-add-btn--confirmed', 'meal-search-add-btn--restoring');
+    button.disabled = true;
+    button.classList.remove(
+        'meal-search-add-btn--confirmed',
+        'meal-search-add-btn--pressed',
+        'meal-search-add-btn--restoring'
+    );
+    button.classList.add('meal-search-add-btn--pending');
+    button.setAttribute('aria-busy', 'true');
+    button.setAttribute('aria-label', 'Добавление');
+    button.innerHTML = getMealSearchAddButtonPendingMarkup();
+}
+
+function showMealSearchAddButtonConfirm(button, options = {}) {
+    if (!(button instanceof HTMLElement)) return Promise.resolve();
+    if (!button.isConnected) {
+        clearMealSearchAddButtonTimers(button);
+        return Promise.resolve();
+    }
+    const awaitingSync = options.awaitingSync === true;
+    const durationMs = Number.isFinite(options.durationMs)
+        ? Math.max(0, Number(options.durationMs))
+        : awaitingSync
+            ? MEAL_SEARCH_ADD_PENDING_SYNC_CONFIRM_MS
+            : MEAL_SEARCH_ADD_CONFIRM_MS;
+    clearMealSearchAddButtonTimers(button);
+    button.classList.remove(
+        'meal-search-add-btn--confirmed',
+        'meal-search-add-btn--pending',
+        'meal-search-add-btn--restoring'
+    );
+    button.removeAttribute('aria-busy');
+    button.classList.toggle('meal-search-add-btn--awaiting-sync', awaitingSync);
+    button.setAttribute(
+        'aria-label',
+        awaitingSync ? 'Добавлено, ожидает синхронизации' : 'Добавлено'
+    );
     button.classList.add('meal-search-add-btn--pressed');
     button.innerHTML = getMealSearchAddButtonPlusMarkup();
 
-    return new Promise((resolve) => {
+    return new Promise((resolvePromise) => {
+        let settled = false;
+        const resolve = () => {
+            if (settled) return;
+            settled = true;
+            mealSearchAddButtonTimerStates.delete(button);
+            resolvePromise();
+        };
+        mealSearchAddButtonTimerStates.set(button, { resolve });
         const startTimerId = window.setTimeout(() => {
+            if (!button.isConnected) {
+                clearMealSearchAddButtonTimers(button);
+                return;
+            }
             button.classList.remove('meal-search-add-btn--pressed', 'meal-search-add-btn--restoring');
             button.classList.add('meal-search-add-btn--confirmed');
             button.innerHTML = getMealSearchAddButtonConfirmMarkup();
 
             const nextTimerId = window.setTimeout(() => {
+                mealSearchAddButtonTimerStates.delete(button);
                 setMealSearchAddButtonIdle(button, { animateRestore: true });
                 resolve();
             }, Math.max(0, Number(durationMs) || 0));
@@ -1317,7 +1400,7 @@ function queueMealsDataSave(cycleRef, dateStr, mealsData, options = {}) {
                 options.localFallbackMessage
                 || (isOnlineOnlyWorkMode()
                     ? 'Не удалось сохранить изменение. Проверьте интернет и повторите.'
-                    : 'Изменение сохранено на устройстве, но пока не отправлено на сервер.')
+                    : 'Не удалось сохранить изменение на устройстве. Освободите место и повторите.')
             );
         }
     });
@@ -3046,9 +3129,21 @@ function invalidateFoodPreviewCaches() {
     historyPreviewCacheKey = null;
 }
 
+function getCurrentMealLibraryCachedFood(foodId) {
+    const id = String(foodId || '').trim();
+    if (
+        !id
+        || !foodsMapCache
+        || foodsMapLibraryKey !== getMealLibraryContextKey()
+    ) {
+        return null;
+    }
+    return foodsMapCache[id] || null;
+}
+
 function patchFoodSearchCardSharedBadge(foodId) {
     if (!mealOverlayEl || !foodId) return;
-    const food = foodsMapCache?.[foodId];
+    const food = getCurrentMealLibraryCachedFood(foodId);
     if (!food) return;
 
     mealOverlayEl.querySelectorAll(`.meal-search-item[data-food-id="${foodId}"]`).forEach(card => {
@@ -3247,29 +3342,68 @@ async function appendItemToSelectedMeal(item, mealId = state.currentMealId, opti
     } else {
         updateMealLocalIndexesForDate(dateStr, nextMealsData, { cycleId });
     }
-    try {
-        await queueMealsDataSave(cycleRef, dateStr, nextMealsData, {
-            ...options,
-            cycleId,
-            propagateError: true
-        });
-    } catch (_) {
+    const rollbackLocalAppend = () => {
         if (isCurrentMealWriteTarget(resolvedTarget)) {
             rollbackSelectedMealSnapshot(dateStr, nextMealsData, previousMealsData);
         } else if (isOfflineWorkEnabled()) {
             updateMealLocalIndexesForDate(dateStr, previousMealsData, { cycleId });
         }
+        invalidateMealHistoryPreviewCache();
+    };
+    let saveResult;
+    try {
+        saveResult = await queueMealsDataSave(cycleRef, dateStr, nextMealsData, {
+            ...options,
+            cycleId,
+            propagateError: true
+        });
+    } catch (_) {
+        rollbackLocalAppend();
         return false;
     }
 
     rememberMealHistoryIndexItem(item, cycleId);
     invalidateMealHistoryPreviewCache();
-    return true;
+    const storedLocally = saveResult?.persisted === true;
+    const committed = saveResult?.committed === true;
+    const awaitingSync = storedLocally && (
+        isOfflineModeActive()
+        || !isSessionWriteSyncAllowed(getCurrentAuthUid())
+    );
+    return {
+        accepted: true,
+        storedLocally,
+        committed,
+        awaitingSync,
+        syncState: committed
+            ? 'synced'
+            : awaitingSync
+                ? 'pending'
+                : storedLocally
+                    ? 'queued'
+                    : 'accepted',
+        queueKey: String(saveResult?.key || ''),
+        revision: String(saveResult?.revision || '')
+    };
 }
 
-function getMealHistoryIndexPrefix(cycleId = state.selectedCycleId) {
+function showMealProductAddedToast(result) {
+    showToast(
+        result?.awaitingSync === true
+            ? 'Продукт добавлен. Ожидает синхронизации.'
+            : 'Продукт добавлен в прием'
+    );
+}
+
+function getMealHistoryIndexPrefix(
+    cycleId = state.selectedCycleId,
+    ownerUid = getCurrentAuthUid()
+) {
     const normalizedCycleId = String(cycleId || '').trim();
-    return normalizedCycleId ? `history:${normalizedCycleId}:` : '';
+    const normalizedOwnerUid = String(ownerUid || '').trim();
+    return normalizedCycleId && normalizedOwnerUid
+        ? `history:${normalizedOwnerUid}:${normalizedCycleId}:`
+        : '';
 }
 
 export async function clearMealCycleIndexedCache(cycleId) {
@@ -3279,7 +3413,8 @@ export async function clearMealCycleIndexedCache(cycleId) {
     const prefixes = [
         `day:${normalizedCycleId}:`,
         `month:${normalizedCycleId}:`,
-        `history:${normalizedCycleId}:`
+        `history:${normalizedCycleId}:`,
+        `history:${String(getCurrentAuthUid() || '').trim()}:${normalizedCycleId}:`
     ];
     const keys = listMealIndexedCacheKeys()
         .filter((key) => prefixes.some((prefix) => key.startsWith(prefix)));
@@ -3307,6 +3442,15 @@ function buildMealFoodItemSnapshot(food = {}, options = {}) {
     const resolvedGrams = Number(
         options.grams ?? food.defaultAmount ?? food.baseAmount ?? 100
     );
+    const libraryOwnerUid = String(
+        food.libraryOwnerUid || getCurrentAuthUid() || ''
+    ).trim();
+    const libraryContextKey = String(
+        food.libraryContextKey || getMealLibraryContextKey() || ''
+    ).trim();
+    const globalCatalogSourceId = String(
+        food.globalCatalogSourceId || food.sharedGlobalCatalogId || ''
+    ).trim();
 
     return {
         id: crypto.randomUUID(),
@@ -3321,22 +3465,82 @@ function buildMealFoodItemSnapshot(food = {}, options = {}) {
         protein: Number(food.protein || 0),
         fat: Number(food.fat || 0),
         carbs: Number(food.carbs || 0),
-        calories: Number(food.calories || 0)
+        calories: Number(food.calories || 0),
+        source: String(food.source || (globalCatalogSourceId ? 'globalCatalogImport' : 'user')),
+        foodLibraryOwnerUid: libraryOwnerUid,
+        foodLibraryContextKey: libraryContextKey,
+        ...(globalCatalogSourceId ? {
+            globalCatalogSourceId,
+            sharedGlobalCatalogId: globalCatalogSourceId,
+            globalCatalogImported: true
+        } : {})
     };
+}
+
+function getMealItemLibraryFoodFallback(item = {}, foodsMap = null) {
+    if (!foodsMap || !item?.foodId) return null;
+
+    const snapshotOwnerUid = String(item.foodLibraryOwnerUid || '').trim();
+    const snapshotLibraryKey = String(item.foodLibraryContextKey || '').trim();
+    const currentOwnerUid = String(getCurrentAuthUid() || '').trim();
+    const currentLibraryKey = String(getMealLibraryContextKey() || '').trim();
+
+    if (snapshotOwnerUid && snapshotOwnerUid !== currentOwnerUid) return null;
+    if (snapshotLibraryKey && snapshotLibraryKey !== currentLibraryKey) return null;
+    return foodsMap[item.foodId] || null;
+}
+
+function getMealItemFoodForCalculation(item = {}, foodsMap = null) {
+    return getCompleteMealItemFoodSnapshot(item)
+        || getCompleteMealItemFoodSnapshot(getMealItemLibraryFoodFallback(item, foodsMap) || {});
+}
+
+function recordMealLibraryFoodUsage(foodId, fallbackFood = {}) {
+    const id = String(foodId || '').trim();
+    const libCol = getMealLibraryFoodsCollection();
+    const currentLibraryKey = getMealLibraryContextKey();
+    const cached = getCurrentMealLibraryCachedFood(id);
+    const food = cached || fallbackFood || {};
+    if (
+        !id
+        || !libCol
+        || String(food.libraryContextKey || '') !== currentLibraryKey
+    ) {
+        return;
+    }
+
+    const usageCount = Math.max(0, Number(food.usageCount || 0)) + 1;
+    const lastUsedAt = Date.now();
+    food.usageCount = usageCount;
+    food.lastUsedAt = lastUsedAt;
+    if (cached) {
+        cached.usageCount = usageCount;
+        cached.lastUsedAt = lastUsedAt;
+    }
+    foodsPreviewCache = null;
+    foodsPreviewCacheKey = null;
+
+    void updateMealLibraryFood(doc(libCol, id), { usageCount, lastUsedAt })
+        .catch((error) => {
+            console.warn('recordMealLibraryFoodUsage failed', error?.code || error);
+        });
 }
 
 async function addFoodSnapshotToCurrentMeal(food, grams, options = {}) {
     const target = options.target || captureMealWriteTarget();
     const foodId = String(options.foodId || food?.id || state.currentFoodId || '').trim();
     if (!(await waitForMealWriteAccess())) return false;
-    return appendItemToSelectedMeal(buildMealFoodItemSnapshot(food, {
+    const saved = await appendItemToSelectedMeal(buildMealFoodItemSnapshot(food, {
         foodId,
         grams
     }), target.mealId, {
         target,
         delayMs: 260,
+        deferActionHistory: true,
         errorMessage: 'Не удалось сохранить продукт в приёме'
     });
+    if (saved) recordMealLibraryFoodUsage(foodId, food);
+    return saved;
 }
 
 function parseMealDecimalInput(value, fallback = null) {
@@ -3385,6 +3589,7 @@ async function addQuickFoodToCurrentMeal(payload = {}) {
         createdAt: Date.now()
     }, state.currentMealId, {
         delayMs: 260,
+        deferActionHistory: true,
         errorMessage: 'Не удалось сохранить быстрый продукт'
     });
 
@@ -3436,13 +3641,33 @@ async function addRecipeToCurrentMeal(recipe, servings) {
     });
     if (!saved) return false;
 
-    const recipeRef = await getRecipeDocumentRef(recipe.id);
+    const currentLibraryKey = getMealLibraryContextKey();
+    const canUpdateLibraryRecipe = String(recipe.libraryContextKey || '') === currentLibraryKey;
+    const recipeRef = canUpdateLibraryRecipe && getMealLibraryRecipesCollection()
+        ? doc(getMealLibraryRecipesCollection(), recipe.id)
+        : null;
+    const usageCount = Math.max(0, Number(recipe.usageCount || 0)) + 1;
+    const lastUsedAt = Date.now();
+    recipe.usageCount = usageCount;
+    recipe.lastUsedAt = lastUsedAt;
     if (recipeRef) {
-        await updateMealLibraryRecipe(recipeRef, { defaultServings: currentServings });
+        void updateMealLibraryRecipe(recipeRef, {
+            defaultServings: currentServings,
+            usageCount,
+            lastUsedAt
+        }).catch((error) => {
+            console.warn('recordMealLibraryRecipeUsage failed', error?.code || error);
+        });
     }
     if (recipesCache && recipesCacheLibraryKey === getMealLibraryContextKey()) {
         const cached = recipesCache.find(r => r && r.id === recipe.id);
-        if (cached) cached.defaultServings = currentServings;
+        if (cached) {
+            cached.defaultServings = currentServings;
+            if (recipeRef) {
+                cached.usageCount = usageCount;
+                cached.lastUsedAt = lastUsedAt;
+            }
+        }
     }
     recipesPreviewCache = null;
     recipesPreviewCacheKey = null;
@@ -3835,17 +4060,22 @@ function createGlobalCatalogFoodCard(catalogId, row = {}, { allowAdd = true } = 
             if (addBtn.disabled) return;
             const target = captureMealWriteTarget();
             try {
-                addBtn.disabled = true;
+                setMealSearchAddButtonPending(addBtn);
                 const foodId = await ensureGlobalCatalogFoodSaved(row, catalogId);
                 if (!foodId) return;
                 const saved = await addFoodToMeal({ id: foodId, ...pseudoFood }, { target });
                 if (!saved) return;
-                showToast('Продукт добавлен в прием');
-                await showMealSearchAddButtonConfirm(addBtn);
+                showMealProductAddedToast(saved);
+                await showMealSearchAddButtonConfirm(addBtn, {
+                    awaitingSync: saved.awaitingSync === true
+                });
             } catch (error) {
                 console.error(error);
                 showToast('Не удалось добавить продукт');
             } finally {
+                if (addBtn.classList.contains('meal-search-add-btn--pending')) {
+                    setMealSearchAddButtonIdle(addBtn, { animateRestore: true });
+                }
                 addBtn.disabled = false;
             }
         };
@@ -4620,23 +4850,7 @@ function calcMealsTotalsFast(mealsData = {}, foodsMap = null) {
         (mealsData[mealId] || []).forEach(item => {
             if (isMealPhotoItem(item)) return;
 
-            const snapshotFood = {
-                name: item.name,
-                description: item.description,
-                baseAmount: Number(item.baseAmount),
-                baseUnit: item.baseUnit,
-                protein: Number(item.protein),
-                fat: Number(item.fat),
-                carbs: Number(item.carbs),
-                calories: Number(item.calories)
-            };
-
-            const hasSnapshotFood =
-                snapshotFood.name &&
-                Number.isFinite(snapshotFood.baseAmount) &&
-                !!snapshotFood.baseUnit;
-
-            const food = hasSnapshotFood ? snapshotFood : foodsMap?.[item.foodId];
+            const food = getMealItemFoodForCalculation(item, foodsMap);
             if (!food) return;
 
             let cal, p, f, c;
@@ -4647,8 +4861,11 @@ function calcMealsTotalsFast(mealsData = {}, foodsMap = null) {
                 f = Number(item.fat || 0);
                 c = Number(item.carbs || 0);
             } else {
-                const amount = Number(item.grams || 0);
-                const baseAmount = Number(food.baseAmount || 100) || 100;
+                const amount = Number(item.grams);
+                const baseAmount = Number(food.baseAmount);
+                if (!Number.isFinite(amount) || amount < 0 || !Number.isFinite(baseAmount) || baseAmount <= 0) {
+                    return;
+                }
                 const factor = amount / baseAmount;
 
                 cal = (Number(food.calories) || 0) * factor;
@@ -7675,21 +7892,26 @@ function closeMealOverlayAndShowMealMain() {
         ? getMealTransitionMs(isSearch ? '--meal-search-disappear' : '--meal-detail-disappear')
         : 0;
 
+    const showCurrentMealMain = () => {
+        closeMealOverlay();
+        clearMealBottomNavOverlayMode();
+        setMealBaseTopBarVisible(true);
+        const expectedDate = state.selectedDate;
+        void renderMealPage().finally(() => {
+            if (state.currentPage !== 'meal' || state.mealView !== 'main') return;
+            refreshMountedMealMainFromLocalData(state.mealsData || {}, expectedDate);
+        });
+    };
+
     if (dur > 0 && visible) {
         visible.style.transition = `opacity ${dur}ms ease`;
         visible.style.pointerEvents = 'none';
         visible.style.opacity = '0';
         setTimeout(() => {
-            closeMealOverlay();
-            clearMealBottomNavOverlayMode();
-            setMealBaseTopBarVisible(true);
-            void renderMealPage();
+            showCurrentMealMain();
         }, dur);
     } else {
-        closeMealOverlay();
-        clearMealBottomNavOverlayMode();
-        setMealBaseTopBarVisible(true);
-        void renderMealPage();
+        showCurrentMealMain();
     }
 }
 
@@ -9222,6 +9444,7 @@ function renderMealBurnedSummaryStubPage() {
     let manualEditMode = false;
     let manualSaveInFlight = false;
     let manualDraft = null;
+    let manualSupersededImport = null;
     let healthWeekLoadToken = 0;
     let contentTransitionTimer = 0;
     let swipeAnimationTimer = 0;
@@ -9625,6 +9848,8 @@ function renderMealBurnedSummaryStubPage() {
         if (state.currentMode !== 'own' || manualSaveInFlight) return;
 
         if (!manualEditMode) {
+            healthRefreshGuard.cancelCurrent();
+            manualSupersededImport = supersedeAppleHealthSyncForManualEntry(dateStr);
             manualEditMode = true;
             syncBtn.disabled = true;
             manualDraft = buildManualHealthDraft(latestHealthDaily || {});
@@ -9652,13 +9877,20 @@ function renderMealBurnedSummaryStubPage() {
         }
 
         manualSaveInFlight = true;
+        healthRefreshGuard.cancelCurrent();
+        manualSupersededImport = supersedeAppleHealthSyncForManualEntry(saveDate)
+            || manualSupersededImport;
         syncManualEntryActionButton();
         try {
             const saved = await saveManualHealthDaily(
                 healthRef,
                 saveDate,
                 form.values,
-                latestHealthDaily || {}
+                latestHealthDaily || {},
+                {
+                    editedAt: Date.now(),
+                    supersededImport: manualSupersededImport
+                }
             );
             latestHealthDaily = rememberAppleHealthDaily(saveDate, {
                 ...(latestHealthDaily || {}),
@@ -9670,6 +9902,7 @@ function renderMealBurnedSummaryStubPage() {
             const savedDayButton = weekRow.querySelector(`.week-day-item[data-date="${saveDate}"]`);
             savedDayButton?.classList.add('has-food', 'has-data');
             manualEditMode = false;
+            manualSupersededImport = null;
             syncBtn.disabled = isOfflineModeActive();
             manualDraft = null;
             lastHealthCardSignature = '';
@@ -13383,6 +13616,7 @@ async function addFoodToMealFromDetails(food, grams, options = {}) {
     }, target.mealId, {
         target,
         delayMs: 260,
+        deferActionHistory: true,
         errorMessage: 'Не удалось сохранить продукт в приёме'
     });
 }
@@ -13938,12 +14172,17 @@ async function renderFoodDetails() {
     let canEditLibraryFood = false;
     let canDeleteLibraryFood = false;
     let canShowShareControls = false;
+    let mealSourceNutritionResolved = true;
 
     if (source === 'foods') {
         const fid = String(state.currentFoodId || '').trim();
-        const cached = foodsMapCache?.[fid];
+        const cached = getCurrentMealLibraryCachedFood(fid);
         const prefill = state.foodDetailsPrefill;
-        const matchingPrefill = prefill && String(prefill.id || '') === fid ? prefill : null;
+        const matchingPrefill = prefill
+            && String(prefill.id || '') === fid
+            && String(prefill._libraryContextKey || '') === getMealLibraryContextKey()
+            ? prefill
+            : null;
         if (cached) {
             food = { id: fid, ...cached, ...(matchingPrefill || {}) };
         } else {
@@ -14159,7 +14398,17 @@ async function renderFoodDetails() {
         const mealId = state.currentMealDetailsId;
         const itemIndex = state.currentMealItemIndex;
         const items = state.mealsData?.[mealId] || [];
-        const mealItem = items[itemIndex];
+        const capturedMealItem = (
+            state.currentMealFoodSnapshot?.mealId === mealId
+            && state.currentMealFoodSnapshot?.item
+        )
+            ? state.currentMealFoodSnapshot.item
+            : null;
+        const currentMealItemId = String(state.currentMealItemId || capturedMealItem?.id || '').trim();
+        const liveItemIndex = currentMealItemId
+            ? items.findIndex((item) => String(item?.id || '').trim() === currentMealItemId)
+            : itemIndex;
+        const mealItem = capturedMealItem || items[liveItemIndex];
         const foodsMap = await getFoodsMap();
 
         if (!mealItem) {
@@ -14168,19 +14417,26 @@ async function renderFoodDetails() {
             return;
         }
 
+        const libraryFood = getMealItemLibraryFoodFallback(mealItem, foodsMap) || {};
+        const completeMealSnapshot = getCompleteMealItemFoodSnapshot(mealItem);
+        const completeLibrarySnapshot = getCompleteMealItemFoodSnapshot(libraryFood);
+        mealSourceNutritionResolved = Boolean(completeMealSnapshot || completeLibrarySnapshot);
         food = {
-            name: mealItem.name || foodsMap[mealItem.foodId]?.name || 'Продукт',
-            description: mealItem.description || foodsMap[mealItem.foodId]?.description || '',
-            barcode: normalizeMealBarcode(mealItem.barcode || foodsMap[mealItem.foodId]?.barcode),
-            baseAmount: Number(mealItem.baseAmount || foodsMap[mealItem.foodId]?.baseAmount || 100),
-            baseUnit: mealItem.baseUnit || foodsMap[mealItem.foodId]?.baseUnit || 'г',
-            protein: Number(mealItem.protein || foodsMap[mealItem.foodId]?.protein || 0),
-            fat: Number(mealItem.fat || foodsMap[mealItem.foodId]?.fat || 0),
-            carbs: Number(mealItem.carbs || foodsMap[mealItem.foodId]?.carbs || 0),
-            calories: Number(mealItem.calories || foodsMap[mealItem.foodId]?.calories || 0)
+            name: mealItem.name || libraryFood.name || 'Продукт',
+            description: mealItem.description ?? libraryFood.description ?? '',
+            barcode: normalizeMealBarcode(mealItem.barcode ?? libraryFood.barcode),
+            baseAmount: Number(mealItem.baseAmount ?? libraryFood.baseAmount ?? 100),
+            baseUnit: mealItem.baseUnit || libraryFood.baseUnit || 'г',
+            protein: Number(mealItem.protein ?? libraryFood.protein ?? 0),
+            fat: Number(mealItem.fat ?? libraryFood.fat ?? 0),
+            carbs: Number(mealItem.carbs ?? libraryFood.carbs ?? 0),
+            calories: Number(mealItem.calories ?? libraryFood.calories ?? 0)
         };
 
-        currentAmount = Number(mealItem.grams || food.baseAmount || 100);
+        const storedAmount = Number(mealItem.grams);
+        currentAmount = Number.isFinite(storedAmount) && storedAmount > 0
+            ? storedAmount
+            : Number(food.baseAmount || 100);
         showEditButton = false;
         selectedMealId = mealId;
     }
@@ -14434,7 +14690,7 @@ async function renderFoodDetails() {
         try {
             if (isFoodsSource) {
                 const updatedFood = {
-                    ...(foodsMapCache?.[selectedFoodId] || food || {}),
+                    ...(getCurrentMealLibraryCachedFood(selectedFoodId) || food || {}),
                     id: selectedFoodId,
                     defaultAmount: isGlobalImportedFood
                         ? Number(food?.defaultAmount || food?.baseAmount || 100)
@@ -14465,7 +14721,7 @@ async function renderFoodDetails() {
                    });
                }
 
-               showToast('Продукт добавлен в прием');
+               showMealProductAddedToast(saved);
 
                if (state.mealSearchReturnTab) {
                    state.mealSearchTab = state.mealSearchReturnTab;
@@ -14526,7 +14782,7 @@ async function renderFoodDetails() {
                    foodId
                });
                if (!saved) return;
-               showToast('Продукт добавлен в прием');
+               showMealProductAddedToast(saved);
                if (state.mealSearchReturnTab) {
                    state.mealSearchTab = state.mealSearchReturnTab;
                }
@@ -14562,7 +14818,7 @@ async function renderFoodDetails() {
                    foodId
                });
                if (!saved) return;
-               showToast('Продукт добавлен в прием');
+               showMealProductAddedToast(saved);
                if (state.mealSearchReturnTab) {
                    state.mealSearchTab = state.mealSearchReturnTab;
                }
@@ -14581,22 +14837,42 @@ async function renderFoodDetails() {
 
            if (isMealSource) {
                const oldMealId = state.currentMealDetailsId;
+               let returnedToMealMain = false;
 
                const mealItemSaved = await updateOrMoveFoodInMeal(
                    oldMealId,
                    state.currentMealItemIndex,
                    newAmount,
-                   selectedMealId
+                   selectedMealId,
+                   {
+                       itemId: state.currentMealItemId,
+                       itemSnapshot: state.currentMealFoodSnapshot?.item || null,
+                       resolvedFood: mealSourceNutritionResolved ? food : {},
+                       onLocalApplied: () => {
+                           returnedToMealMain = true;
+                           closeMealOverlayAndShowMealMain();
+                       }
+                   }
                );
                if (!mealItemSaved) return;
 
                if (selectedMealId && selectedMealId !== oldMealId) {
-                   showToast('Продукт перенесён');
+                   showToast(
+                       mealItemSaved.awaitingSync
+                           ? 'Продукт перенесён. Ожидает синхронизации.'
+                           : 'Продукт перенесён'
+                   );
                } else {
-                   showToast('Продукт в приеме обновлен');
+                   showToast(
+                       mealItemSaved.awaitingSync
+                           ? 'Продукт обновлён. Ожидает синхронизации.'
+                           : 'Продукт в приеме обновлен'
+                   );
                }
 
-               closeMealOverlayAndShowMealMain();
+               state.currentMealItemId = null;
+               state.currentMealFoodSnapshot = null;
+               if (!returnedToMealMain) closeMealOverlayAndShowMealMain();
                return;
            }
        } catch (error) {
@@ -14886,7 +15162,9 @@ async function renderFoodDetails() {
                 const immediateId = getFoodGlobalCatalogId(food || {});
                 if (immediateId) return immediateId;
 
-                const cachedId = getFoodGlobalCatalogId(foodsMapCache?.[currentId] || {});
+                const cachedId = getFoodGlobalCatalogId(
+                    getCurrentMealLibraryCachedFood(currentId) || {}
+                );
                 if (cachedId) return cachedId;
 
                 const libCol = getMealLibraryFoodsCollection();
@@ -16410,28 +16688,15 @@ function buildMealRows(items, foodsMap) {
     let mealK = 0;
 
     items.forEach(item => {
-        const snapshotFood = {
-            name: item.name,
-            baseAmount: Number(item.baseAmount),
-            baseUnit: item.baseUnit,
-            protein: Number(item.protein),
-            fat: Number(item.fat),
-            carbs: Number(item.carbs),
-            calories: Number(item.calories)
-        };
-
-        const fallbackFood = foodsMap[item.foodId];
-
-        const food = (
-            snapshotFood.name &&
-            Number.isFinite(snapshotFood.baseAmount) &&
-            snapshotFood.baseUnit
-        ) ? snapshotFood : fallbackFood;
+        const food = getMealItemFoodForCalculation(item, foodsMap);
 
         if (!food) return;
 
-        const grams = Number(item.grams || 0);
-        const baseAmount = Number(food.baseAmount || 100) || 100;
+        const grams = Number(item.grams);
+        const baseAmount = Number(food.baseAmount);
+        if (!Number.isFinite(grams) || grams < 0 || !Number.isFinite(baseAmount) || baseAmount <= 0) {
+            return;
+        }
         const factor = grams / baseAmount;
 
         const p = (Number(food.protein) || 0) * factor;
@@ -16933,7 +17198,7 @@ async function updateFoodInMeal(mealId, itemIndex, newAmount) {
     }
 }
 
-async function updateOrMoveFoodInMeal(fromMealId, itemIndex, newAmount, toMealId) {
+async function updateOrMoveFoodInMeal(fromMealId, itemIndex, newAmount, toMealId, options = {}) {
     const cycleRef = getCycleDocRef();
     if (!cycleRef || !state.selectedDate) return;
     const dateStr = state.selectedDate;
@@ -16941,35 +17206,80 @@ async function updateOrMoveFoodInMeal(fromMealId, itemIndex, newAmount, toMealId
     const previousMealsData = normalizeMealsDataForMealUi(state.mealsData || {});
     const nextMealsData = normalizeMealsDataForMealUi(previousMealsData);
     const fromItems = cloneMealItemsArray(nextMealsData[fromMealId]);
-    const item = fromItems[itemIndex];
-    if (!item) return;
+    const resolvedItemIndex = findMealItemIndex(fromItems, {
+        itemId: options.itemId,
+        fallbackIndex: itemIndex,
+        snapshot: options.itemSnapshot
+    });
+    const item = fromItems[resolvedItemIndex];
+    if (!item) {
+        showToast('Продукт изменился или был удалён. Откройте его заново.');
+        return null;
+    }
 
-    const updatedItem = {
-        ...item,
-        grams: Number(newAmount || 0)
-    };
+    const updatedItem = buildCanonicalMealFoodItem(
+        item,
+        options.resolvedFood || {},
+        newAmount,
+        {
+            foodId: item.foodId || state.currentFoodId,
+            libraryOwnerUid: getCurrentAuthUid(),
+            libraryContextKey: getMealLibraryContextKey()
+        }
+    );
+    if (!updatedItem) {
+        showToast('Не удалось проверить вес и БЖУ продукта. Откройте продукт онлайн и повторите.');
+        return null;
+    }
 
     if (!toMealId || toMealId === fromMealId) {
-        fromItems[itemIndex] = updatedItem;
+        fromItems[resolvedItemIndex] = updatedItem;
         nextMealsData[fromMealId] = fromItems;
-        const appliedMealsData = applySelectedDateMealsData(nextMealsData, dateStr);
-        refreshMountedMealMainFromLocalData(appliedMealsData, dateStr);
+        let savePromise;
         try {
-            await queueMealsDataSave(cycleRef, dateStr, nextMealsData, {
+            savePromise = queueMealsDataSave(cycleRef, dateStr, nextMealsData, {
                 delayMs: 320,
                 propagateError: true,
                 errorMessage: 'Не удалось сохранить изменения в приёме'
             });
-            return true;
+        } catch (_) {
+            return null;
+        }
+
+        const appliedMealsData = applySelectedDateMealsData(nextMealsData, dateStr);
+        refreshMountedMealMainFromLocalData(appliedMealsData, dateStr);
+        options.onLocalApplied?.({ mealsData: appliedMealsData, item: updatedItem });
+        try {
+            const saveResult = await savePromise;
+            const storedLocally = saveResult?.persisted === true;
+            return {
+                accepted: true,
+                item: updatedItem,
+                mealsData: appliedMealsData,
+                storedLocally,
+                committed: saveResult?.committed === true,
+                awaitingSync: storedLocally && (
+                    isOfflineModeActive()
+                    || !isSessionWriteSyncAllowed(getCurrentAuthUid())
+                )
+            };
         } catch (_) {
             rollbackSelectedMealSnapshot(dateStr, nextMealsData, previousMealsData);
-            return false;
+            return null;
         }
     }
 
+    if (!/^meal\d+$/.test(String(toMealId || ''))) {
+        showToast('Не удалось определить приём для переноса');
+        return null;
+    }
     const toItems = cloneMealItemsArray(nextMealsData[toMealId]);
+    if (toItems.some((candidate) => String(candidate?.id || '') === String(updatedItem.id))) {
+        showToast('Этот продукт уже находится в выбранном приёме');
+        return null;
+    }
 
-    fromItems.splice(itemIndex, 1);
+    fromItems.splice(resolvedItemIndex, 1);
     toItems.push(updatedItem);
 
     if (fromItems.length > 0) {
@@ -16979,18 +17289,39 @@ async function updateOrMoveFoodInMeal(fromMealId, itemIndex, newAmount, toMealId
     }
     nextMealsData[toMealId] = toItems;
 
-    const appliedMealsData = applySelectedDateMealsData(nextMealsData, dateStr);
-    refreshMountedMealMainFromLocalData(appliedMealsData, dateStr);
+    let savePromise;
     try {
-        await queueMealsDataSave(cycleRef, dateStr, nextMealsData, {
+        savePromise = queueMealsDataSave(cycleRef, dateStr, nextMealsData, {
             delayMs: 320,
             propagateError: true,
             errorMessage: 'Не удалось сохранить изменения в приёме'
         });
-        return true;
+    } catch (_) {
+        return null;
+    }
+
+    mealOpenState[getMealOpenKey(dateStr, toMealId)] = true;
+    localStorage.setItem('mealOpenState', JSON.stringify(mealOpenState));
+    const appliedMealsData = applySelectedDateMealsData(nextMealsData, dateStr);
+    refreshMountedMealMainFromLocalData(appliedMealsData, dateStr);
+    options.onLocalApplied?.({ mealsData: appliedMealsData, item: updatedItem });
+    try {
+        const saveResult = await savePromise;
+        const storedLocally = saveResult?.persisted === true;
+        return {
+            accepted: true,
+            item: updatedItem,
+            mealsData: appliedMealsData,
+            storedLocally,
+            committed: saveResult?.committed === true,
+            awaitingSync: storedLocally && (
+                isOfflineModeActive()
+                || !isSessionWriteSyncAllowed(getCurrentAuthUid())
+            )
+        };
     } catch (_) {
         rollbackSelectedMealSnapshot(dateStr, nextMealsData, previousMealsData);
-        return false;
+        return null;
     }
 }
 
@@ -17307,9 +17638,6 @@ function renderMealSearch() {
     historyPreviewCache = null;
     historyPreviewCacheKey = null;
 
-    // Backfill search fields once per library so word-token search works for old products/recipes.
-    void ensureMealSearchIndexFieldsOnce();
-
     // Поиск по вкладкам: каждую вкладку очищаем при уходе с неё.
     if (!state.mealSearchQueryByTab || typeof state.mealSearchQueryByTab !== 'object') {
         state.mealSearchQueryByTab = { all: '', products: '', recipes: '', base: '' };
@@ -17351,6 +17679,72 @@ function renderMealSearch() {
 
     const screen = createElement('div', 'meal-search-screen meal-search-screen--fill');
     const body = createElement('div', 'meal-search-body');
+    let searchDisposed = false;
+    let mealSearchCarouselRaf = 0;
+    let mealSearchCarouselScrollEndTimer = 0;
+    let mealSearchPostTabReloadTimer = 0;
+    let mealSearchPreloadTimer = 0;
+    let mealSearchPreloadGeneration = 0;
+    let historyLoadGeneration = 0;
+    let historyLoaded = false;
+    let historyLoadPromise = null;
+    let windowResizeHandler = null;
+    const searchAnimationFrames = new Set();
+    const searchDebouncers = new Set();
+    const activeSearchControllers = new Set();
+
+    function requestMealSearchFrame(callback) {
+        if (searchDisposed) return 0;
+        const frameId = requestAnimationFrame(() => {
+            searchAnimationFrames.delete(frameId);
+            if (!searchDisposed) callback();
+        });
+        searchAnimationFrames.add(frameId);
+        return frameId;
+    }
+
+    function abortMealSearchReadRequests() {
+        activeSearchControllers.forEach((controller) => {
+            try { controller.abort(); } catch (_) {}
+        });
+        activeSearchControllers.clear();
+    }
+
+    function disposeMealSearch() {
+        if (searchDisposed) return;
+        searchDisposed = true;
+        loadRequestId += 1;
+        mealSearchPreloadGeneration += 1;
+        historyLoadGeneration += 1;
+        productsPager.generation += 1;
+        recipesPager.generation += 1;
+        abortMealSearchReadRequests();
+        searchDebouncers.forEach((debounced) => debounced.cancel?.());
+        searchDebouncers.clear();
+        if (mealSearchCarouselScrollEndTimer) {
+            clearTimeout(mealSearchCarouselScrollEndTimer);
+            mealSearchCarouselScrollEndTimer = 0;
+        }
+        if (mealSearchPostTabReloadTimer) {
+            clearTimeout(mealSearchPostTabReloadTimer);
+            mealSearchPostTabReloadTimer = 0;
+        }
+        if (mealSearchPreloadTimer) {
+            clearTimeout(mealSearchPreloadTimer);
+            mealSearchPreloadTimer = 0;
+        }
+        searchAnimationFrames.forEach((frameId) => cancelAnimationFrame(frameId));
+        searchAnimationFrames.clear();
+        mealSearchCarouselRaf = 0;
+        if (windowResizeHandler) {
+            window.removeEventListener('resize', windowResizeHandler);
+            windowResizeHandler = null;
+        }
+        screen.querySelectorAll('.meal-search-add-btn').forEach(clearMealSearchAddButtonTimers);
+        if (mealSearchReloadCurrent === loadAndRender) {
+            mealSearchReloadCurrent = null;
+        }
+    }
 
     function refreshMealSearchScreenMode() {
         const tab = state.mealSearchTab || 'all';
@@ -17366,6 +17760,7 @@ function renderMealSearch() {
         resetMealSearchStateOnExit();
         state.mealSearchTab = 'all';
         state.mealSearchScrollByTab = { all: 0, products: 0, recipes: 0, base: 0 };
+        disposeMealSearch();
         closeMealOverlayAndShowMealMain();
     };
 
@@ -17876,7 +18271,8 @@ function renderMealSearch() {
         loading: false,
         loadPromise: null,
         generation: 0,
-        exhausted: false
+        exhausted: false,
+        renderedSignature: ''
     };
     const recipesPager = {
         pageIndex: 0,
@@ -17886,7 +18282,8 @@ function renderMealSearch() {
         loading: false,
         loadPromise: null,
         generation: 0,
-        exhausted: false
+        exhausted: false,
+        renderedSignature: ''
     };
 
     function getPagerForTab(tabKey) {
@@ -17903,6 +18300,7 @@ function renderMealSearch() {
         pager.loading = false;
         pager.loadPromise = null;
         pager.exhausted = false;
+        pager.renderedSignature = '';
     }
 
     function getLocalPagerUiState(pager) {
@@ -17920,8 +18318,8 @@ function renderMealSearch() {
         };
     }
 
-    function renderPagedControls(listEl, pager, requestId) {
-        if (requestId !== loadRequestId) return;
+    function renderPagedControls(listEl, pager) {
+        if (searchDisposed) return;
         const existing = listEl.querySelector('.meal-search-pager');
         if (existing) existing.remove();
 
@@ -17950,7 +18348,7 @@ function renderMealSearch() {
         prevBtn.onclick = async () => {
             if (pager.loading) return;
             pager.pageIndex = Math.max(0, pager.pageIndex - 1);
-            renderProductsOrRecipesPage(listEl, pager, requestId);
+            renderProductsOrRecipesPage(listEl, pager);
         };
 
         nextBtn.onclick = async () => {
@@ -17959,20 +18357,20 @@ function renderMealSearch() {
 
             if (pager.pages[nextPageIndex]) {
                 pager.pageIndex = nextPageIndex;
-                renderProductsOrRecipesPage(listEl, pager, requestId);
+                renderProductsOrRecipesPage(listEl, pager);
                 return;
             }
 
             if (!hasLoadedNextPage) {
-                await ensureNextPageLoaded(pager, requestId);
+                await ensureNextPageLoaded(pager);
             }
 
-            if (requestId !== loadRequestId) return;
+            if (searchDisposed) return;
             if (pager.pages[nextPageIndex]) {
                 pager.pageIndex = nextPageIndex;
             }
 
-            renderProductsOrRecipesPage(listEl, pager, requestId);
+            renderProductsOrRecipesPage(listEl, pager);
         };
 
         const labelText = knownTotalPages
@@ -17983,18 +18381,32 @@ function renderMealSearch() {
         listEl.append(wrap);
     }
 
-    function renderProductsOrRecipesPage(listEl, pager, requestId) {
-        if (requestId !== loadRequestId) return;
+    function renderProductsOrRecipesPage(listEl, pager, { force = false } = {}) {
+        if (searchDisposed) return;
         const page = pager.pages[pager.pageIndex];
         if (!page) return;
 
+        const renderSignature = [
+            pager.generation,
+            pager.pageIndex,
+            pager.pages.length,
+            page.type,
+            page.items.length,
+            page.firstDoc?.id || '',
+            page.lastDoc?.id || ''
+        ].join('|');
+        if (!force && pager.renderedSignature === renderSignature && listEl.childElementCount > 0) {
+            return;
+        }
+
         listEl.innerHTML = '';
         if (page.type === 'foods') {
-            renderFoodListAppend(listEl, page.items, loadAndRender);
+            renderFoodListAppend(listEl, page.items, refreshMealSearchHistoryAfterAdd);
         } else if (page.type === 'recipes') {
-            renderRecipeListAppend(listEl, page.items, loadAndRender);
+            renderRecipeListAppend(listEl, page.items, refreshMealSearchHistoryAfterAdd);
         }
-        renderPagedControls(listEl, pager, requestId);
+        renderPagedControls(listEl, pager);
+        pager.renderedSignature = renderSignature;
     }
 
     function getFoodsSortQuery(sortId, foodsCol, afterDoc = null) {
@@ -18049,8 +18461,8 @@ function renderMealSearch() {
         return query(...constraints);
     }
 
-    async function ensureNextPageLoaded(pager, requestId) {
-        if (requestId !== loadRequestId) return;
+    async function ensureNextPageLoaded(pager) {
+        if (searchDisposed) return;
         if (pager.loadPromise) {
             await pager.loadPromise;
             return;
@@ -18250,7 +18662,7 @@ function renderMealSearch() {
 
         inp.addEventListener('focus', syncUi);
         inp.addEventListener('blur', () => {
-            requestAnimationFrame(syncUi);
+            requestMealSearchFrame(syncUi);
         });
         inp.addEventListener('input', syncUi);
 
@@ -18399,8 +18811,6 @@ function renderMealSearch() {
 
     let lastTabsTranslate = NaN;
     let tabsMetrics = null;
-    let mealSearchCarouselRaf = 0;
-
     function applyTabsTranslate(x) {
         // Tabs are now static (no horizontal translate).
         // Keep function for backwards compatibility with the old carousel logic.
@@ -18408,8 +18818,8 @@ function renderMealSearch() {
     }
 
     function scheduleMealSearchCarouselFrame() {
-        if (mealSearchCarouselRaf) return;
-        mealSearchCarouselRaf = requestAnimationFrame(() => {
+        if (mealSearchCarouselRaf || searchDisposed) return;
+        mealSearchCarouselRaf = requestMealSearchFrame(() => {
             mealSearchCarouselRaf = 0;
             applyMealSearchTabPreviewFromCarouselScroll();
         });
@@ -18580,9 +18990,8 @@ function renderMealSearch() {
         syncMealSearchTopbarActionForTab(tab);
     }
 
-    let mealSearchCarouselScrollEndTimer = 0;
-
     function scheduleMealSearchCarouselScrollEndFallback() {
+        if (searchDisposed) return;
         if (mealSearchCarouselScrollEndTimer) {
             clearTimeout(mealSearchCarouselScrollEndTimer);
         }
@@ -18729,7 +19138,7 @@ function renderMealSearch() {
 
     function syncCarouselToState() {
         const idx = Math.max(0, mealSearchTabsOrder.indexOf(state.mealSearchTab || 'all'));
-        requestAnimationFrame(() => {
+        requestMealSearchFrame(() => {
             const w = carousel.clientWidth;
             if (w <= 0) return;
             const target = idx * w;
@@ -18774,7 +19183,7 @@ function renderMealSearch() {
             carousel.style.scrollSnapType = prevSnap || '';
         }
 
-        requestAnimationFrame(() => {
+        requestMealSearchFrame(() => {
             const newScrollHost = getSearchScrollHostByTab(tab);
             if (newScrollHost) {
                 newScrollHost.scrollTop = 0;
@@ -18807,15 +19216,13 @@ function renderMealSearch() {
         );
     }
 
-    window.addEventListener(
-        'resize',
-        () => {
-            tabsMetrics = null;
-            lastTabsTranslate = NaN;
-            syncCarouselToState();
-        },
-        { passive: true }
-    );
+    windowResizeHandler = () => {
+        if (searchDisposed) return;
+        tabsMetrics = null;
+        lastTabsTranslate = NaN;
+        syncCarouselToState();
+    };
+    window.addEventListener('resize', windowResizeHandler, { passive: true });
 
     /** Позиция карусели — источник правды для вкладки до debounce input (иначе поиск «базы» не стартует). */
     function syncMealSearchTabFromCarouselScroll() {
@@ -18855,122 +19262,237 @@ function renderMealSearch() {
         }
     }
 
-    async function loadAndRender() {
-        if (state._mealSearchRestoreSkipCarouselSyncOnce) {
-            state._mealSearchRestoreSkipCarouselSyncOnce = false;
-            syncCarouselToState(); // выставить карусель на нужную вкладку до любого чтения
-        } else {
-            syncMealSearchTabFromCarouselScroll();
+    function ensureMealSearchLoadingIfEmpty(list, text) {
+        if (!list) return;
+        const hasAnyContent = list.childNodes.length > 0 && String(list.textContent || '').trim().length > 0;
+        if (hasAnyContent) return;
+        list.replaceChildren(
+            createElement('div', 'meal-search-empty meal-search-empty--loading', text)
+        );
+    }
+
+    async function loadMealSearchHistory({ force = false } = {}) {
+        if (searchDisposed || (historyLoaded && !force)) return;
+        if (historyLoadPromise && !force) {
+            await historyLoadPromise;
+            return;
         }
-        const requestId = ++loadRequestId;
-        const historyScrollTopBeforeLoad = getHistoryScrollTopForRender();
-        const qProducts = String(state.mealSearchQueryByTab?.products || '').toLowerCase().trim();
-        const qRecipes = String(state.mealSearchQueryByTab?.recipes || '').toLowerCase().trim();
-        const qBase = String(state.mealSearchQueryByTab?.base || '').toLowerCase().trim();
-        const hasProductsTokenSearch = getMealSearchPrimaryToken(qProducts).length >= 2;
-        const hasRecipesTokenSearch = getMealSearchPrimaryToken(qRecipes).length >= 2;
 
-        renderActionsForTab(state.mealSearchTab);
-
-        // SWR (stale‑while‑revalidate): если уже есть список — не очищаем его, пока не придут новые данные.
-        // Лоадер показываем только при первом открытии / когда список реально пуст.
-        const ensureLoadingIfEmpty = (el, text) => {
-            if (!el) return;
-            const hasAnyContent = (el.childNodes && el.childNodes.length > 0) && String(el.textContent || '').trim().length > 0;
-            if (!hasAnyContent) {
-                el.replaceChildren(
-                    createElement('div', 'meal-search-empty meal-search-empty--loading', text)
-                );
-            }
-        };
-        ensureLoadingIfEmpty(listAll, 'Загрузка истории…');
-        ensureLoadingIfEmpty(listProducts, 'Загрузка продуктов…');
-        ensureLoadingIfEmpty(listRecipes, 'Загрузка рецептов…');
-        ensureLoadingIfEmpty(listBase, 'Загрузка…');
-
-        // Продукты / рецепты: постранично по сортировке + поиск по searchTokens любого слова.
-        const sortProducts = state.mealSearchSortByTab?.products || 'new';
-        const sortRecipes = state.mealSearchSortByTab?.recipes || 'new';
-
-        const historyTask = getHistoryPreview('recentlyUsed', 20, {
+        ensureMealSearchLoadingIfEmpty(listAll, 'Загрузка истории…');
+        const generation = ++historyLoadGeneration;
+        const preservedScrollTop = getHistoryScrollTopForRender();
+        const loadPromise = getHistoryPreview('recentlyUsed', 20, {
             onLiveRefresh: (freshPreview) => {
-                if (requestId !== loadRequestId || !listAll?.isConnected) return;
+                if (
+                    searchDisposed
+                    || generation !== historyLoadGeneration
+                    || !listAll?.isConnected
+                ) return;
                 renderHistoryPreviewPreservingScroll(freshPreview);
             }
-        }).then((historyPreview) => {
-            if (requestId !== loadRequestId) return;
-            renderHistoryPreviewPreservingScroll(historyPreview, historyScrollTopBeforeLoad);
         });
+        historyLoadPromise = loadPromise;
 
-        const productsTask = (async () => {
-            if (productsPager.sortId !== sortProducts || productsPager.query !== qProducts) {
-                productsPager.type = 'foods';
-                resetPager(productsPager, { sortId: sortProducts, query: qProducts });
+        try {
+            const historyPreview = await loadPromise;
+            if (searchDisposed || generation !== historyLoadGeneration) return;
+            renderHistoryPreviewPreservingScroll(historyPreview, preservedScrollTop);
+            historyLoaded = true;
+        } finally {
+            if (historyLoadPromise === loadPromise) {
+                historyLoadPromise = null;
             }
-            if (!productsPager.pages.length && !productsPager.exhausted) {
-                await ensureNextPageLoaded(productsPager, requestId);
-            }
-            if (requestId !== loadRequestId) return;
-            renderProductsOrRecipesPage(listProducts, productsPager, requestId);
-            listProducts.scrollTop = state.mealSearchScrollByTab.products || 0;
-        })();
+        }
+    }
 
-        const recipesTask = (async () => {
-            if (recipesPager.sortId !== sortRecipes || recipesPager.query !== qRecipes) {
-                recipesPager.type = 'recipes';
-                resetPager(recipesPager, { sortId: sortRecipes, query: qRecipes });
-            }
-            if (!recipesPager.pages.length && !recipesPager.exhausted) {
-                await ensureNextPageLoaded(recipesPager, requestId);
-            }
-            if (requestId !== loadRequestId) return;
-            renderProductsOrRecipesPage(listRecipes, recipesPager, requestId);
-            listRecipes.scrollTop = state.mealSearchScrollByTab.recipes || 0;
-        })();
+    async function loadMealSearchProducts({ force = false } = {}) {
+        if (searchDisposed) return;
+        ensureMealSearchLoadingIfEmpty(listProducts, 'Загрузка продуктов…');
+        const queryText = String(state.mealSearchQueryByTab?.products || '').toLowerCase().trim();
+        const sortId = state.mealSearchSortByTab?.products || 'new';
 
-        await Promise.all([historyTask, productsTask, recipesTask]);
-        if (requestId !== loadRequestId) return;
+        if (force || productsPager.sortId !== sortId || productsPager.query !== queryText) {
+            productsPager.type = 'foods';
+            resetPager(productsPager, { sortId, query: queryText });
+        }
+        if (!productsPager.pages.length && !productsPager.exhausted) {
+            await ensureNextPageLoaded(productsPager);
+        }
+        if (searchDisposed) return;
+        renderProductsOrRecipesPage(listProducts, productsPager);
+        listProducts.scrollTop = state.mealSearchScrollByTab.products || 0;
+    }
 
-        listAll.scrollTop = state.mealSearchScrollByTab.all || 0;
+    async function loadMealSearchRecipes({ force = false } = {}) {
+        if (searchDisposed) return;
+        ensureMealSearchLoadingIfEmpty(listRecipes, 'Загрузка рецептов…');
+        const queryText = String(state.mealSearchQueryByTab?.recipes || '').toLowerCase().trim();
+        const sortId = state.mealSearchSortByTab?.recipes || 'new';
+
+        if (force || recipesPager.sortId !== sortId || recipesPager.query !== queryText) {
+            recipesPager.type = 'recipes';
+            resetPager(recipesPager, { sortId, query: queryText });
+        }
+        if (!recipesPager.pages.length && !recipesPager.exhausted) {
+            await ensureNextPageLoaded(recipesPager);
+        }
+        if (searchDisposed) return;
+        renderProductsOrRecipesPage(listRecipes, recipesPager);
+        listRecipes.scrollTop = state.mealSearchScrollByTab.recipes || 0;
+    }
+
+    async function loadMealSearchBase(requestId) {
+        if (searchDisposed || requestId !== loadRequestId) return;
+        const queryText = String(state.mealSearchQueryByTab?.base || '').toLowerCase().trim();
         listBase.scrollTop = state.mealSearchScrollByTab.base || 0;
 
-        // Вкладка "база": FatSecret (англ.) или общий каталог Firestore «база пользователей».
+        // FatSecret and the shared user catalog remain strictly on-demand: without
+        // a query there is no useful neighboring content to preload for the carousel.
         if (state.mealSearchBaseMode === 'user') {
             basePager.totalResults = null;
-            if (!qBase || qBase.length < 2) {
+            if (!queryText || queryText.length < 2) {
                 basePager.query = '';
                 basePager.page = 0;
                 basePager.exhausted = false;
                 basePager.userCatalogLastDoc = null;
                 listBase.innerHTML = `<div class="meal-search-empty">Начните вводить (минимум 2 символа)</div>`;
-            } else if (state.mealSearchTab === 'base') {
-                await loadAndRenderBaseTabUserCatalog(qBase, requestId, { append: false });
-            } else {
-                basePager.query = '';
-                listBase.innerHTML = `<div class="meal-search-empty">Откройте вкладку «база», чтобы выполнить поиск</div>`;
+                return;
             }
-        } else if (!qBase || qBase.length < 2) {
+            await loadAndRenderBaseTabUserCatalog(queryText, requestId, { append: false });
+            return;
+        }
+
+        if (!queryText || queryText.length < 2) {
             basePager.query = '';
             basePager.page = 0;
             basePager.totalResults = null;
             basePager.exhausted = false;
             listBase.innerHTML = `<div class="meal-search-empty">Начните вводить (минимум 2 символа)</div>`;
-        } else if (state.mealSearchTab === 'base') {
-            await loadAndRenderBaseTab(qBase, requestId, { append: false });
-        } else {
-            // Avoid spending FatSecret quota while user isn't actually on the "база" tab.
-            listBase.innerHTML = `<div class="meal-search-empty">Откройте вкладку «база», чтобы выполнить поиск</div>`;
+            return;
         }
-
-        syncCarouselToState();
-
-        scheduleMealSearchCarouselFrame();
-
-        syncMealSearchInputsFromState();
+        await loadAndRenderBaseTab(queryText, requestId, { append: false });
     }
 
-    let mealSearchPostTabReloadTimer = 0;
+    async function loadMealSearchTab(tabKey, requestId, { force = false } = {}) {
+        if (searchDisposed) return;
+        if (tabKey === 'all') {
+            await loadMealSearchHistory({ force });
+            return;
+        }
+        if (tabKey === 'products') {
+            await loadMealSearchProducts({ force });
+            return;
+        }
+        if (tabKey === 'recipes') {
+            await loadMealSearchRecipes({ force });
+            return;
+        }
+        if (tabKey === 'base') {
+            await loadMealSearchBase(requestId);
+        }
+    }
+
+    function cancelMealSearchBackgroundPreload() {
+        mealSearchPreloadGeneration += 1;
+        if (mealSearchPreloadTimer) {
+            clearTimeout(mealSearchPreloadTimer);
+            mealSearchPreloadTimer = 0;
+        }
+    }
+
+    function scheduleMealSearchBackgroundPreload(activeTab, requestId, forceTabs = new Set()) {
+        cancelMealSearchBackgroundPreload();
+        const generation = mealSearchPreloadGeneration;
+        const activeIndex = mealSearchTabsOrder.indexOf(activeTab);
+        const preloadableTabs = ['all', 'products', 'recipes'].filter(tab => tab !== activeTab);
+        const adjacentTabs = preloadableTabs.filter(tab => {
+            const index = mealSearchTabsOrder.indexOf(tab);
+            return activeIndex >= 0 && Math.abs(index - activeIndex) === 1;
+        });
+        const remainingTabs = preloadableTabs.filter(tab => !adjacentTabs.includes(tab));
+        const byPriority = (left, right) => Number(forceTabs.has(right)) - Number(forceTabs.has(left));
+        adjacentTabs.sort(byPriority);
+        remainingTabs.sort(byPriority);
+
+        const isCurrentPlan = () => (
+            !searchDisposed
+            && generation === mealSearchPreloadGeneration
+            && requestId === loadRequestId
+        );
+        const loadQuietly = async (tab) => {
+            try {
+                await loadMealSearchTab(tab, requestId, { force: forceTabs.has(tab) });
+            } catch (error) {
+                if (isCurrentPlan()) {
+                    console.warn('[meal-search] background tab preload skipped:', tab, error?.code || error);
+                }
+            }
+        };
+        const loadRemaining = async (index = 0) => {
+            if (!isCurrentPlan() || index >= remainingTabs.length) return;
+            await loadQuietly(remainingTabs[index]);
+            if (!isCurrentPlan()) return;
+            mealSearchPreloadTimer = setTimeout(() => {
+                mealSearchPreloadTimer = 0;
+                void loadRemaining(index + 1);
+            }, 80);
+        };
+
+        requestMealSearchFrame(() => {
+            if (!isCurrentPlan()) return;
+            void Promise.allSettled(adjacentTabs.map(loadQuietly)).then(() => {
+                if (!isCurrentPlan()) return;
+                mealSearchPreloadTimer = setTimeout(() => {
+                    mealSearchPreloadTimer = 0;
+                    void loadRemaining();
+                }, adjacentTabs.length ? 80 : 0);
+            });
+        });
+    }
+
+    function refreshMealSearchHistoryAfterAdd() {
+        if (searchDisposed) return Promise.resolve();
+        return loadAndRender({ forceTabs: ['all'] });
+    }
+
+    async function loadAndRender(options = {}) {
+        if (searchDisposed) return;
+        abortMealSearchReadRequests();
+        if (state._mealSearchRestoreSkipCarouselSyncOnce) {
+            state._mealSearchRestoreSkipCarouselSyncOnce = false;
+            syncCarouselToState();
+        } else {
+            syncMealSearchTabFromCarouselScroll();
+        }
+
+        const requestId = ++loadRequestId;
+        const activeTab = state.mealSearchTab || 'all';
+        const forceTabs = new Set(Array.isArray(options.forceTabs) ? options.forceTabs : []);
+        renderActionsForTab(activeTab);
+
+        // Keep lightweight placeholders in every carousel panel so even an immediate
+        // swipe never reveals an empty page. Real neighboring content is loaded below.
+        ensureMealSearchLoadingIfEmpty(listAll, 'Загрузка истории…');
+        ensureMealSearchLoadingIfEmpty(listProducts, 'Загрузка продуктов…');
+        ensureMealSearchLoadingIfEmpty(listRecipes, 'Загрузка рецептов…');
+        if (!listBase.childNodes.length) {
+            listBase.innerHTML = `<div class="meal-search-empty">Начните вводить (минимум 2 символа)</div>`;
+        }
+
+        const activeTask = loadMealSearchTab(activeTab, requestId, {
+            force: forceTabs.has(activeTab)
+        });
+        scheduleMealSearchBackgroundPreload(activeTab, requestId, forceTabs);
+
+        syncCarouselToState();
+        scheduleMealSearchCarouselFrame();
+        syncMealSearchInputsFromState();
+
+        await activeTask;
+    }
+
     function scheduleMealSearchReloadAfterCarouselSettle() {
+        if (searchDisposed) return;
         if (mealSearchPostTabReloadTimer) {
             clearTimeout(mealSearchPostTabReloadTimer);
         }
@@ -18980,26 +19502,35 @@ function renderMealSearch() {
         }, 60);
     }
 
-    inputProducts.addEventListener('input', debounce(() => {
+    const productsInputDebounced = debounce(() => {
+        if (searchDisposed) return;
         if (state.mealSearchQueryByTab && typeof state.mealSearchQueryByTab === 'object') {
             state.mealSearchQueryByTab.products = inputProducts.value || '';
         }
         loadAndRender();
-    }, 250));
+    }, 250);
+    searchDebouncers.add(productsInputDebounced);
+    inputProducts.addEventListener('input', productsInputDebounced);
 
-    inputRecipes.addEventListener('input', debounce(() => {
+    const recipesInputDebounced = debounce(() => {
+        if (searchDisposed) return;
         if (state.mealSearchQueryByTab && typeof state.mealSearchQueryByTab === 'object') {
             state.mealSearchQueryByTab.recipes = inputRecipes.value || '';
         }
         loadAndRender();
-    }, 250));
+    }, 250);
+    searchDebouncers.add(recipesInputDebounced);
+    inputRecipes.addEventListener('input', recipesInputDebounced);
 
-    inputBase.addEventListener('input', debounce(() => {
+    const baseInputDebounced = debounce(() => {
+        if (searchDisposed) return;
         if (state.mealSearchQueryByTab && typeof state.mealSearchQueryByTab === 'object') {
             state.mealSearchQueryByTab.base = inputBase.value || '';
         }
         loadAndRender();
-    }, 250));
+    }, 250);
+    searchDebouncers.add(baseInputDebounced);
+    inputBase.addEventListener('input', baseInputDebounced);
 
     function getActiveMealSearchInput() {
         const active = document.activeElement;
@@ -19064,6 +19595,7 @@ function renderMealSearch() {
     }
 
     async function loadAndRenderBaseTabUserCatalog(searchText, requestId, opts = {}) {
+        if (searchDisposed || requestId !== loadRequestId) return;
         const append = Boolean(opts.append);
         const prefix = normalizeSearchText(searchText);
         const primaryToken = getMealSearchPrimaryToken(prefix);
@@ -19127,8 +19659,8 @@ function renderMealSearch() {
         try {
             snap = await getDocs(qy);
         } catch (e) {
-            console.warn('globalFoodCatalog search failed', e);
             if (requestId !== loadRequestId) return;
+            console.warn('globalFoodCatalog search failed', e);
             if (!append) {
                 listBase.innerHTML = `<div class="meal-search-empty">Не удалось выполнить поиск. Если Firestore просит индекс — создайте его по ссылке из консоли.</div>`;
             } else {
@@ -19219,7 +19751,7 @@ function renderMealSearch() {
                 e.stopPropagation();
                 const target = captureMealWriteTarget();
                 try {
-                    addBtn.disabled = true;
+                    setMealSearchAddButtonPending(addBtn);
                     if (isOfflineModeActive()) {
                         showToast(GLOBAL_CATALOG_ONLINE_ONLY_MESSAGE);
                         return;
@@ -19234,12 +19766,17 @@ function renderMealSearch() {
                     if (!foodId) return;
                     const saved = await addFoodToMeal({ id: foodId, ...pseudoFood }, { target });
                     if (!saved) return;
-                    showToast('Продукт добавлен в прием');
-                    await showMealSearchAddButtonConfirm(addBtn);
+                    showMealProductAddedToast(saved);
+                    await showMealSearchAddButtonConfirm(addBtn, {
+                        awaitingSync: saved.awaitingSync === true
+                    });
                 } catch (err) {
                     console.error(err);
                     showToast('Не удалось добавить продукт');
                 } finally {
+                    if (addBtn.classList.contains('meal-search-add-btn--pending')) {
+                        setMealSearchAddButtonIdle(addBtn, { animateRestore: true });
+                    }
                     addBtn.disabled = false;
                 }
             };
@@ -19274,6 +19811,7 @@ function renderMealSearch() {
     }
 
     async function loadAndRenderBaseTab(query, requestId, opts = {}) {
+        if (searchDisposed || requestId !== loadRequestId) return;
         const append = Boolean(opts.append);
         // Не дергаем API на пустой строке или одиночной букве.
         if (!query || query.length < 2) {
@@ -19313,11 +19851,21 @@ function renderMealSearch() {
         }
 
         let data = null;
+        const searchController = typeof AbortController === 'function'
+            ? new AbortController()
+            : null;
+        if (searchController) activeSearchControllers.add(searchController);
         try {
+            const headers = await getAuthenticatedApiHeaders({ 'content-type': 'application/json' });
+            if (searchDisposed || requestId !== loadRequestId) {
+                searchController?.abort();
+                return;
+            }
             const resp = await fetch(resolveServerApiUrl('/api/fatsecret/search'), {
                 method: 'POST',
-                headers: await getAuthenticatedApiHeaders({ 'content-type': 'application/json' }),
-                body: JSON.stringify({ q: query, page: basePager.page, maxResults: basePager.maxResults })
+                headers,
+                body: JSON.stringify({ q: query, page: basePager.page, maxResults: basePager.maxResults }),
+                signal: searchController?.signal
             });
             data = await resp.json().catch(() => null);
 
@@ -19345,7 +19893,8 @@ function renderMealSearch() {
                 }
                 return;
             }
-        } catch (_) {
+        } catch (error) {
+            if (searchController?.signal.aborted || searchDisposed) return;
             if (requestId !== loadRequestId) return;
             if (!append) {
                 listBase.innerHTML = `<div class="meal-search-empty">Нет соединения. Проверьте интернет.</div>`;
@@ -19353,6 +19902,8 @@ function renderMealSearch() {
                 showToast('Нет соединения');
             }
             return;
+        } finally {
+            if (searchController) activeSearchControllers.delete(searchController);
         }
 
         if (requestId !== loadRequestId) return;
@@ -19436,17 +19987,22 @@ function renderMealSearch() {
                 e.stopPropagation();
                 const target = captureMealWriteTarget();
                 try {
-                    addBtn.disabled = true;
+                    setMealSearchAddButtonPending(addBtn);
                     const foodId = await ensureFatSecretFoodSaved(it);
                     if (!foodId) return;
                     const saved = await addFoodToMeal(foodId, { target });
                     if (!saved) return;
-                    showToast('Продукт добавлен в прием');
-                    await showMealSearchAddButtonConfirm(addBtn);
+                    showMealProductAddedToast(saved);
+                    await showMealSearchAddButtonConfirm(addBtn, {
+                        awaitingSync: saved.awaitingSync === true
+                    });
                 } catch (err) {
                     console.error(err);
                     showToast('Не удалось добавить продукт');
                 } finally {
+                    if (addBtn.classList.contains('meal-search-add-btn--pending')) {
+                        setMealSearchAddButtonIdle(addBtn, { animateRestore: true });
+                    }
                     addBtn.disabled = false;
                 }
             };
@@ -19596,6 +20152,7 @@ function renderMealSearch() {
 
     body.append(carousel);
     screen.append(topRow, controlsStrip, body);
+    appendMealOverlayCleanup(screen, disposeMealSearch);
     attachMealOverlayBottomNavSync(screen, () => {
         clearMealBottomNavOverlayMode();
         setMealBottomNavSuppressed(true);
@@ -19608,10 +20165,11 @@ function renderMealSearch() {
         mealOverlayEl.classList.add('meal-overlay-layer--search');
     }
 
-    // Тёплая загрузка кэша рецептов (getRecipes уже вызывается в loadAndRender для панелей).
-    getRecipes('').catch(() => {});
-
     mealSearchReloadCurrent = loadAndRender;
+    // Register the active refresh callback before the migration starts. A very
+    // fast migration must still be able to repaint a preview that initially
+    // omitted legacy documents without sort fields.
+    void ensureMealSearchIndexFieldsOnce();
     loadAndRender();
 }
 
@@ -19628,8 +20186,28 @@ async function renderRecipeFoodSearch() {
     const screen = createElement('div', 'meal-search-screen recipe-food-search-screen meal-search-screen--fill');
     const sticky = createElement('div', 'meal-search-sticky');
     const body = createElement('div', 'meal-search-body');
+    let recipeFoodSearchDisposed = false;
+    let recipeFoodSearchRequestId = 0;
+    let recipeFoodSearchFrame = 0;
+    let searchTimer = 0;
+
+    const disposeRecipeFoodSearch = () => {
+        if (recipeFoodSearchDisposed) return;
+        recipeFoodSearchDisposed = true;
+        recipeFoodSearchRequestId += 1;
+        if (searchTimer) {
+            clearTimeout(searchTimer);
+            searchTimer = 0;
+        }
+        if (recipeFoodSearchFrame) {
+            cancelAnimationFrame(recipeFoodSearchFrame);
+            recipeFoodSearchFrame = 0;
+        }
+        screen.querySelectorAll('.meal-search-add-btn').forEach(clearMealSearchAddButtonTimers);
+    };
 
     const handleBack = () => {
+        disposeRecipeFoodSearch();
         state.recipeIngredientEditIndex = null;
         state.mealView = state.createRecipeBackTarget === 'editRecipe' ? 'editRecipe' : 'recipe';
 
@@ -19719,7 +20297,11 @@ async function renderRecipeFoodSearch() {
 
     searchInput.addEventListener('focus', updateRecipeSearchClearBtn);
     searchInput.addEventListener('blur', () => {
-        requestAnimationFrame(updateRecipeSearchClearBtn);
+        if (recipeFoodSearchDisposed) return;
+        recipeFoodSearchFrame = requestAnimationFrame(() => {
+            recipeFoodSearchFrame = 0;
+            if (!recipeFoodSearchDisposed) updateRecipeSearchClearBtn();
+        });
     });
 
     searchWrap.append(searchIcon, searchInput);
@@ -19795,16 +20377,20 @@ async function renderRecipeFoodSearch() {
     }
 
     async function loadAndRenderFoods() {
+        if (recipeFoodSearchDisposed) return;
+        const requestId = ++recipeFoodSearchRequestId;
         const query = (state.recipeFoodSearchQuery || '').trim();
         const currentSort = getMealSearchSortForTab('products');
         const shouldResetPage =
             query !== recipeFoodSearchPager.lastQuery ||
             currentSort !== recipeFoodSearchPager.lastSortId;
 
-        recipeFoodSearchItems = sortFoodsForMealSearch(await getFoods(query), {
+        const loadedItems = sortFoodsForMealSearch(await getFoods(query), {
             tab: 'products',
             sort: currentSort
         });
+        if (recipeFoodSearchDisposed || requestId !== recipeFoodSearchRequestId) return;
+        recipeFoodSearchItems = loadedItems;
 
         recipeFoodSearchPager.lastQuery = query;
         recipeFoodSearchPager.lastSortId = currentSort;
@@ -19816,14 +20402,15 @@ async function renderRecipeFoodSearch() {
         renderRecipeFoodSearchPage();
     }
 
-    let searchTimer = null;
     searchInput.oninput = (e) => {
+        if (recipeFoodSearchDisposed) return;
         state.recipeFoodSearchQuery = e.target.value;
         updateRecipeSearchClearBtn();
 
         clearTimeout(searchTimer);
         searchTimer = setTimeout(() => {
-            loadAndRenderFoods();
+            searchTimer = 0;
+            if (!recipeFoodSearchDisposed) void loadAndRenderFoods();
         }, 180);
     };
 
@@ -19832,6 +20419,7 @@ async function renderRecipeFoodSearch() {
     screen.append(sticky, body);
 
     attachMealOverlayTopbarMode(screen);
+    appendMealOverlayCleanup(screen, disposeRecipeFoodSearch);
 
     pushMealOverlay(screen, { isSearch: true });
     await loadAndRenderFoods();
@@ -20334,7 +20922,7 @@ function renderQuickAddStub() {
                 return;
             }
 
-            showToast('Продукт добавлен в прием');
+            showMealProductAddedToast(saved);
 
             const target = state.quickAddBackTarget || (hasUnderlyingMealSearch() ? 'search' : 'main');
 
@@ -21131,7 +21719,9 @@ function renderCreateRecipe() {
             ingredients: Array.isArray(draft.ingredients) ? draft.ingredients : [],
             createdAt: Date.now(),
             usageCount: 0,
-            lastUsedAt: 0
+            lastUsedAt: 0,
+            libraryOwnerUid: String(getCurrentAuthUid() || ''),
+            libraryContextKey: getMealLibraryContextKey()
         };
 
         try {
@@ -21714,11 +22304,15 @@ function createFoodSearchSwipeItem(food, onDeleted) {
             state.mealSearchReturnTab = state.mealSearchTab || 'all';
 
             const freshFood = {
-                ...(foodsMapCache?.[food.id] || {}),
+                ...(getCurrentMealLibraryCachedFood(food.id) || {}),
                 ...food,
                 id: food.id
             };
-            state.foodDetailsPrefill = { ...freshFood, id: food.id };
+            state.foodDetailsPrefill = {
+                ...freshFood,
+                id: food.id,
+                _libraryContextKey: getMealLibraryContextKey()
+            };
 
             state.currentFoodId = food.id;
             state.foodDetailsSource = 'foods';
@@ -21739,11 +22333,13 @@ function createFoodSearchSwipeItem(food, onDeleted) {
         if (addBtn.disabled) return;
 
         try {
-            addBtn.disabled = true;
+            setMealSearchAddButtonPending(addBtn);
             const saved = await addFoodToMeal(food);
             if (!saved) return;
-            showToast('Продукт добавлен в прием');
-            await showMealSearchAddButtonConfirm(addBtn);
+            showMealProductAddedToast(saved);
+            await showMealSearchAddButtonConfirm(addBtn, {
+                awaitingSync: saved.awaitingSync === true
+            });
             const promotedInHistory = promoteMealHistorySearchItem(item);
             if (!promotedInHistory && typeof onDeleted === 'function') {
                 void onDeleted();
@@ -21752,6 +22348,9 @@ function createFoodSearchSwipeItem(food, onDeleted) {
             console.error(error);
             showToast('Не удалось добавить продукт');
         } finally {
+            if (addBtn.classList.contains('meal-search-add-btn--pending')) {
+                setMealSearchAddButtonIdle(addBtn, { animateRestore: true });
+            }
             addBtn.disabled = false;
         }
     };
@@ -21892,7 +22491,7 @@ function createRecipeSearchSwipeItem(recipe, onDeleted = null) {
         e.stopPropagation();
 
         if (addBtn.disabled) return;
-        addBtn.disabled = true;
+        setMealSearchAddButtonPending(addBtn);
         try {
             const saved = await addRecipeToCurrentMeal(
                 recipe,
@@ -21909,6 +22508,9 @@ function createRecipeSearchSwipeItem(recipe, onDeleted = null) {
             console.error(error);
             showToast('Не удалось добавить рецепт');
         } finally {
+            if (addBtn.classList.contains('meal-search-add-btn--pending')) {
+                setMealSearchAddButtonIdle(addBtn, { animateRestore: true });
+            }
             addBtn.disabled = false;
         }
     };
@@ -21948,7 +22550,11 @@ function createMealFoodSwipeItem({ item, index, mealId, food }) {
         c = Number(item.carbs || 0);
         displayAmount = formatMacro(item.servings || 1, 1);
     } else {
-        const factor = Number(item.grams || 0) / (Number(food.baseAmount || 100) || 100);
+        const amount = Number(item.grams);
+        const baseAmount = Number(food.baseAmount);
+        const factor = Number.isFinite(amount) && amount >= 0 && Number.isFinite(baseAmount) && baseAmount > 0
+            ? amount / baseAmount
+            : 0;
         cal = (Number(food.calories) || 0) * factor;
         p = (Number(food.protein) || 0) * factor;
         f = (Number(food.fat) || 0) * factor;
@@ -22007,6 +22613,11 @@ function createMealFoodSwipeItem({ item, index, mealId, food }) {
                 state.foodDetailsSource = 'meal';
                 state.currentMealItemIndex = index;
                 state.currentMealDetailsId = mealId;
+                state.currentMealItemId = String(item?.id || '');
+                state.currentMealFoodSnapshot = {
+                    mealId,
+                    item: { ...item }
+                };
                 state.mealView = 'foodDetails';
             }
 
@@ -22462,7 +23073,15 @@ async function addFood(food, opts = {}) {
             barcode
         ].filter(Boolean).join(' ')),
         searchTokensVersion: MEAL_SEARCH_INDEX_VERSION,
-        createdAt: Date.now()
+        createdAt: Date.now(),
+        usageCount: Number.isFinite(Number(food?.usageCount))
+            ? Number(food.usageCount)
+            : 0,
+        lastUsedAt: Number.isFinite(Number(food?.lastUsedAt))
+            ? Number(food.lastUsedAt)
+            : 0,
+        libraryOwnerUid: String(getCurrentAuthUid() || ''),
+        libraryContextKey: getMealLibraryContextKey()
     };
 
     const docRef = await createMealLibraryFood(libCol, payload);
@@ -22536,7 +23155,7 @@ async function updateFoodDefaultAmount(foodId, defaultAmount) {
 
 function patchSearchCardSubtitle(foodId) {
     if (!mealOverlayEl) return;
-    const food = foodsMapCache?.[foodId];
+    const food = getCurrentMealLibraryCachedFood(foodId);
     if (!food) return;
     const amt = Number(food.defaultAmount || food.baseAmount || 100);
     const unit = food.baseUnit || 'г';
@@ -22653,13 +23272,16 @@ async function addFoodToMeal(foodOrId, options = {}) {
     }
 
     if (!(await waitForMealWriteAccess())) return false;
-    return appendItemToSelectedMeal(buildMealFoodItemSnapshot(food, {
+    const saved = await appendItemToSelectedMeal(buildMealFoodItemSnapshot(food, {
         foodId
     }), target.mealId, {
         target,
         delayMs: 260,
+        deferActionHistory: true,
         errorMessage: 'Не удалось сохранить продукт в приёме'
     });
+    if (saved) recordMealLibraryFoodUsage(foodId, food);
+    return saved;
 }
 
 async function deleteFood(foodId) {
@@ -22861,139 +23483,130 @@ async function getFoodsMap(force = false) {
 // =================================================================
 const MEAL_SEARCH_PREVIEW_LIMIT = 20;
 
+async function applyMealLibraryIndexMigration(snapshot, db, buildPatch, context) {
+    let batch = writeBatch(db);
+    let batchOps = 0;
+    let changed = 0;
+
+    for (const documentSnapshot of snapshot.docs || []) {
+        const patch = buildPatch(documentSnapshot.data() || {}, context);
+        if (!Object.keys(patch).length) continue;
+
+        batch.update(documentSnapshot.ref, patch);
+        batchOps += 1;
+        changed += 1;
+        if (batchOps >= 400) {
+            await batch.commit();
+            batch = writeBatch(db);
+            batchOps = 0;
+        }
+    }
+
+    if (batchOps) await batch.commit();
+    return changed;
+}
+
+async function runMealLibraryIndexMigration(libKey, foodsCol, recipesCol) {
+    if (isOfflineModeActive()) return;
+
+    const libraryParent = foodsCol?.parent || recipesCol?.parent;
+    const db = foodsCol?.firestore || recipesCol?.firestore;
+    if (!libraryParent || !db) return;
+
+    const localMarkerKey = `mealLibraryIndexMigrationV${MEAL_LIBRARY_INDEX_MIGRATION_VERSION}:${libKey}`;
+    if (localStorage.getItem(localMarkerKey) === '1') return;
+
+    const migrationRef = doc(
+        libraryParent,
+        'private',
+        `mealLibraryIndexV${MEAL_LIBRARY_INDEX_MIGRATION_VERSION}`
+    );
+    const markerSnapshot = await getDocFromServer(migrationRef);
+    if (
+        markerSnapshot.exists()
+        && Number(markerSnapshot.data()?.version || 0) >= MEAL_LIBRARY_INDEX_MIGRATION_VERSION
+    ) {
+        localStorage.setItem(localMarkerKey, '1');
+        return;
+    }
+
+    const ownerUid = String(getCurrentAuthUid() || '').trim();
+    const context = { ownerUid, libraryContextKey: libKey };
+    const [foodsSnapshot, recipesSnapshot] = await Promise.all([
+        foodsCol ? getDocsFromServer(foodsCol) : Promise.resolve({ docs: [] }),
+        recipesCol ? getDocsFromServer(recipesCol) : Promise.resolve({ docs: [] })
+    ]);
+
+    const foodsChanged = await applyMealLibraryIndexMigration(
+        foodsSnapshot,
+        db,
+        buildLocalFoodIndexMigrationPatch,
+        context
+    );
+    const recipesChanged = await applyMealLibraryIndexMigration(
+        recipesSnapshot,
+        db,
+        buildLocalRecipeIndexMigrationPatch,
+        context
+    );
+
+    const markerBatch = writeBatch(db);
+    markerBatch.set(migrationRef, {
+        version: MEAL_LIBRARY_INDEX_MIGRATION_VERSION,
+        ownerUid,
+        completedAt: Date.now(),
+        foodsScanned: Number(foodsSnapshot.docs?.length || 0),
+        foodsChanged,
+        recipesScanned: Number(recipesSnapshot.docs?.length || 0),
+        recipesChanged
+    });
+    await markerBatch.commit();
+    localStorage.setItem(localMarkerKey, '1');
+
+    if (foodsChanged || recipesChanged) {
+        foodsMapCache = null;
+        foodsMapLibraryKey = null;
+        foodsMapCachePromise = null;
+        foodsMapCachePromiseKey = null;
+        foodsMapCacheGeneration += 1;
+        recipesCache = null;
+        recipesCacheLibraryKey = null;
+        recipesCachePromise = null;
+        foodsPreviewCache = null;
+        foodsPreviewCacheKey = null;
+        recipesPreviewCache = null;
+        recipesPreviewCacheKey = null;
+        requestActiveMealSearchRefresh({
+            forceTabs: ['all', 'products', 'recipes']
+        });
+    }
+}
+
 async function ensureMealSearchIndexFieldsOnce() {
     const libKey = getMealLibraryContextKey();
     if (!libKey || libKey === 'none') return;
+
+    const existing = mealLibraryIndexMigrationInFlight.get(libKey);
+    if (existing) return existing;
 
     const foodsCol = getMealLibraryFoodsCollection();
     const recipesCol = getMealLibraryRecipesCollection();
     if (!foodsCol && !recipesCol) return;
 
-    const key = `mealSearchIndexLibraryV9:${libKey}`;
-    if (localStorage.getItem(key) === '1') return;
-
-    try {
-        const db = foodsCol?.firestore || recipesCol?.firestore;
-        if (!db) return;
-        let migrationSucceeded = true;
-
-        if (foodsCol) {
-            try {
-                const foodsSnap = await getMealDocsCacheAware(foodsCol);
-                const docs = foodsSnap.docs || [];
-                let batch = writeBatch(db);
-                let ops = 0;
-
-                for (const d of docs) {
-                    const data = d.data() || {};
-                    const patch = {};
-                    const expectedSearchTokens = buildMealSearchTokens([
-                        data.name,
-                        data.description,
-                        data.brand,
-                        data.barcode
-                    ].filter(Boolean).join(' '));
-
-                    if (!(typeof data.nameLower === 'string' && data.nameLower.length)) {
-                        patch.nameLower = normalizeSearchText(data.name || '');
-                    }
-
-                    const currentSearchTokens = Array.isArray(data.searchTokens)
-                        ? new Set(data.searchTokens.map(String))
-                        : new Set();
-                    if (
-                        expectedSearchTokens.length !== currentSearchTokens.size ||
-                        expectedSearchTokens.some(token => !currentSearchTokens.has(token))
-                    ) {
-                        patch.searchTokens = expectedSearchTokens;
-                    }
-                    if (Number(data.searchTokensVersion || 0) !== MEAL_SEARCH_INDEX_VERSION) {
-                        patch.searchTokensVersion = MEAL_SEARCH_INDEX_VERSION;
-                    }
-
-                    if (!Object.keys(patch).length) continue;
-
-                    batch.update(d.ref, patch);
-                    ops += 1;
-                    if (ops >= 400) {
-                        await batch.commit();
-                        batch = writeBatch(db);
-                        ops = 0;
-                    }
-                }
-                if (ops) await batch.commit();
-            } catch (e) {
-                console.warn('ensureMealSearchIndexFieldsOnce foods', e?.code);
-                migrationSucceeded = false;
+    const run = runMealLibraryIndexMigration(libKey, foodsCol, recipesCol)
+        .catch((error) => {
+            // No marker is written on a partial/failed run, so the next online
+            // opening safely retries the idempotent migration.
+            console.warn('ensureMealSearchIndexFieldsOnce failed', error?.code || error);
+        })
+        .finally(() => {
+            if (mealLibraryIndexMigrationInFlight.get(libKey) === run) {
+                mealLibraryIndexMigrationInFlight.delete(libKey);
             }
-        }
+        });
 
-        if (recipesCol) {
-            try {
-                const recipesSnap = await getMealDocsCacheAware(recipesCol);
-                const docs = recipesSnap.docs || [];
-                let batch = writeBatch(db);
-                let ops = 0;
-
-                for (const d of docs) {
-                    const data = d.data() || {};
-                    const patch = {};
-                    const expectedSearchTokens = buildMealSearchTokens([
-                        data.title,
-                        data.description
-                    ].filter(Boolean).join(' '));
-
-                    if (!(typeof data.titleLower === 'string' && data.titleLower.length)) {
-                        patch.titleLower = normalizeSearchText(data.title || '');
-                    }
-
-                    const currentSearchTokens = Array.isArray(data.searchTokens)
-                        ? new Set(data.searchTokens.map(String))
-                        : new Set();
-                    if (
-                        expectedSearchTokens.length !== currentSearchTokens.size ||
-                        expectedSearchTokens.some(token => !currentSearchTokens.has(token))
-                    ) {
-                        patch.searchTokens = expectedSearchTokens;
-                    }
-                    if (Number(data.searchTokensVersion || 0) !== MEAL_SEARCH_INDEX_VERSION) {
-                        patch.searchTokensVersion = MEAL_SEARCH_INDEX_VERSION;
-                    }
-
-                    if (data.createdAt === undefined || data.createdAt === null) {
-                        patch.createdAt = Date.now();
-                    }
-
-                    if (data.usageCount === undefined || data.usageCount === null) {
-                        patch.usageCount = 0;
-                    }
-                    if (data.lastUsedAt === undefined || data.lastUsedAt === null) {
-                        patch.lastUsedAt = 0;
-                    }
-
-                    if (!Object.keys(patch).length) continue;
-
-                    batch.update(d.ref, patch);
-                    ops += 1;
-                    if (ops >= 400) {
-                        await batch.commit();
-                        batch = writeBatch(db);
-                        ops = 0;
-                    }
-                }
-                if (ops) await batch.commit();
-            } catch (e) {
-                console.warn('ensureMealSearchIndexFieldsOnce recipes', e?.code);
-                migrationSucceeded = false;
-            }
-        }
-
-        if (migrationSucceeded) {
-            localStorage.setItem(key, '1');
-        }
-    } catch (e) {
-        console.warn('ensureMealSearchIndexFieldsOnce failed', e);
-    }
+    mealLibraryIndexMigrationInFlight.set(libKey, run);
+    return run;
 }
 
 // Note: cycleRef.firestore exists in modular SDK doc refs.
@@ -23168,32 +23781,7 @@ async function buildHistoryPreviewFromMealDocs(mealDocs = [], take = 20, options
         if (entry.type === 'food') {
             const meta = foodsMap[entry.id];
             const snap = foodLastItem.get(entry.id) || null;
-            const lastAmount = Number(snap?.grams || 0);
-            const lastAmountPatch = Number.isFinite(lastAmount) && lastAmount > 0
-                ? { defaultAmount: lastAmount }
-                : {};
-            if (meta) {
-                foods.push({
-                    id: entry.id,
-                    ...meta,
-                    ...lastAmountPatch,
-                    lastUsedAt: entry.lastSeq
-                });
-            } else {
-                foods.push({
-                    id: entry.id,
-                    name: String(snap?.name || 'Продукт'),
-                    description: String(snap?.description || ''),
-                    baseAmount: Number(snap?.baseAmount || 100),
-                    baseUnit: String(snap?.baseUnit || 'г'),
-                    protein: Number(snap?.protein || 0),
-                    fat: Number(snap?.fat || 0),
-                    carbs: Number(snap?.carbs || 0),
-                    calories: Number(snap?.calories || 0),
-                    defaultAmount: Number(snap?.grams || snap?.defaultAmount || snap?.baseAmount || 100),
-                    lastUsedAt: entry.lastSeq
-                });
-            }
+            foods.push(buildMealHistoryFoodPreview(entry.id, meta, snap, entry.lastSeq));
         } else {
             const meta = recipeById.get(entry.id);
             const snap = recipeLastItem.get(entry.id) || null;
@@ -23358,11 +23946,7 @@ function mealItemsNeedFoodsMap(mealsData = {}) {
         return items.some((item) => {
             if (isMealPhotoItem(item)) return false;
 
-            const hasSnapshotName = typeof item?.name === 'string' && item.name.trim().length > 0;
-            const hasSnapshotAmount = Number.isFinite(Number(item?.baseAmount));
-            const hasSnapshotUnit = typeof item?.baseUnit === 'string' && item.baseUnit.trim().length > 0;
-
-            return !(hasSnapshotName && hasSnapshotAmount && hasSnapshotUnit);
+            return !getCompleteMealItemFoodSnapshot(item);
         });
     });
 }
@@ -23503,23 +24087,7 @@ function syncMealFoodListDom(list, { mealId, items, foodsMap }) {
         let food = null;
 
         if (!isMealPhotoItem(item)) {
-            const snapshotFood = {
-                name: item.name,
-                description: item.description,
-                baseAmount: Number(item.baseAmount),
-                baseUnit: item.baseUnit,
-                protein: Number(item.protein),
-                fat: Number(item.fat),
-                carbs: Number(item.carbs),
-                calories: Number(item.calories)
-            };
-
-            const hasSnapshotFood =
-                snapshotFood.name &&
-                Number.isFinite(snapshotFood.baseAmount) &&
-                !!snapshotFood.baseUnit;
-
-            food = hasSnapshotFood ? snapshotFood : foodsMap?.[item.foodId];
+            food = getMealItemFoodForCalculation(item, foodsMap);
             if (!food) return;
         }
 

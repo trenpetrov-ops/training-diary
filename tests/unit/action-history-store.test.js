@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     closeActionHistoryStoreForTests,
     listActionHistoryEntries,
@@ -7,6 +7,87 @@ import {
     resetActionHistoryStoreForTests,
     saveActionHistoryEntry
 } from '../../offline/action-history-store.js';
+
+const FALLBACK_KEY = 'training-diary-action-history-fallback-v1';
+
+function createLocalStorage(initial = {}) {
+    const values = new Map(Object.entries(initial));
+    return {
+        getItem: vi.fn((key) => values.has(key) ? values.get(key) : null),
+        setItem: vi.fn((key, value) => values.set(key, String(value))),
+        removeItem: vi.fn((key) => values.delete(key))
+    };
+}
+
+function replaceGlobal(name, value) {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, {
+        configurable: true,
+        writable: true,
+        value
+    });
+    return () => {
+        if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+        else delete globalThis[name];
+    };
+}
+
+function createHangingIndexedDb(options = {}) {
+    const close = vi.fn();
+    const abort = vi.fn();
+    const db = {
+        close,
+        transaction: vi.fn((_stores, mode) => {
+            const tx = {
+                abort,
+                objectStore(name) {
+                    if (mode === 'readwrite') {
+                        return {
+                            clear: vi.fn(),
+                            put: vi.fn()
+                        };
+                    }
+                    if (name === 'actions') {
+                        return {
+                            getAll() {
+                                const request = {};
+                                if (options.hangRead !== true) {
+                                    queueMicrotask(() => {
+                                        request.result = [];
+                                        request.onsuccess?.();
+                                    });
+                                }
+                                return request;
+                            }
+                        };
+                    }
+                    return {
+                        get() {
+                            const request = {};
+                            if (options.hangRead !== true) {
+                                queueMicrotask(() => {
+                                    request.result = { id: 'state', revision: 0 };
+                                    request.onsuccess?.();
+                                    queueMicrotask(() => tx.oncomplete?.());
+                                });
+                            }
+                            return request;
+                        }
+                    };
+                }
+            };
+            return tx;
+        })
+    };
+    const indexedDb = {
+        open: vi.fn(() => {
+            const request = { result: db, error: null };
+            queueMicrotask(() => request.onsuccess?.());
+            return request;
+        })
+    };
+    return { indexedDb, db, close, abort };
+}
 
 function createEntry(index, overrides = {}) {
     return {
@@ -97,5 +178,85 @@ describe('action history IndexedDB store', () => {
 
         const [entry] = await listActionHistoryEntries({ ownerUid: 'owner-store' });
         expect(entry.syncState).toBe('synced');
+    });
+
+    it('restores a legacy fallback snapshot into IndexedDB after recovery', async () => {
+        const storage = createLocalStorage({
+            [FALLBACK_KEY]: JSON.stringify([createEntry(7)])
+        });
+        const restoreLocalStorage = replaceGlobal('localStorage', storage);
+        try {
+            await closeActionHistoryStoreForTests();
+            const restored = await listActionHistoryEntries({ ownerUid: 'owner-store' });
+            expect(restored.map((entry) => entry.id)).toEqual(['activity_7']);
+
+            storage.removeItem(FALLBACK_KEY);
+            await closeActionHistoryStoreForTests();
+            const reopened = await listActionHistoryEntries({ ownerUid: 'owner-store' });
+            expect(reopened.map((entry) => entry.id)).toEqual(['activity_7']);
+        } finally {
+            await closeActionHistoryStoreForTests();
+            restoreLocalStorage();
+        }
+    });
+
+    it('returns fallback history when an IndexedDB read transaction hangs', async () => {
+        const storage = createLocalStorage({
+            [FALLBACK_KEY]: JSON.stringify([createEntry(8)])
+        });
+        const hanging = createHangingIndexedDb({ hangRead: true });
+        const restoreLocalStorage = replaceGlobal('localStorage', storage);
+        await closeActionHistoryStoreForTests();
+        const restoreIndexedDb = replaceGlobal('indexedDB', hanging.indexedDb);
+        const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        vi.useFakeTimers();
+        try {
+            const pending = listActionHistoryEntries({ ownerUid: 'owner-store' });
+            await vi.advanceTimersByTimeAsync(1_600);
+            const restored = await pending;
+
+            expect(restored.map((entry) => entry.id)).toEqual(['activity_8']);
+            expect(hanging.abort).toHaveBeenCalledOnce();
+            expect(hanging.close).toHaveBeenCalledOnce();
+            expect(warning).toHaveBeenCalledWith('[action-history] IndexedDB read timed out');
+        } finally {
+            vi.useRealTimers();
+            restoreIndexedDb();
+            restoreLocalStorage();
+        }
+    });
+
+    it('keeps a session fallback when an IndexedDB write and localStorage fail', async () => {
+        const storage = {
+            getItem: vi.fn(() => {
+                throw new Error('storage unavailable');
+            }),
+            setItem: vi.fn(() => {
+                throw new Error('storage unavailable');
+            }),
+            removeItem: vi.fn()
+        };
+        const hanging = createHangingIndexedDb();
+        const restoreLocalStorage = replaceGlobal('localStorage', storage);
+        await closeActionHistoryStoreForTests();
+        const restoreIndexedDb = replaceGlobal('indexedDB', hanging.indexedDb);
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        vi.useFakeTimers();
+        try {
+            const pending = saveActionHistoryEntry(createEntry(9), { now: 9 });
+            await vi.advanceTimersByTimeAsync(1_600);
+            await pending;
+
+            restoreIndexedDb();
+            delete globalThis.indexedDB;
+            const restored = await listActionHistoryEntries({ ownerUid: 'owner-store' });
+            expect(restored.map((entry) => entry.id)).toEqual(['activity_9']);
+            expect(hanging.abort).toHaveBeenCalledOnce();
+            expect(hanging.close).toHaveBeenCalledOnce();
+        } finally {
+            vi.useRealTimers();
+            restoreIndexedDb();
+            restoreLocalStorage();
+        }
     });
 });

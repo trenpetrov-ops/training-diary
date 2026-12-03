@@ -852,6 +852,29 @@ function clearAppleHealthSyncRequest(requestId = '') {
     } catch (_) {}
 }
 
+export function supersedeAppleHealthSyncForManualEntry(date = '') {
+    const targetDate = String(date || '').trim();
+    const active = readStoredAppleHealthSyncRequest();
+    const pending = state?.appleHealthSyncReturn || null;
+    const activeMatches = Boolean(active && (!targetDate || active.date === targetDate));
+    const pendingMatches = Boolean(pending && (!targetDate || pending.date === targetDate));
+    const superseded = activeMatches ? active : pendingMatches ? pending : null;
+
+    if (activeMatches) clearAppleHealthSyncRequest(active.requestId);
+    if (pendingMatches) {
+        pending._superseded = true;
+        state.appleHealthSyncReturn = null;
+        state.appleHealthSyncToastShown = false;
+    }
+
+    return superseded ? {
+        requestId: String(superseded.requestId || '').trim(),
+        date: String(superseded.date || '').trim(),
+        target: String(superseded.target || '').trim(),
+        startedAt: Math.max(0, Number(superseded.startedAt) || 0)
+    } : null;
+}
+
 function consumeAppleHealthSyncReturn(payload) {
     if (!payload?.requestId) return null;
 

@@ -17,7 +17,10 @@ import {
     buildMealSearchTokens,
     mealSearchTextMatchesQuery
 } from '../../pages/meal/search-query.js';
-import { collectMealHistoryEntries } from '../../pages/meal/search-history-model.js';
+import {
+    buildMealHistoryFoodPreview,
+    collectMealHistoryEntries
+} from '../../pages/meal/search-history-model.js';
 import {
     getMealSummaryMonthDays,
     parseMealSummaryMonthKey
@@ -56,6 +59,46 @@ describe('meal feature modules', () => {
 
         expect(result.foodLast.get('rice')).toBe(20);
         expect(result.foodLastItem.get('rice')?.grams).toBe(70);
+    });
+
+    it('keeps the exact meal snapshot when a same-id library product differs', () => {
+        const preview = buildMealHistoryFoodPreview(
+            'same-id',
+            {
+                name: 'Чужие семечки из библиотеки',
+                protein: 99,
+                source: 'globalCatalogImport',
+                globalCatalogSourceId: 'global-husband'
+            },
+            {
+                foodId: 'same-id',
+                name: 'Свои семечки',
+                description: '',
+                grams: 35,
+                baseAmount: 100,
+                baseUnit: 'г',
+                protein: 20,
+                fat: 50,
+                carbs: 10,
+                calories: 600,
+                source: 'user',
+                foodLibraryOwnerUid: 'wife-uid',
+                foodLibraryContextKey: 'userLib:wife-uid'
+            },
+            123
+        );
+
+        expect(preview).toMatchObject({
+            id: 'same-id',
+            name: 'Свои семечки',
+            protein: 20,
+            defaultAmount: 35,
+            source: 'user',
+            libraryOwnerUid: 'wife-uid',
+            libraryContextKey: 'userLib:wife-uid',
+            lastUsedAt: 123
+        });
+        expect(preview.globalCatalogSourceId).toBe('');
     });
 
     it('sorts product and recipe search independently from page state', () => {

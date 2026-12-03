@@ -31,7 +31,28 @@ export function normalizeManualHealthDailyPayload(dateStr, metrics = {}, existin
     };
 }
 
-export async function saveManualHealthDaily(healthRef, dateStr, metrics = {}, existing = {}) {
+export function buildManualHealthDailyBaseSnapshot(existing = null) {
+    const hasExisting = Boolean(
+        existing
+        && typeof existing === 'object'
+        && !Array.isArray(existing)
+        && Object.keys(existing).length
+    );
+    return {
+        captured: true,
+        exists: hasExisting,
+        data: hasExisting ? { ...existing } : null,
+        capturedAt: Date.now()
+    };
+}
+
+export async function saveManualHealthDaily(
+    healthRef,
+    dateStr,
+    metrics = {},
+    existing = {},
+    options = {}
+) {
     if (!healthRef || !/^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || ''))) {
         throw new Error('manual_health_date_invalid');
     }
@@ -46,14 +67,30 @@ export async function saveManualHealthDaily(healthRef, dateStr, metrics = {}, ex
             ...snapshot,
             updatedAt: serverTimestamp()
         },
-        merge: true,
-        reconcileMode: 'three-way',
+        // Replace the health document with the validated schema. This removes
+        // stale import/legacy fields that can otherwise make rules reject the
+        // user's manual correction after reconnecting.
+        merge: false,
+        reconcileMode: 'manual-health-override',
+        baseSnapshot: buildManualHealthDailyBaseSnapshot(existing),
         changeContext: {
             category: 'health',
-            date: snapshot.date,
-            activeKcal: snapshot.activeKcal,
-            restingKcal: snapshot.restingKcal,
-            steps: snapshot.steps
+            events: [{
+                key: snapshot.date,
+                type: 'manual-health-override',
+                date: snapshot.date,
+                activeKcal: snapshot.activeKcal,
+                restingKcal: snapshot.restingKcal,
+                steps: snapshot.steps,
+                editedAt: Math.max(0, Number(options.editedAt) || Date.now()),
+                supersededImportRequestId: String(
+                    options.supersededImport?.requestId || ''
+                ).trim(),
+                supersededImportStartedAt: Math.max(
+                    0,
+                    Number(options.supersededImport?.startedAt) || 0
+                )
+            }]
         },
         onError: (error) => {
             console.error('[manual-health-save] failed:', error);

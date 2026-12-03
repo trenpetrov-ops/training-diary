@@ -109,4 +109,16 @@ describe('Apple Health cache-first helpers', () => {
             updatedAt: '2026-07-31T12:00:01.000Z'
         }, pendingSync)).toBe(true);
     });
+
+    it('invalidates an active refresh when the user switches to manual entry', () => {
+        const guard = createAppleHealthRefreshGuard();
+        const first = guard.begin();
+        expect(guard.isCurrent(first)).toBe(true);
+
+        guard.cancelCurrent();
+        expect(guard.isCurrent(first)).toBe(false);
+
+        const second = guard.begin();
+        expect(guard.isCurrent(second)).toBe(true);
+    });
 });

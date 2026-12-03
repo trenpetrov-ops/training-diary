@@ -104,6 +104,10 @@ export function createAppleHealthRefreshGuard() {
         isCurrent(token) {
             return !disposed && Number(token) > 0 && Number(token) === generation;
         },
+        cancelCurrent() {
+            if (disposed) return;
+            generation += 1;
+        },
         dispose() {
             disposed = true;
             generation += 1;

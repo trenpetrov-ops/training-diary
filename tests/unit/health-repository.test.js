@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { normalizeManualHealthDailyPayload } from '../../offline/repositories/health-repository.js';
+import {
+    buildManualHealthDailyBaseSnapshot,
+    normalizeManualHealthDailyPayload
+} from '../../offline/repositories/health-repository.js';
 
 describe('manual health repository', () => {
     it('normalizes manual activity and derives total burned calories', () => {
@@ -32,5 +35,27 @@ describe('manual health repository', () => {
         expect(payload.steps).toBe(0);
         expect(payload.standHours).toBeNull();
         expect(payload.source).toBe('manual');
+    });
+
+    it('captures the exact activity version shown before a manual correction', () => {
+        const existing = {
+            date: '2026-07-31',
+            activeKcal: 520,
+            source: 'apple_shortcuts',
+            updatedAt: '2026-07-31T10:00:00.000Z'
+        };
+        const snapshot = buildManualHealthDailyBaseSnapshot(existing);
+
+        expect(snapshot).toMatchObject({
+            captured: true,
+            exists: true,
+            data: existing
+        });
+        expect(snapshot.data).not.toBe(existing);
+        expect(buildManualHealthDailyBaseSnapshot()).toMatchObject({
+            captured: true,
+            exists: false,
+            data: null
+        });
     });
 });

@@ -93,7 +93,8 @@ export function queueMealsDataSave(cycleRef, dateStr, mealsData, options = {}) {
         path: mealRef.path,
         data: hasContent ? snapshot : null,
         reconcileMode: hasContent ? 'three-way' : 'merge-delete',
-        delayMs
+        delayMs,
+        deferActionHistory: options.deferActionHistory === true
     }).catch((error) => {
         console.error('[meal-save] failed:', error);
         onError?.(error, errorMessage);

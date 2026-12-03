@@ -1,5 +1,5 @@
 import fs from 'node:fs/promises';
-import { afterAll, beforeAll, beforeEach, describe, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
     assertFails,
     assertSucceeds,
@@ -188,6 +188,32 @@ describe('manual Apple Health rules', () => {
             doc(ownerDb, userPath('owner', 'healthDaily/2026-07-31')),
             manualHealthPayload()
         ));
+    });
+
+    it('allows a validated replacement to clean stale import fields', async () => {
+        const healthPath = userPath('owner', 'healthDaily/2026-07-31');
+        await testEnv.withSecurityRulesDisabled(async (context) => {
+            await setDoc(doc(context.firestore(), healthPath), {
+                ...manualHealthPayload({
+                    source: 'apple_shortcuts',
+                    importRequestId: 'legacy-import',
+                    importStartedAt: 1_000,
+                    legacyUnexpectedField: true
+                }),
+                updatedAt: new Date('2026-07-31T10:00:00.000Z')
+            });
+        });
+
+        const ownerDb = authenticatedUser('owner').firestore();
+        await assertSucceeds(setDoc(
+            doc(ownerDb, healthPath),
+            manualHealthPayload({ activeKcal: 700, totalBurned: 2480 })
+        ));
+        const stored = (await getDoc(doc(ownerDb, healthPath))).data();
+        expect(stored?.source).toBe('manual');
+        expect(stored?.activeKcal).toBe(700);
+        expect(stored).not.toHaveProperty('legacyUnexpectedField');
+        expect(stored).not.toHaveProperty('importRequestId');
     });
 
     it('blocks foreign, malformed and forged Apple Health writes', async () => {

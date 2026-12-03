@@ -348,6 +348,155 @@ describe('durable mutation reconciliation', () => {
         });
     });
 
+    it('applies an offline manual correction over an older Apple Health import', () => {
+        const result = reconcileDurableMutation(
+            record({
+                path: 'artifacts/app/users/owner/healthDaily/2026-08-02',
+                operation: 'set',
+                merge: false,
+                reconcileMode: 'manual-health-override',
+                mutationAt: 2_000,
+                baseSnapshot: {
+                    captured: false,
+                    exists: false,
+                    data: null
+                },
+                changeContext: {
+                    category: 'health',
+                    events: [{
+                        key: '2026-08-02',
+                        type: 'manual-health-override',
+                        editedAt: 2_000
+                    }]
+                },
+                data: {
+                    date: '2026-08-02',
+                    activeKcal: 650,
+                    restingKcal: 1780,
+                    steps: 8400,
+                    totalBurned: 2430,
+                    exerciseMinutes: 30,
+                    distanceKm: 5,
+                    heartRateAvg: 110,
+                    standHours: 10,
+                    source: 'manual',
+                    importSchemaVersion: 2,
+                    updatedAt: { __tdFirestoreTransform: 'serverTimestamp' }
+                }
+            }),
+            {
+                exists: true,
+                data: {
+                    date: '2026-08-02',
+                    activeKcal: 540,
+                    restingKcal: 1750,
+                    steps: 7200,
+                    totalBurned: 2290,
+                    exerciseMinutes: 42,
+                    distanceKm: 6.4,
+                    heartRateAvg: 116,
+                    standHours: 12,
+                    source: 'apple_shortcuts',
+                    importSchemaVersion: 2,
+                    importRequestId: 'old-import',
+                    importStartedAt: 1_000,
+                    legacyUnexpectedField: true
+                }
+            }
+        );
+
+        expect(result).toMatchObject({
+            resolution: 'apply',
+            operation: 'set',
+            merge: false,
+            data: {
+                activeKcal: 650,
+                restingKcal: 1780,
+                steps: 8400,
+                totalBurned: 2430,
+                exerciseMinutes: 42,
+                distanceKm: 6.4,
+                heartRateAvg: 116,
+                standHours: 12,
+                source: 'manual',
+                importSchemaVersion: 2
+            }
+        });
+        expect(result.data).not.toHaveProperty('importRequestId');
+        expect(result.data).not.toHaveProperty('importStartedAt');
+        expect(result.data).not.toHaveProperty('legacyUnexpectedField');
+    });
+
+    it('keeps an Apple Health import explicitly started after the manual correction', () => {
+        const result = reconcileDurableMutation(
+            record({
+                path: 'artifacts/app/users/owner/healthDaily/2026-08-02',
+                reconcileMode: 'manual-health-override',
+                mutationAt: 2_000,
+                changeContext: {
+                    category: 'health',
+                    events: [{ type: 'manual-health-override', editedAt: 2_000 }]
+                },
+                data: {
+                    date: '2026-08-02',
+                    activeKcal: 650,
+                    source: 'manual',
+                    importSchemaVersion: 2
+                }
+            }),
+            {
+                exists: true,
+                data: {
+                    date: '2026-08-02',
+                    activeKcal: 700,
+                    source: 'apple_shortcuts',
+                    importSchemaVersion: 2,
+                    importRequestId: 'new-import',
+                    importStartedAt: 3_000
+                }
+            }
+        );
+
+        expect(result).toMatchObject({
+            resolution: 'skip',
+            reason: 'newer-explicit-health-import'
+        });
+    });
+
+    it('still requires review for two different manual corrections', () => {
+        const result = reconcileDurableMutation(
+            record({
+                path: 'artifacts/app/users/owner/healthDaily/2026-08-02',
+                reconcileMode: 'manual-health-override',
+                baseSnapshot: {
+                    captured: false,
+                    exists: false,
+                    data: null
+                },
+                data: {
+                    date: '2026-08-02',
+                    activeKcal: 650,
+                    source: 'manual',
+                    importSchemaVersion: 2
+                }
+            }),
+            {
+                exists: true,
+                data: {
+                    date: '2026-08-02',
+                    activeKcal: 700,
+                    source: 'manual',
+                    importSchemaVersion: 2
+                }
+            }
+        );
+
+        expect(result).toMatchObject({
+            resolution: 'conflict',
+            reason: 'base-snapshot-missing'
+        });
+    });
+
     it('clears a delete acknowledgement when the document is already absent', () => {
         const result = reconcileDurableMutation(
             record({

@@ -4777,7 +4777,10 @@ function renderSupplementsCalendarView(contentContainer, planData) {
         viewport.style.height = `${nextHeight}px`;
 
         const weeksCount = 6;
-        const gridGap = 6;
+        const currentGrid = track.querySelector('.supplement-calendar-grid');
+        const gridGap = currentGrid
+            ? Number.parseFloat(window.getComputedStyle(currentGrid).rowGap) || 0
+            : 0;
         const availableForCells = Math.max(0, nextHeight - gridGap * (weeksCount - 1));
         const nextCellHeight = Math.max(44, Math.floor(availableForCells / weeksCount));
         calendarCard.style.setProperty('--supplement-calendar-cell-height', `${nextCellHeight}px`);

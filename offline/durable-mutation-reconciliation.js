@@ -6,6 +6,23 @@ const TIMESTAMP_MARKER = '__tdFirestoreTimestamp';
 const MISSING = Symbol('durable-sync-missing');
 const CLOCK_DECISION_THRESHOLD_MS = 2_000;
 const MAX_REASONABLE_CLOCK_DISTANCE_MS = 7 * 24 * 60 * 60 * 1000;
+const MANUAL_HEALTH_RECONCILE_MODE = 'manual-health-override';
+const MANUAL_HEALTH_OWN_FIELDS = [
+    'date',
+    'steps',
+    'activeKcal',
+    'restingKcal',
+    'totalBurned',
+    'source',
+    'importSchemaVersion',
+    'updatedAt'
+];
+const MANUAL_HEALTH_PRESERVED_FIELDS = [
+    'exerciseMinutes',
+    'distanceKm',
+    'heartRateAvg',
+    'standHours'
+];
 
 function isPlainObject(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -70,6 +87,93 @@ function withoutSyncMeta(value) {
     const next = { ...value };
     delete next[DURABLE_SYNC_META_FIELD];
     return next;
+}
+
+function isManualHealthOverrideRecord(record = {}) {
+    const data = isPlainObject(record.data) ? withoutSyncMeta(record.data) : {};
+    const path = String(record.path || '');
+    return (
+        record.reconcileMode === MANUAL_HEALTH_RECONCILE_MODE
+        || (
+            /(?:^|\/)healthDaily\/\d{4}-\d{2}-\d{2}(?:$|\/)/.test(path)
+            && data.source === 'manual'
+            && Number(data.importSchemaVersion || 0) === 2
+        )
+    );
+}
+
+function getManualHealthEditedAt(record = {}) {
+    const events = Array.isArray(record.changeContext?.events)
+        ? record.changeContext.events
+        : [];
+    const manualEvent = [...events]
+        .reverse()
+        .find((event) => event?.type === 'manual-health-override');
+    return Math.max(
+        0,
+        Number(
+            manualEvent?.editedAt
+            || record.mutationAt
+            || record.updatedAt
+            || record.createdAt
+        ) || 0
+    );
+}
+
+function buildManualHealthOverrideData(recordData = {}, remoteData = {}) {
+    const local = isPlainObject(recordData) ? withoutSyncMeta(recordData) : {};
+    const remote = isPlainObject(remoteData) ? withoutSyncMeta(remoteData) : {};
+    const result = {};
+
+    MANUAL_HEALTH_OWN_FIELDS.forEach((field) => {
+        if (Object.prototype.hasOwnProperty.call(local, field)) {
+            result[field] = cloneValue(local[field]);
+        }
+    });
+    MANUAL_HEALTH_PRESERVED_FIELDS.forEach((field) => {
+        const source = Object.prototype.hasOwnProperty.call(remote, field)
+            ? remote
+            : local;
+        if (Object.prototype.hasOwnProperty.call(source, field)) {
+            result[field] = cloneValue(source[field]);
+        }
+    });
+
+    return result;
+}
+
+function reconcileManualHealthOverride(record = {}, remoteExists = false, remoteData = {}) {
+    if (!isManualHealthOverrideRecord(record)) return null;
+
+    const remoteSource = String(remoteData?.source || '').trim();
+    if (remoteExists && remoteSource === 'manual') {
+        // A second manual correction must still use the generic concurrency rules.
+        return null;
+    }
+
+    const remoteImportStartedAt = Math.max(0, Number(remoteData?.importStartedAt) || 0);
+    const manualEditedAt = getManualHealthEditedAt(record);
+    if (
+        remoteExists
+        && remoteSource === 'apple_shortcuts'
+        && remoteImportStartedAt > 0
+        && manualEditedAt > 0
+        && remoteImportStartedAt > manualEditedAt
+    ) {
+        return {
+            resolution: 'skip',
+            reason: 'newer-explicit-health-import',
+            conflicts: []
+        };
+    }
+
+    return {
+        resolution: 'apply',
+        operation: 'set',
+        data: buildManualHealthOverrideData(record.data, remoteExists ? remoteData : {}),
+        merge: false,
+        conflicts: []
+    };
 }
 
 function readSyncMeta(remoteData = {}) {
@@ -523,6 +627,17 @@ export function reconcileDurableMutation(record = {}, remote = {}, sessionContex
         localClockTrusted: record.clockTrusted === true,
         remoteMeta
     };
+
+    // A manual activity correction is an explicit user decision. A result from
+    // an Apple Health request that started before that correction must not turn
+    // the queued edit into a conflict. A deliberately started newer import,
+    // however, remains the latest user action and is kept.
+    const manualHealthResolution = reconcileManualHealthOverride(
+        record,
+        remoteExists,
+        remoteData
+    );
+    if (manualHealthResolution) return manualHealthResolution;
 
     if (
         remoteExists

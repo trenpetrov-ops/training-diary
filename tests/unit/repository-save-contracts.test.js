@@ -27,6 +27,8 @@ vi.mock('../../offline/durable-mutation-queue.js', () => ({
 
 import { updateProgramOrder } from '../../offline/repositories/programs-repository.js';
 import { updateClient } from '../../offline/repositories/clients-repository.js';
+import { queueMealsDataSave } from '../../offline/repositories/meals-repository.js';
+import { saveManualHealthDaily } from '../../offline/repositories/health-repository.js';
 import {
     queueSupplementPlanSave,
     queueSupplementStructureMigration,
@@ -36,6 +38,77 @@ import {
 describe('repository save contracts', () => {
     beforeEach(() => {
         vi.clearAllMocks();
+    });
+
+    it('queues manual activity as a replacement with the displayed base snapshot', async () => {
+        const healthRef = {
+            path: 'artifacts/app/users/user-1/healthDaily/2026-12-03',
+            firestore: { id: 'db' }
+        };
+        const existing = {
+            date: '2026-12-03',
+            activeKcal: 500,
+            restingKcal: 1700,
+            steps: 7000,
+            source: 'apple_shortcuts'
+        };
+
+        await saveManualHealthDaily(
+            healthRef,
+            '2026-12-03',
+            { activeKcal: 650, restingKcal: 1780, steps: 8400 },
+            existing,
+            {
+                editedAt: 2_000,
+                supersededImport: { requestId: 'old-import', startedAt: 1_000 }
+            }
+        );
+
+        expect(queueMocks.mutation).toHaveBeenCalledOnce();
+        expect(queueMocks.mutation.mock.calls[0][0]).toMatchObject({
+            key: `firestore:${healthRef.path}`,
+            operation: 'set',
+            path: healthRef.path,
+            merge: false,
+            reconcileMode: 'manual-health-override',
+            baseSnapshot: {
+                captured: true,
+                exists: true,
+                data: existing
+            },
+            changeContext: {
+                category: 'health',
+                events: [{
+                    type: 'manual-health-override',
+                    editedAt: 2_000,
+                    supersededImportRequestId: 'old-import',
+                    supersededImportStartedAt: 1_000
+                }]
+            }
+        });
+    });
+
+    it('can defer meal action history without changing the durable save contract', async () => {
+        const cycleRef = {
+            path: 'artifacts/app/users/user-1/cycles/cycle-1',
+            firestore: { id: 'db' }
+        };
+
+        await queueMealsDataSave(cycleRef, '27.11.2026', {
+            meal1: [{ id: 'item-1', foodId: 'food-1', grams: 100 }]
+        }, {
+            deferActionHistory: true,
+            delayMs: 260
+        });
+
+        expect(queueMocks.mutation).toHaveBeenCalledOnce();
+        expect(queueMocks.mutation.mock.calls[0][0]).toMatchObject({
+            key: `firestore:${cycleRef.path}/meals/27.11.2026`,
+            operation: 'set',
+            path: `${cycleRef.path}/meals/27.11.2026`,
+            deferActionHistory: true,
+            delayMs: 260
+        });
     });
 
     it('stores the complete program order as one atomic queued batch', async () => {

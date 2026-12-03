@@ -18925,7 +18925,7 @@ body.exercise-library-overlay-active {
     flex: 0 0 100%;
 }
 .supplement-calendar-grid {
-    gap: 6px;
+    gap: 0;
     grid-auto-rows: var(--supplement-calendar-cell-height, 77px);
 }
 .supplement-calendar-day {
@@ -23188,6 +23188,25 @@ button.action-btn.action-edit.meal-action-stub.meal-action-stub-pressed svg {
     display: block;
     flex: 0 0 auto;
 }
+.meal-search-add-btn.meal-search-add-btn--pending {
+    color: #268eff !important;
+    cursor: progress;
+}
+.meal-search-add-btn.meal-search-add-btn--pending .meal-search-add-spinner {
+    animation: meal-search-add-spinner 0.72s linear infinite;
+    transform-origin: center;
+}
+@keyframes meal-search-add-spinner {
+    to {
+        transform: rotate(360deg);
+    }
+}
+@media (prefers-reduced-motion: reduce) {
+    .meal-search-add-btn.meal-search-add-btn--pending .meal-search-add-spinner {
+        animation: none;
+        opacity: 0.65;
+    }
+}
 .meal-search-add-btn.meal-search-add-btn--pressed,
 .meal-search-add-btn.meal-search-add-btn--restoring {
     transform: scale(0.95) !important;
@@ -23196,6 +23215,21 @@ button.action-btn.action-edit.meal-action-stub.meal-action-stub-pressed svg {
     background: transparent !important;
     color: #23a455 !important;
     transform: scale(1) !important;
+}
+.meal-search-add-btn.meal-search-add-btn--awaiting-sync {
+    position: relative;
+}
+.meal-search-add-btn.meal-search-add-btn--confirmed.meal-search-add-btn--awaiting-sync::after {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 7px;
+    height: 7px;
+    border: 2px solid #fff;
+    border-radius: 50%;
+    background: #d98a18;
+    content: '';
+    box-sizing: border-box;
 }
 .meal-search-add-btn.meal-search-add-btn--confirmed svg {
     color: #23a455 !important;

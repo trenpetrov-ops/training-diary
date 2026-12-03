@@ -54,7 +54,8 @@ const DB_NAME = 'training-diary-durable-mutations-v1';
 const STORE_NAME = 'mutations';
 const FALLBACK_STORAGE_KEY = 'training-diary-durable-mutations-fallback-v1';
 const INDEXED_DB_TIMEOUT_MS = 1_500;
-const RECONCILIATION_SCHEMA_VERSION = 2;
+const TD_E2E_MODE = import.meta.env.VITE_TD_E2E === '1';
+const RECONCILIATION_SCHEMA_VERSION = 3;
 export const ACTION_HISTORY_CONFLICT_DIAGNOSTIC_CODE = 'TD-ACT-CONFLICT-001';
 
 const timers = new Map();
@@ -433,6 +434,26 @@ function createIndexedDbTimeoutError(context = 'request') {
     const error = new Error(`durable_mutation_indexeddb_${context}_timeout`);
     error.code = 'indexeddb/timeout';
     return error;
+}
+
+async function applyE2eIndexedDbControl(mode) {
+    if (!TD_E2E_MODE || typeof globalThis === 'undefined') return;
+    const control = globalThis.__TRAINING_DIARY_E2E_DURABLE_IDB__;
+    if (!control || typeof control !== 'object') return;
+    if (control.mode && control.mode !== mode && control.mode !== 'any') return;
+
+    const remaining = Number(control.remaining);
+    if (Number.isFinite(remaining) && remaining <= 0) return;
+    if (Number.isFinite(remaining)) control.remaining = remaining - 1;
+    control.calls = Math.max(0, Number(control.calls) || 0) + 1;
+
+    const delayMs = Math.max(0, Number(control.delayMs) || 0);
+    if (delayMs > 0) {
+        await new Promise(resolve => globalThis.setTimeout(resolve, delayMs));
+    }
+    if (control.action === 'timeout') {
+        throw createIndexedDbTimeoutError('e2e-controlled');
+    }
 }
 
 function wrapRequest(request, timeoutMs = INDEXED_DB_TIMEOUT_MS) {
@@ -1011,6 +1032,21 @@ async function persistMutationActionHistory(record, options = {}) {
     }
 }
 
+function finalizeMutationActionHistory(record, options = {}) {
+    if (options.deferActionHistory !== true) {
+        return persistMutationActionHistory(record, options);
+    }
+
+    // Action history is auxiliary. Once the primary mutation is safely queued,
+    // a slow/blocked history IndexedDB must not keep the initiating UI waiting.
+    void Promise.resolve()
+        .then(() => persistMutationActionHistory(record, options))
+        .catch((error) => {
+            console.warn('[action-history] deferred record failed:', error);
+        });
+    return Promise.resolve(null);
+}
+
 function isMutationVisibleInProjection(record, ownerUid, gate) {
     if (!record?.key || record.__deleted === true || record.status === 'quarantined') return false;
     if (ownerUid && record.ownerUid && String(record.ownerUid) !== ownerUid) return false;
@@ -1131,7 +1167,13 @@ function createRevision() {
 
 function normalizeReconcileMode(options = {}) {
     const explicit = String(options.reconcileMode || '').trim();
-    if (['three-way', 'merge-delete', 'create-if-absent', 'manual'].includes(explicit)) {
+    if ([
+        'three-way',
+        'merge-delete',
+        'create-if-absent',
+        'manual',
+        'manual-health-override'
+    ].includes(explicit)) {
         return explicit;
     }
     return options.operation === 'batch' ? 'manual' : 'three-way';
@@ -1405,7 +1447,57 @@ function applyMutationTransactionWrite(transaction, reference, record, action) {
     }
 }
 
+function isManualHealthOverrideMutation(record = {}) {
+    if (record.operation === 'batch') return false;
+    const pathMatches = /(?:^|\/)healthDaily\/\d{4}-\d{2}-\d{2}(?:$|\/)/.test(
+        String(record.path || '')
+    );
+    if (!pathMatches) return false;
+    if (record.reconcileMode === 'manual-health-override') return true;
+    return record.data?.source === 'manual'
+        && Number(record.data?.importSchemaVersion || 0) === 2;
+}
+
+function createManualHealthReconciliationError(outcome = {}) {
+    const error = new Error(
+        `manual_health_reconciliation_${String(outcome.reason || 'conflict')}`
+    );
+    error.code = 'failed-precondition';
+    error.conflicts = Array.isArray(outcome.conflicts) ? outcome.conflicts : [];
+    return error;
+}
+
+async function executeManualHealthOverrideRecord(record, firestore) {
+    await commitRunTransaction(firestore, async (transaction) => {
+        const reference = doc(firestore, record.path);
+        const snapshot = await transaction.get(reference);
+        const outcome = reconcileDurableMutation(
+            record,
+            {
+                exists: snapshot.exists(),
+                data: snapshot.exists() ? snapshot.data() || {} : null
+            },
+            getMutationCommitContext(record)
+        );
+
+        if (outcome.resolution === 'skip') return;
+        if (outcome.resolution !== 'apply') {
+            throw createManualHealthReconciliationError(outcome);
+        }
+        applyMutationTransactionWrite(transaction, reference, record, {
+            operation: outcome.operation,
+            data: outcome.data,
+            merge: outcome.merge === true
+        });
+    });
+}
+
 async function executeMutationRecord(record, firestore) {
+    if (isManualHealthOverrideMutation(record)) {
+        await executeManualHealthOverrideRecord(record, firestore);
+        return;
+    }
+
     const actions = getMutationExecutionActions(record);
     const hasPreconditions = actions.some((action) => action.precondition);
     if (hasPreconditions) {
@@ -1566,6 +1658,7 @@ async function runIndexedDbRequest(mode, createRequest, retries = 1) {
             break;
         }
         try {
+            await applyE2eIndexedDbControl(mode);
             const tx = db.transaction(STORE_NAME, mode);
             return await wrapRequest(createRequest(tx.objectStore(STORE_NAME)));
         } catch (error) {
@@ -2219,7 +2312,7 @@ async function commitOnlineOnlyRecord(options, record, firestore, ownerUid) {
         };
         await executeOnlineOnlyMutation(commitRecord, firestore);
         await markActionHistoryServerWriteCommitted(commitRecord);
-        await persistMutationActionHistory(commitRecord, {
+        await finalizeMutationActionHistory(commitRecord, {
             ...options,
             firestore
         });
@@ -2386,11 +2479,11 @@ async function scheduleDurableFirestoreMutationInternal(options = {}) {
             sessionContext,
             previousRecord
         );
-        await persistMutationActionHistory(record, options);
+        await finalizeMutationActionHistory(record, options);
         return result;
     }
 
-    await persistMutationActionHistory(record, options);
+    await finalizeMutationActionHistory(record, options);
 
     if (sessionContext.canSynchronize && record.status !== 'quarantined') {
         armMutation(key, options.delayMs);
@@ -2551,11 +2644,11 @@ export async function scheduleDurableFirestoreBatch(options = {}) {
             sessionContext,
             previousRecord
         );
-        await persistMutationActionHistory(record, options);
+        await finalizeMutationActionHistory(record, options);
         return result;
     }
 
-    await persistMutationActionHistory(record, options);
+    await finalizeMutationActionHistory(record, options);
 
     if (sessionContext.canSynchronize && record.status !== 'quarantined') {
         armMutation(key, options.delayMs);

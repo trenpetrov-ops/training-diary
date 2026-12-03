@@ -50,3 +50,86 @@ export function collectMealHistoryEntries(mealDocs = [], getMealKeysFromData) {
         recipeLastItem
     };
 }
+
+function hasOwn(object, key) {
+    return Boolean(object) && Object.prototype.hasOwnProperty.call(object, key);
+}
+
+function snapshotString(snapshot, key, fallback = '') {
+    return hasOwn(snapshot, key)
+        ? String(snapshot[key] ?? '')
+        : String(fallback ?? '');
+}
+
+function snapshotNumber(snapshot, key, fallback = 0) {
+    if (hasOwn(snapshot, key)) {
+        const value = Number(snapshot[key]);
+        if (Number.isFinite(value)) return value;
+    }
+    const fallbackValue = Number(fallback);
+    return Number.isFinite(fallbackValue) ? fallbackValue : 0;
+}
+
+export function buildMealHistoryFoodPreview(
+    foodId,
+    libraryFood = null,
+    mealSnapshot = null,
+    lastUsedAt = 0
+) {
+    const meta = libraryFood && typeof libraryFood === 'object' ? libraryFood : {};
+    const snapshot = mealSnapshot && typeof mealSnapshot === 'object' ? mealSnapshot : {};
+    const snapshotHasProvenance = [
+        'source',
+        'foodLibraryOwnerUid',
+        'foodLibraryContextKey',
+        'globalCatalogSourceId',
+        'sharedGlobalCatalogId'
+    ].some(key => hasOwn(snapshot, key));
+    const snapshotGrams = Number(snapshot.grams);
+    const defaultAmount = Number.isFinite(snapshotGrams) && snapshotGrams > 0
+        ? snapshotGrams
+        : snapshotNumber(snapshot, 'defaultAmount', meta.defaultAmount ?? meta.baseAmount ?? 100);
+
+    // A meal is an immutable record of what was actually selected. Prefer its
+    // snapshot over a same-id library row, which may have been edited, deleted,
+    // imported from another source, or belong to a different signed-in user.
+    return {
+        ...meta,
+        id: String(foodId || ''),
+        name: snapshotString(snapshot, 'name', meta.name || 'Продукт') || 'Продукт',
+        description: snapshotString(snapshot, 'description', meta.description || ''),
+        barcode: snapshotString(snapshot, 'barcode', meta.barcode || ''),
+        baseAmount: snapshotNumber(snapshot, 'baseAmount', meta.baseAmount || 100),
+        baseUnit: snapshotString(snapshot, 'baseUnit', meta.baseUnit || 'г') || 'г',
+        protein: snapshotNumber(snapshot, 'protein', meta.protein || 0),
+        fat: snapshotNumber(snapshot, 'fat', meta.fat || 0),
+        carbs: snapshotNumber(snapshot, 'carbs', meta.carbs || 0),
+        calories: snapshotNumber(snapshot, 'calories', meta.calories || 0),
+        defaultAmount,
+        source: snapshotString(snapshot, 'source', meta.source || ''),
+        libraryOwnerUid: snapshotString(
+            snapshot,
+            'foodLibraryOwnerUid',
+            meta.libraryOwnerUid || ''
+        ),
+        libraryContextKey: snapshotString(
+            snapshot,
+            'foodLibraryContextKey',
+            meta.libraryContextKey || ''
+        ),
+        globalCatalogSourceId: snapshotString(
+            snapshot,
+            'globalCatalogSourceId',
+            snapshotHasProvenance ? '' : (meta.globalCatalogSourceId || '')
+        ),
+        sharedGlobalCatalogId: snapshotString(
+            snapshot,
+            'sharedGlobalCatalogId',
+            snapshotHasProvenance ? '' : (meta.sharedGlobalCatalogId || '')
+        ),
+        globalCatalogImported: hasOwn(snapshot, 'globalCatalogImported')
+            ? snapshot.globalCatalogImported === true
+            : (!snapshotHasProvenance && meta.globalCatalogImported === true),
+        lastUsedAt: Number(lastUsedAt || 0)
+    };
+}
